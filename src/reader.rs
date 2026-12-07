@@ -1,5 +1,5 @@
 use anyhow::{Context, bail};
-use blitz_dom::DocumentConfig;
+use blitz_dom::{DocumentConfig, StyleThreading};
 use blitz_html::HtmlDocument;
 use blitz_traits::net::{Bytes, Method, NetHandler, NetProvider, Request, Url};
 use reqwest::{
@@ -463,6 +463,7 @@ pub fn load_location_with_final_url(
         viewport: Some(viewport_for_reader_terminal(cols, rows)),
         base_url: Some(html.1.as_str().to_string()),
         net_provider: Some(provider),
+        style_threading: StyleThreading::Parallel,
         ..DocumentConfig::default()
     });
     let mut document = HtmlDocument::from_html(&html.0, config);
