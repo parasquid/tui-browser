@@ -1,5 +1,5 @@
 use crate::{BoxRect, CHAR_WIDTH_PX, LINE_HEIGHT_PX, element_rect, layout_position};
-use blitz_dom::node::RasterImageData;
+use blitz_dom::node::{ImageData, RasterImageData, SvgImageData};
 use blitz_dom::{BaseDocument, Node, NodeId};
 use crossterm::style::Color;
 use crossterm::{
@@ -9,7 +9,7 @@ use crossterm::{
 };
 use parley::layout::{BreakReason, PositionedLayoutItem};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io::{self, Write},
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -168,6 +168,7 @@ impl ScrollbarGeometry {
 struct RenderCacheKey {
     geometry_generation: u64,
     stylesheet_generation: u64,
+    document_address: usize,
     root_address: usize,
     viewport_width: u32,
     viewport_height: u32,
@@ -204,6 +205,28 @@ pub struct RenderCache {
     fixed_root_set: HashSet<NodeId>,
     positions: HashMap<NodeId, (f32, f32)>,
     style_flags: HashMap<NodeId, RenderStyleFlags>,
+    svg_images: HashMap<NodeId, CachedSvgRaster>,
+    svg_image_lru: VecDeque<NodeId>,
+    svg_image_pixels: usize,
+}
+
+const MAX_SVG_SURFACE_DIMENSION: u32 = 4096;
+const MAX_SVG_SURFACE_PIXELS: usize = 4_194_304;
+const MAX_CACHED_SVG_IMAGES: usize = 16;
+const MAX_CACHED_SVG_PIXELS: usize = 16_777_216;
+
+#[derive(PartialEq, Eq)]
+struct SvgRasterKey {
+    source: String,
+    tree_address: usize,
+    width_bits: u32,
+    height_bits: u32,
+}
+
+struct CachedSvgRaster {
+    key: SvgRasterKey,
+    image: RasterImageData,
+    pixels: usize,
 }
 
 fn next_inline_flow_position(
@@ -249,6 +272,9 @@ impl Default for RenderCache {
             fixed_root_set: HashSet::new(),
             positions: HashMap::new(),
             style_flags: HashMap::new(),
+            svg_images: HashMap::new(),
+            svg_image_lru: VecDeque::new(),
+            svg_image_pixels: 0,
         }
     }
 }
@@ -258,6 +284,7 @@ impl RenderCache {
         let key = RenderCacheKey {
             geometry_generation: document.tree().geometry_generation(),
             stylesheet_generation: document.stylesheet_generation(),
+            document_address: std::ptr::from_ref(document) as usize,
             root_address: std::ptr::from_ref(document.root_node()) as usize,
             viewport_width: document.viewport().window_size.0,
             viewport_height: document.viewport().window_size.1,
@@ -270,6 +297,9 @@ impl RenderCache {
         self.fixed_root_set = self.fixed_roots.iter().copied().collect();
         self.positions.clear();
         self.style_flags.clear();
+        self.svg_images.clear();
+        self.svg_image_lru.clear();
+        self.svg_image_pixels = 0;
         self.key = Some(key);
     }
 
@@ -281,6 +311,62 @@ impl RenderCache {
         if let Some(key) = self.key.as_mut() {
             key.geometry_generation = document.tree().geometry_generation();
         }
+    }
+
+    fn svg_raster(
+        &mut self,
+        node_id: NodeId,
+        source: &str,
+        svg: &SvgImageData,
+        rect: BoxRect,
+    ) -> Option<RasterImageData> {
+        let key = SvgRasterKey {
+            source: source.to_owned(),
+            tree_address: std::sync::Arc::as_ptr(&svg.tree) as usize,
+            width_bits: rect.width.to_bits(),
+            height_bits: rect.height.to_bits(),
+        };
+        if let Some(image) = self
+            .svg_images
+            .get(&node_id)
+            .and_then(|cached| (cached.key == key).then(|| cached.image.clone()))
+        {
+            self.svg_image_lru.retain(|cached_id| *cached_id != node_id);
+            self.svg_image_lru.push_back(node_id);
+            return Some(image);
+        }
+
+        self.remove_svg_raster(node_id);
+        let image = rasterize_svg(svg, rect.width, rect.height)?;
+        let pixels = (image.width as usize).checked_mul(image.height as usize)?;
+        if pixels <= MAX_CACHED_SVG_PIXELS {
+            while self.svg_images.len() >= MAX_CACHED_SVG_IMAGES
+                || self.svg_image_pixels.saturating_add(pixels) > MAX_CACHED_SVG_PIXELS
+            {
+                let Some(oldest) = self.svg_image_lru.pop_front() else {
+                    break;
+                };
+                self.remove_svg_raster(oldest);
+            }
+            self.svg_image_pixels = self.svg_image_pixels.saturating_add(pixels);
+            self.svg_images.insert(
+                node_id,
+                CachedSvgRaster {
+                    key,
+                    image: image.clone(),
+                    pixels,
+                },
+            );
+            self.svg_image_lru.push_back(node_id);
+        }
+        Some(image)
+    }
+
+    fn remove_svg_raster(&mut self, node_id: NodeId) {
+        if let Some(cached) = self.svg_images.remove(&node_id) {
+            self.svg_image_pixels = self.svg_image_pixels.saturating_sub(cached.pixels);
+        }
+        self.svg_image_lru.retain(|cached_id| *cached_id != node_id);
     }
 
     fn style_flags(&mut self, document: &BaseDocument, node_id: NodeId) -> RenderStyleFlags {
@@ -567,7 +653,6 @@ fn draw_subtree(
             return;
         }
         let tag = element.name.local.as_ref();
-        let raster_image = element.raster_image_data();
         let rect = node_rect(document, node, screen, is_fixed, cache);
         if let Some(score) = scroll_candidate_score(document, node, rect) {
             scroll_candidates.push(ScrollCandidate { id: node_id, score });
@@ -595,6 +680,18 @@ fn draw_subtree(
         {
             let border_clip =
                 collapsed_table_border_clip(document, node_id, screen, is_fixed, cache);
+            let raster_image = element.raster_image_data().cloned().or_else(|| {
+                if tag != "img" {
+                    return None;
+                }
+                let Some(ImageData::Svg(svg)) = element.image_data() else {
+                    return None;
+                };
+                let source = element
+                    .attr(blitz_dom::local_name!("src"))
+                    .unwrap_or_default();
+                cache.svg_raster(node_id, source, svg, rect)
+            });
             let paint_rect = if tag == "img" {
                 raster_destination_rect(rect)
             } else {
@@ -602,7 +699,7 @@ fn draw_subtree(
             };
             draw_box(document, node_id, paint_rect, screen, border_clip);
             if tag == "img" {
-                draw_image(node, rect, paint_rect, raster_image, screen);
+                draw_image(node, rect, paint_rect, raster_image.as_ref(), screen);
                 let image_link = nearest_link_ancestor(document, node_id);
                 set_link_in_rect(screen, paint_rect, image_link);
             } else {
@@ -1880,6 +1977,37 @@ fn set_link_in_rect(screen: &mut Screen, rect: BoxRect, link: Option<NodeId>) {
             }
         }
     }
+}
+
+fn rasterize_svg(svg: &SvgImageData, width: f32, height: f32) -> Option<RasterImageData> {
+    let (surface_width, surface_height) = svg_surface_dimensions(width, height)?;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(surface_width, surface_height)?;
+    let transform = svg.viewport_transform(surface_width as f32, surface_height as f32);
+    resvg::render(svg.tree.as_ref(), transform, &mut pixmap.as_mut());
+    Some(RasterImageData::new(
+        surface_width,
+        surface_height,
+        std::sync::Arc::new(pixmap.take_demultiplied()),
+    ))
+}
+
+fn svg_surface_dimensions(width: f32, height: f32) -> Option<(u32, u32)> {
+    let width = f64::from(width);
+    let height = f64::from(height);
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+
+    let max_dimension = f64::from(MAX_SVG_SURFACE_DIMENSION);
+    let max_pixels = MAX_SVG_SURFACE_PIXELS as f64;
+    let scale = (max_dimension / width)
+        .min(max_dimension / height)
+        .min((max_pixels / (width * height)).sqrt())
+        .min(1.0);
+    let surface_width = (width * scale).floor().max(1.0) as u32;
+    let surface_height = (height * scale).floor().max(1.0) as u32;
+    let pixel_count = (surface_width as usize).checked_mul(surface_height as usize)?;
+    (pixel_count <= MAX_SVG_SURFACE_PIXELS).then_some((surface_width, surface_height))
 }
 
 fn draw_raster_image(rect: BoxRect, image: &RasterImageData, screen: &mut Screen) {
@@ -4269,6 +4397,326 @@ mod tests {
         });
         let (column, row) = target.expect("block link text is rendered");
         assert_eq!(screen.link_at(column, row), Some(link));
+    }
+
+    #[test]
+    fn saved_svg_images_render_as_terminal_color_cells() {
+        let fixture = FixtureDir::new();
+        fs::write(
+            fixture.0.join("shape.svg"),
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4" viewBox="0 0 4 4"><rect width="4" height="4" fill="#dc143c"/></svg>"##,
+        )
+        .unwrap();
+        let page = fixture.0.join("index.html");
+        fs::write(
+            &page,
+            r#"<!doctype html><html><head><style>body { margin: 0; } img { width: 16px; height: 20px; }</style></head><body><p><img src="shape.svg" alt="A red shape"></p></body></html>"#,
+        )
+        .unwrap();
+
+        let document = crate::reader::load_page(&page, 80, 25).unwrap();
+        let screen = render_document(&document, 80, 25, "80×25");
+        let red = Color::Rgb {
+            r: 220,
+            g: 20,
+            b: 60,
+        };
+        assert!(
+            screen.cells.iter().any(|cell| has_raster_color(cell, red)),
+            "loaded SVG should occupy visible color cells"
+        );
+    }
+
+    #[test]
+    fn svg_intrinsic_layout_and_viewbox_rendering_keep_ratio_and_alpha() {
+        let fixture = FixtureDir::new();
+        fs::write(
+            fixture.0.join("wide.svg"),
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" viewBox="0 0 4 2"><rect x="1" y="0" width="2" height="2" fill="#dc143c" fill-opacity="0.5"/></svg>"##,
+        )
+        .unwrap();
+        let page = fixture.0.join("index.html");
+        fs::write(
+            &page,
+            r#"<!doctype html><html><head><style>
+                html,body{margin:0}
+                #intrinsic{display:block;width:32px;height:auto}
+                #square{display:block;width:16px;height:16px}
+            </style></head><body>
+                <img id="intrinsic" src="wide.svg" alt="wide">
+                <img id="square" src="wide.svg" alt="square">
+            </body></html>"#,
+        )
+        .unwrap();
+
+        let document = crate::reader::load_page(&page, 80, 25).unwrap();
+        let intrinsic_rect = crate::element_rect(&document, "#intrinsic").unwrap();
+        assert_eq!((intrinsic_rect.width, intrinsic_rect.height), (32.0, 16.0));
+
+        let square_id = document.query_selector("#square").unwrap().unwrap();
+        let square = document
+            .get_node(square_id)
+            .unwrap()
+            .element_data()
+            .unwrap();
+        let Some(ImageData::Svg(svg)) = square.image_data() else {
+            panic!("external SVG should have Blitz-parsed SVG image data");
+        };
+        let raster = rasterize_svg(svg, 16.0, 16.0).unwrap();
+        let pixels = raster.data.data();
+        let rgba_at = |x: usize, y: usize| {
+            let offset = (y * raster.width as usize + x) * 4;
+            &pixels[offset..offset + 4]
+        };
+        assert_eq!(rgba_at(8, 1)[3], 0, "meet leaves transparent letterboxing");
+        let center = rgba_at(8, 8);
+        assert!((219..=220).contains(&center[0]));
+        assert_eq!(center[3], 128, "SVG opacity remains straight alpha");
+    }
+
+    #[test]
+    fn svg_render_cache_reuses_and_invalidates_by_source_size_scroll_and_document() {
+        let fixture = FixtureDir::new();
+        fs::write(
+            fixture.0.join("wide.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2" viewBox="0 0 4 2"><rect width="4" height="2" fill="red"/></svg>"#,
+        )
+        .unwrap();
+        let page = fixture.0.join("index.html");
+        fs::write(
+            &page,
+            r#"<!doctype html><html><head><style>html,body{margin:0} img{display:block;width:16px;height:8px}</style></head><body><img id="target" src="wide.svg" alt="wide"><div style="height:400px"></div></body></html>"#,
+        )
+        .unwrap();
+
+        let document = crate::reader::load_page(&page, 80, 25).unwrap();
+        let node_id = document.query_selector("#target").unwrap().unwrap();
+        let node = document.get_node(node_id).unwrap();
+        let Some(ImageData::Svg(svg)) = node.element_data().unwrap().image_data() else {
+            panic!("external SVG should have Blitz-parsed SVG image data");
+        };
+        let rect = crate::element_rect(&document, "#target").unwrap();
+        let mut cache = RenderCache::default();
+        cache.prepare(&document);
+        let first = cache.svg_raster(node_id, "wide.svg", svg, rect).unwrap();
+        let repeated = cache.svg_raster(node_id, "wide.svg", svg, rect).unwrap();
+        assert!(std::ptr::eq(
+            first.data.data().as_ptr(),
+            repeated.data.data().as_ptr()
+        ));
+
+        let resized = cache
+            .svg_raster(
+                node_id,
+                "wide.svg",
+                svg,
+                BoxRect {
+                    width: 32.0,
+                    height: 16.0,
+                    ..rect
+                },
+            )
+            .unwrap();
+        assert_eq!((resized.width, resized.height), (32, 16));
+        assert!(!std::ptr::eq(
+            repeated.data.data().as_ptr(),
+            resized.data.data().as_ptr()
+        ));
+
+        let changed_source = cache.svg_raster(node_id, "alias.svg", svg, rect).unwrap();
+        assert!(!std::ptr::eq(
+            resized.data.data().as_ptr(),
+            changed_source.data.data().as_ptr()
+        ));
+
+        let _first_screen =
+            render_document_at_scroll_with_cache(&document, 80, 25, "80×25", 0.0, &mut cache);
+        let cached_before_scroll = cache
+            .svg_images
+            .get(&node_id)
+            .expect("render stores the current SVG raster")
+            .image
+            .data
+            .data()
+            .as_ptr();
+        let _scrolled_screen =
+            render_document_at_scroll_with_cache(&document, 80, 25, "80×25", 20.0, &mut cache);
+        let cached_after_scroll = cache
+            .svg_images
+            .get(&node_id)
+            .expect("scroll redraw keeps the SVG raster")
+            .image
+            .data
+            .data()
+            .as_ptr();
+        assert!(std::ptr::eq(cached_before_scroll, cached_after_scroll));
+
+        let replacement_document = crate::reader::load_page(&page, 80, 25).unwrap();
+        cache.prepare(&replacement_document);
+        assert!(
+            cache.svg_images.is_empty(),
+            "new documents clear SVG rasters"
+        );
+        assert_eq!(cache.svg_image_pixels, 0);
+    }
+
+    #[test]
+    fn svg_surfaces_and_cache_are_bounded_and_images_respect_clipping() {
+        let (wide_width, wide_height) = svg_surface_dimensions(30_000.0, 6_000.0).unwrap();
+        assert!(wide_width <= MAX_SVG_SURFACE_DIMENSION);
+        assert!(wide_height <= MAX_SVG_SURFACE_DIMENSION);
+        assert!((wide_width as usize) * (wide_height as usize) <= MAX_SVG_SURFACE_PIXELS);
+        let (tall_width, tall_height) = svg_surface_dimensions(6_000.0, 30_000.0).unwrap();
+        assert!(tall_height > tall_width);
+        assert!(svg_surface_dimensions(0.0, 24.0).is_none());
+
+        let fixture = FixtureDir::new();
+        fs::write(
+            fixture.0.join("wide.svg"),
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2" viewBox="0 0 4 2"><rect width="4" height="2" fill="#dc143c"/></svg>"##,
+        )
+        .unwrap();
+        let page = fixture.0.join("index.html");
+        fs::write(
+            &page,
+            r#"<!doctype html><html><head><style>
+                html,body{margin:0}
+                #clip{width:16px;height:20px;overflow:hidden}
+                #clip img{display:block;width:32px;height:20px}
+            </style></head><body><div id="clip"><img src="wide.svg" alt="clipped"></div></body></html>"#,
+        )
+        .unwrap();
+        let document = crate::reader::load_page(&page, 12, 10).unwrap();
+        let clip_rect = crate::element_rect(&document, "#clip").unwrap();
+        let screen = render_document(&document, 12, 10, "12×10");
+        let red = Color::Rgb {
+            r: 220,
+            g: 20,
+            b: 60,
+        };
+        let clipped_right = ((clip_rect.x + clip_rect.width) / CHAR_WIDTH_PX as f32).ceil() as u16;
+        let red_columns = screen
+            .cells
+            .iter()
+            .enumerate()
+            .filter(|(_, cell)| has_raster_color(cell, red))
+            .map(|(index, _)| (index % usize::from(screen.cols)) as u16)
+            .collect::<Vec<_>>();
+        assert!(
+            !red_columns.is_empty(),
+            "the visible part of the SVG is painted"
+        );
+        assert!(
+            red_columns.iter().all(|column| *column < clipped_right),
+            "SVG pixels outside the overflow clip must not be drawn: {red_columns:?}"
+        );
+    }
+
+    #[test]
+    fn missing_svg_image_keeps_the_alt_fallback() {
+        let fixture = FixtureDir::new();
+        fs::write(fixture.0.join("unreadable.svg"), "not an SVG document").unwrap();
+        let page = fixture.0.join("index.html");
+        fs::write(
+            &page,
+            r#"<!doctype html><html><head><style>html,body{margin:0} img{display:block;width:240px;height:20px}</style></head><body><img src="missing.svg" alt="Missing vector"><img src="unreadable.svg" alt="Unreadable vector"></body></html>"#,
+        )
+        .unwrap();
+
+        let document = crate::reader::load_page(&page, 80, 25).unwrap();
+        let screen = render_document(&document, 80, 25, "80×25");
+        let rows = (0..24).map(|row| screen.row_text(row)).collect::<Vec<_>>();
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("[image: Missing vector]")),
+            "unreadable SVG images retain their alt text: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("[image: Unreadable vector]")),
+            "malformed SVG images retain their alt text: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn linked_svg_image_keeps_hits_in_transparent_pixels() {
+        let fixture = FixtureDir::new();
+        fs::write(
+            fixture.0.join("partial.svg"),
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2" viewBox="0 0 4 2"><rect x="0" y="0" width="1" height="2" fill="#dc143c"/></svg>"##,
+        )
+        .unwrap();
+        fs::write(
+            fixture.0.join("detail.html"),
+            "<!doctype html><title>Sample details</title>",
+        )
+        .unwrap();
+        let page = fixture.0.join("index.html");
+        fs::write(
+            &page,
+            r#"<!doctype html><html><head><style>html,body{margin:0} #svg{display:block;width:32px;height:16px}</style></head><body><a id="image-link" href="detail.html"><img id="svg" src="partial.svg" alt="detail"></a></body></html>"#,
+        )
+        .unwrap();
+
+        let document = crate::reader::load_page(&page, 20, 8).unwrap();
+        let link = document.query_selector("#image-link").unwrap().unwrap();
+        let screen = render_document(&document, 20, 8, "20×8");
+        let opaque = Color::Rgb {
+            r: 220,
+            g: 20,
+            b: 60,
+        };
+        let transparent = &screen.cells[1];
+        assert!(has_raster_color(&screen.cells[0], opaque));
+        assert_eq!(transparent.foreground, transparent.background);
+        assert_eq!(screen.link_at(1, 0), Some(link));
+    }
+
+    #[test]
+    fn svg_render_cache_evicts_to_its_image_and_pixel_limits() {
+        let fixture = FixtureDir::new();
+        fs::write(
+            fixture.0.join("small.svg"),
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1" fill="#dc143c"/></svg>"##,
+        )
+        .unwrap();
+        let page = fixture.0.join("index.html");
+        let mut html = String::from(
+            r#"<!doctype html><html><head><style>html,body{margin:0} img{display:block;width:1px;height:1px}</style></head><body>"#,
+        );
+        for index in 0..MAX_CACHED_SVG_IMAGES + 1 {
+            html.push_str(&format!(
+                r#"<img id="image-{index}" src="small.svg" alt="small">"#
+            ));
+        }
+        html.push_str("</body></html>");
+        fs::write(&page, html).unwrap();
+
+        let document = crate::reader::load_page(&page, 80, 25).unwrap();
+        let images = document.query_selector_all("img").unwrap();
+        let mut cache = RenderCache::default();
+        cache.prepare(&document);
+        for node_id in images {
+            let node = document.get_node(node_id).unwrap();
+            let Some(ImageData::Svg(svg)) = node.element_data().unwrap().image_data() else {
+                panic!("external SVG should have Blitz-parsed SVG image data");
+            };
+            cache
+                .svg_raster(
+                    node_id,
+                    "small.svg",
+                    svg,
+                    BoxRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 1.0,
+                        height: 1.0,
+                    },
+                )
+                .unwrap();
+        }
+        assert!(cache.svg_images.len() <= MAX_CACHED_SVG_IMAGES);
+        assert!(cache.svg_image_pixels <= MAX_CACHED_SVG_PIXELS);
     }
 
     #[test]
