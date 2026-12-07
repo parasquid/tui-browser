@@ -15,3 +15,9 @@ unicode-width = "0.2"
 image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 parley = { version = "=0.13.0", features = ["complex-scripts"] }
 
+[profile.dev.package.stylo]
+opt-level = 3
+
+[profile.dev.package.blitz-dom]
+opt-level = 3
+
