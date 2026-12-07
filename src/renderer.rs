@@ -567,6 +567,7 @@ fn draw_subtree(
             return;
         }
         let tag = element.name.local.as_ref();
+        let raster_image = element.raster_image_data();
         let rect = node_rect(document, node, screen, is_fixed, cache);
         if let Some(score) = scroll_candidate_score(document, node, rect) {
             scroll_candidates.push(ScrollCandidate { id: node_id, score });
@@ -594,9 +595,14 @@ fn draw_subtree(
         {
             let border_clip =
                 collapsed_table_border_clip(document, node_id, screen, is_fixed, cache);
-            draw_box(document, node_id, rect, screen, border_clip);
+            let paint_rect = if tag == "img" && raster_image.is_some() {
+                raster_destination_rect(rect)
+            } else {
+                rect
+            };
+            draw_box(document, node_id, paint_rect, screen, border_clip);
             if tag == "img" {
-                draw_image(node, rect, screen);
+                draw_image(node, paint_rect, raster_image, screen);
             } else {
                 let is_inline_span =
                     matches!(style.display, DisplayMode::Inline | DisplayMode::InlineFlow);
@@ -1730,11 +1736,8 @@ fn write_styled_text_cell(
     }
 }
 
-fn draw_image(node: &Node, rect: BoxRect, screen: &mut Screen) {
-    if let Some(raster) = node
-        .element_data()
-        .and_then(|element| element.raster_image_data())
-    {
+fn draw_image(node: &Node, rect: BoxRect, raster: Option<&RasterImageData>, screen: &mut Screen) {
+    if let Some(raster) = raster {
         draw_raster_image(rect, raster, screen);
         return;
     }
@@ -1798,6 +1801,24 @@ fn draw_raster_image(rect: BoxRect, image: &RasterImageData, screen: &mut Screen
                 cell.link = None;
             }
         }
+    }
+}
+
+fn raster_destination_rect(rect: BoxRect) -> BoxRect {
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return rect;
+    }
+    let row_height = LINE_HEIGHT_PX as f32;
+    let mut top_row = (rect.y / row_height + 0.5).floor();
+    let mut bottom_row = ((rect.y + rect.height) / row_height + 0.5).floor();
+    if bottom_row <= top_row {
+        top_row = ((rect.y + rect.height * 0.5) / row_height).floor();
+        bottom_row = top_row + 1.0;
+    }
+    BoxRect {
+        y: top_row * row_height,
+        height: (bottom_row - top_row) * row_height,
+        ..rect
     }
 }
 
@@ -2517,28 +2538,76 @@ mod tests {
             .count()
     }
 
-    fn raster_cell(image: RasterImageData, background: Color) -> Cell {
-        let mut screen = Screen {
-            cols: 1,
-            rows: 2,
-            content_cols: 1,
-            cells: vec![Cell {
-                background,
-                ..Cell::default()
-            }],
+    fn linked_row(screen: &Screen, link: NodeId) -> Option<u16> {
+        screen
+            .cells
+            .iter()
+            .enumerate()
+            .find(|(_, cell)| cell.link == Some(link))
+            .map(|(index, _)| (index / usize::from(screen.cols)) as u16)
+    }
+
+    fn has_raster_color(cell: &Cell, color: Color) -> bool {
+        cell.symbol == '▀' && (cell.foreground == color || cell.background == color)
+    }
+
+    fn raster_caption_screen(
+        css: &str,
+        content: &str,
+    ) -> (FixtureDir, Screen, BoxRect, BoxRect, NodeId) {
+        let fixture = FixtureDir::new();
+        let mut png = Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([128, 128, 128, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        fs::write(fixture.0.join("raster.png"), png.into_inner()).unwrap();
+        let page = fixture.0.join("index.html");
+        let html = format!(
+            r#"<!doctype html><html><head><style>
+                html,body{{margin:0}}
+                #raster{{display:block;width:16px;height:44px}}
+                #caption{{margin:0;font:16px/20px monospace}}
+                a{{font:16px/20px monospace}}
+                {css}
+            </style></head><body>{content}</body></html>"#
+        );
+        fs::write(&page, html).unwrap();
+        let document = crate::reader::load_page(&page, 12, 12).unwrap();
+        let raster_rect = crate::element_rect(&document, "#raster").unwrap();
+        let caption_rect = crate::element_rect(&document, "#caption").unwrap();
+        let caption_link = document.query_selector("#caption-link").unwrap().unwrap();
+        let screen = render_document(&document, 12, 12, "12×12");
+        (fixture, screen, raster_rect, caption_rect, caption_link)
+    }
+
+    fn raster_screen(cols: u16, rows: u16) -> Screen {
+        Screen {
+            cols,
+            rows,
+            content_cols: cols,
+            cells: vec![Cell::default(); usize::from(cols) * usize::from(rows)],
             button: None,
             scroll_target: None,
             status: String::new(),
             clip: CellRect {
                 x: 0,
                 y: 0,
-                width: 1,
-                height: 1,
+                width: cols,
+                height: rows.saturating_sub(1),
             },
             page_scroll_y: 0.0,
             scrollbar: None,
-        };
-        draw_raster_image(
+        }
+    }
+
+    fn draw_raster_css_rect(rect: BoxRect, image: &RasterImageData, screen: &mut Screen) {
+        draw_raster_image(raster_destination_rect(rect), image, screen);
+    }
+
+    fn raster_cell(image: RasterImageData, background: Color) -> Cell {
+        let mut screen = raster_screen(1, 2);
+        screen.cells[0].background = background;
+        draw_raster_css_rect(
             BoxRect {
                 x: 0.0,
                 y: 0.0,
@@ -3278,6 +3347,179 @@ mod tests {
         };
         assert_eq!(cell.foreground, red);
         assert_eq!(cell.background, red);
+    }
+
+    #[test]
+    fn raster_destination_preserves_source_bands_and_scroll_alignment() {
+        let red = Color::Rgb {
+            r: 240,
+            g: 20,
+            b: 30,
+        };
+        let blue = Color::Rgb {
+            r: 10,
+            g: 30,
+            b: 230,
+        };
+        let image = RasterImageData::new(1, 2, Arc::new(vec![240, 20, 30, 255, 10, 30, 230, 255]));
+        let rect = BoxRect {
+            x: 0.0,
+            y: 0.0,
+            width: 8.0,
+            height: 44.0,
+        };
+
+        let mut full = raster_screen(1, 4);
+        draw_raster_css_rect(rect, &image, &mut full);
+        assert!(has_raster_color(&full.cells[0], red));
+        assert!(
+            has_raster_color(&full.cells[1], blue),
+            "the final source band is retained"
+        );
+        assert_eq!(full.cells[2].symbol, ' ');
+
+        let mut clipped = raster_screen(1, 4);
+        draw_raster_css_rect(BoxRect { y: -20.0, ..rect }, &image, &mut clipped);
+        assert!(
+            has_raster_color(&clipped.cells[0], blue),
+            "sampling retains the full destination before viewport clipping"
+        );
+
+        let half_row = BoxRect {
+            y: 10.0,
+            height: 20.0,
+            ..rect
+        };
+        let mut before_scroll = raster_screen(1, 4);
+        draw_raster_css_rect(half_row, &image, &mut before_scroll);
+        let mut after_scroll = raster_screen(1, 4);
+        draw_raster_css_rect(
+            BoxRect {
+                y: -10.0,
+                ..half_row
+            },
+            &image,
+            &mut after_scroll,
+        );
+        assert!(has_raster_color(&before_scroll.cells[1], red));
+        assert!(
+            has_raster_color(&after_scroll.cells[0], red),
+            "one-row scroll preserves the half-row tie"
+        );
+    }
+
+    #[test]
+    fn raster_destination_keeps_tiny_images_in_their_midpoint_row_and_preserves_empty_boxes() {
+        let red = Color::Rgb {
+            r: 240,
+            g: 20,
+            b: 30,
+        };
+        let image = RasterImageData::new(1, 1, Arc::new(vec![240, 20, 30, 255]));
+        for (y, height) in [(8.0, 1.0), (14.0, 2.0)] {
+            let mut screen = raster_screen(1, 4);
+            draw_raster_css_rect(
+                BoxRect {
+                    x: 0.0,
+                    y,
+                    width: 8.0,
+                    height,
+                },
+                &image,
+                &mut screen,
+            );
+            assert!(
+                has_raster_color(&screen.cells[0], red),
+                "tiny image at y={y} stays in its midpoint row"
+            );
+            assert_eq!(screen.cells[1].symbol, ' ');
+        }
+
+        for rect in [
+            BoxRect {
+                x: 0.0,
+                y: 14.0,
+                width: 8.0,
+                height: 0.0,
+            },
+            BoxRect {
+                x: 0.0,
+                y: 14.0,
+                width: 0.0,
+                height: 20.0,
+            },
+        ] {
+            assert_eq!(raster_destination_rect(rect), rect);
+            let mut screen = raster_screen(1, 4);
+            draw_raster_css_rect(rect, &image, &mut screen);
+            assert!(screen.cells.iter().all(|cell| cell.symbol == ' '));
+        }
+    }
+
+    #[test]
+    fn raster_caption_projection_separates_flow_and_preserves_overlay() {
+        let content = r##"<img id="raster" src="raster.png"><p id="caption"><a id="caption-link" href="#detail">X</a></p>"##;
+        let gray = Color::Rgb {
+            r: 128,
+            g: 128,
+            b: 128,
+        };
+        let (_fixture, screen, image, caption, link) = raster_caption_screen("", content);
+        let row = linked_row(&screen, link).unwrap();
+        assert!(
+            image.y + image.height <= caption.y,
+            "CSS boxes are adjacent: {image:?} / {caption:?}"
+        );
+        assert!(has_raster_color(&screen.cells[0], gray));
+        assert!(has_raster_color(
+            &screen.cells[usize::from(screen.cols)],
+            gray
+        ));
+        assert_eq!(screen.link_at(0, row), Some(link));
+        let start = usize::from(row) * usize::from(screen.cols);
+        assert!(
+            (0..usize::from(screen.cols))
+                .all(|col| !has_raster_color(&screen.cells[start + col], gray)),
+            "raster cells stay above the linked caption:\n{}",
+            visible_frame(&screen)
+        );
+
+        let css = "#scene{position:relative;height:180px} #raster{position:absolute;top:100px;left:0} #caption{position:absolute;top:120px;left:0}";
+        let content = r##"<div id="scene"><img id="raster" src="raster.png"><p id="caption"><a id="caption-link" href="#detail">X</a></p></div>"##;
+        let (_fixture, overlay, image, caption, link) = raster_caption_screen(css, content);
+        let row = linked_row(&overlay, link).unwrap();
+        assert!(image.y < caption.y + caption.height && caption.y < image.y + image.height);
+        let start = usize::from(row) * usize::from(overlay.cols);
+        assert_eq!(overlay.link_at(0, row), Some(link));
+        assert!(has_raster_color(&overlay.cells[start + 1], gray));
+        assert!(overlay.row_text(row).contains("X▀"));
+    }
+
+    #[test]
+    fn raster_img_border_does_not_project_into_following_linked_caption() {
+        let content = r##"<img id="raster" src="raster.png"><p id="caption"><a id="caption-link" href="#detail">X</a></p>"##;
+        let (_fixture, screen, image, caption, link) =
+            raster_caption_screen("#raster{border:1px solid #ff00ff}", content);
+        let row = linked_row(&screen, link).unwrap();
+        let border = Color::Rgb {
+            r: 255,
+            g: 0,
+            b: 255,
+        };
+        assert!(
+            image.y + image.height <= caption.y,
+            "CSS boxes are adjacent: {image:?} / {caption:?}"
+        );
+        assert_eq!(screen.link_at(0, row), Some(link));
+        let start = usize::from(row) * usize::from(screen.cols);
+        assert!(
+            (start..start + usize::from(screen.cols)).all(|index| {
+                let cell = &screen.cells[index];
+                cell.border_directions == 0 || cell.foreground != border
+            }),
+            "IMG border crosses the caption row:\n{}",
+            visible_frame(&screen)
+        );
     }
 
     #[test]
