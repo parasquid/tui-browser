@@ -1,10 +1,11 @@
 use blitz_dom::NodeId;
-use blitz_dom::{BaseDocument, DocumentConfig, UserAgentStylesheet};
+use blitz_dom::{BaseDocument, DocumentConfig, GraphemeAdvanceProvider, UserAgentStylesheet};
 use blitz_html::HtmlDocument;
 use blitz_traits::shell::{ColorScheme, Viewport};
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
+use unicode_width::UnicodeWidthStr;
 
 pub mod reader;
 pub mod renderer;
@@ -23,6 +24,19 @@ pub(crate) fn configure_page_document(mut config: DocumentConfig) -> DocumentCon
         .ua_stylesheets
         .push(TUI_USER_AGENT_STYLESHEET.clone());
     config
+}
+
+pub fn terminal_grapheme_advance_provider() -> GraphemeAdvanceProvider {
+    Arc::new(|grapheme| UnicodeWidthStr::width(grapheme) as f32 * CHAR_WIDTH_PX as f32)
+}
+
+/// Configure terminal cell advances before the document's first layout pass.
+///
+/// Call after parsing and before `resolve`; streamed resource updates then reuse the same policy.
+pub fn configure_terminal_text_layout(document: &mut impl blitz_dom::Document) {
+    document
+        .inner_mut()
+        .set_grapheme_advance_provider(terminal_grapheme_advance_provider());
 }
 
 pub fn viewport_for_terminal(cols: u16, rows: u16) -> Viewport {
@@ -47,6 +61,7 @@ pub fn load_document(cols: u16, rows: u16) -> HtmlDocument {
         ..DocumentConfig::default()
     });
     let mut document = HtmlDocument::from_html(PAGE_HTML, config);
+    configure_terminal_text_layout(&mut document);
     document.resolve(0.0);
     document
 }
