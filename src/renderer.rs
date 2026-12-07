@@ -642,6 +642,12 @@ fn inline_text(document: &BaseDocument, node: &Node) -> Option<String> {
 
 fn draw_box(document: &BaseDocument, node_id: NodeId, rect: BoxRect, screen: &mut Screen) {
     let background = parse_color(&document.resolved_style_value(node_id, "background-color"));
+    let original_left = (rect.x / CHAR_WIDTH_PX as f32).floor() as i32;
+    let original_top = (rect.y / LINE_HEIGHT_PX as f32).floor() as i32;
+    let original_right =
+        (((rect.x + rect.width) / CHAR_WIDTH_PX as f32).ceil() as i32).saturating_sub(1);
+    let original_bottom =
+        (((rect.y + rect.height) / LINE_HEIGHT_PX as f32).ceil() as i32).saturating_sub(1);
     let (x, y, width, height) = pixel_rect(rect, screen);
     if let Some(background) = background {
         for row in y..y.saturating_add(height) {
@@ -661,95 +667,107 @@ fn draw_box(document: &BaseDocument, node_id: NodeId, rect: BoxRect, screen: &mu
         g: 73,
         b: 103,
     };
-    let border_enabled = |edge: &str| {
+    let border_width_enabled = |edge: &str| {
         pixel_value(&document.resolved_style_value(node_id, &format!("border-{edge}-width"))) > 0.0
     };
-    let top_enabled = border_enabled("top");
-    let right_enabled = border_enabled("right");
-    let bottom_enabled = border_enabled("bottom");
-    let left_enabled = border_enabled("left");
+    let border_color = |edge: &str| {
+        if border_width_enabled(edge) {
+            let value = document.resolved_style_value(node_id, &format!("border-{edge}-color"));
+            match parse_border_color(&value) {
+                Ok(Some(color)) => Some(color),
+                Ok(None) => None,
+                Err(()) => Some(default_border_color),
+            }
+        } else {
+            None
+        }
+    };
+    let top_color = border_color("top");
+    let right_color = border_color("right");
+    let bottom_color = border_color("bottom");
+    let left_color = border_color("left");
+    let top_enabled = top_color.is_some();
+    let right_enabled = right_color.is_some();
+    let bottom_enabled = bottom_color.is_some();
+    let left_enabled = left_color.is_some();
     if !(top_enabled || right_enabled || bottom_enabled || left_enabled) {
         return;
     }
-    let border_color = |edge: &str, enabled: bool| {
-        if enabled {
-            parse_color(&document.resolved_style_value(node_id, &format!("border-{edge}-color")))
-                .unwrap_or(default_border_color)
-        } else {
-            default_border_color
-        }
-    };
-    let top_color = border_color("top", top_enabled);
-    let right_color = border_color("right", right_enabled);
-    let bottom_color = border_color("bottom", bottom_enabled);
-    let left_color = border_color("left", left_enabled);
 
-    let right = x + width - 1;
-    let bottom = y + height - 1;
+    let content_right = i32::from(screen.cols);
+    let content_bottom = i32::from(screen.rows.saturating_sub(1));
+    let top_visible = (0..content_bottom).contains(&original_top);
+    let bottom_visible = (0..content_bottom).contains(&original_bottom);
+    let left_visible = (0..content_right).contains(&original_left);
+    let right_visible = (0..content_right).contains(&original_right);
     for col in x..x.saturating_add(width) {
-        if top_enabled {
+        if top_enabled && top_visible {
             set_symbol(
                 screen,
                 col,
-                y,
+                original_top as u16,
                 '─',
-                top_color,
-                background.unwrap_or_else(|| cell_background(screen, col, y)),
+                top_color.unwrap(),
+                background.unwrap_or_else(|| cell_background(screen, col, original_top as u16)),
             );
         }
-        if bottom_enabled {
+        if bottom_enabled && bottom_visible {
             set_symbol(
                 screen,
                 col,
-                bottom,
+                original_bottom as u16,
                 '─',
-                bottom_color,
-                background.unwrap_or_else(|| cell_background(screen, col, bottom)),
+                bottom_color.unwrap(),
+                background.unwrap_or_else(|| cell_background(screen, col, original_bottom as u16)),
             );
         }
     }
     for row in y..y.saturating_add(height) {
-        if left_enabled {
+        if left_enabled && left_visible {
             set_symbol(
                 screen,
-                x,
+                original_left as u16,
                 row,
                 '│',
-                left_color,
-                background.unwrap_or_else(|| cell_background(screen, x, row)),
+                left_color.unwrap(),
+                background.unwrap_or_else(|| cell_background(screen, original_left as u16, row)),
             );
         }
-        if right_enabled {
+        if right_enabled && right_visible {
             set_symbol(
                 screen,
-                right,
+                original_right as u16,
                 row,
                 '│',
-                right_color,
-                background.unwrap_or_else(|| cell_background(screen, right, row)),
+                right_color.unwrap(),
+                background.unwrap_or_else(|| cell_background(screen, original_right as u16, row)),
             );
         }
     }
     let corners = [
         (
-            x,
-            y,
-            (top_enabled && left_enabled).then_some(('┌', top_color)),
+            original_left as u16,
+            original_top as u16,
+            (top_enabled && top_visible && left_enabled && left_visible)
+                .then_some(('┌', top_color.unwrap_or(default_border_color))),
         ),
         (
-            right,
-            y,
-            (top_enabled && right_enabled).then_some(('┐', top_color)),
+            original_right as u16,
+            original_top as u16,
+            (top_enabled && top_visible && right_enabled && right_visible)
+                .then_some(('┐', top_color.unwrap_or(default_border_color))),
         ),
         (
-            x,
-            bottom,
-            (bottom_enabled && left_enabled).then_some(('└', bottom_color)),
+            original_left as u16,
+            original_bottom as u16,
+            (bottom_enabled && bottom_visible && left_enabled && left_visible)
+                .then_some(('└', bottom_color.unwrap_or(default_border_color))),
         ),
         (
-            right,
-            bottom,
-            (bottom_enabled && right_enabled).then_some(('┘', bottom_color)),
+            original_right as u16,
+            original_bottom as u16,
+            (bottom_enabled && bottom_visible && right_enabled && right_visible)
+                .then_some(('┘', bottom_color.unwrap_or(default_border_color))),
         ),
     ];
     for (col, row, corner) in corners {
@@ -1446,30 +1464,23 @@ fn draw_raster_image(rect: BoxRect, image: &RasterImageData, screen: &mut Screen
         return;
     }
     let bytes = image.data.data();
-    if bytes.len() < image.width as usize * image.height as usize * 4 {
+    let Some(required_bytes) = (image.width as usize)
+        .checked_mul(image.height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+    else {
+        return;
+    };
+    if bytes.len() < required_bytes {
         return;
     }
     let (x, y, width, height) = pixel_rect(rect, screen);
     for row in y..y.saturating_add(height) {
-        let source_y_top = (((f32::from(row) + 0.25) * LINE_HEIGHT_PX as f32 - rect.y)
-            / rect.height
-            * image.height as f32)
-            .floor()
-            .clamp(0.0, (image.height - 1) as f32) as u32;
-        let source_y_bottom = (((f32::from(row) + 0.75) * LINE_HEIGHT_PX as f32 - rect.y)
-            / rect.height
-            * image.height as f32)
-            .floor()
-            .clamp(0.0, (image.height - 1) as f32) as u32;
         for col in x..x.saturating_add(width) {
-            let source_x = (((f32::from(col) + 0.5) * CHAR_WIDTH_PX as f32 - rect.x) / rect.width
-                * image.width as f32)
-                .floor()
-                .clamp(0.0, (image.width - 1) as f32) as u32;
-            let foreground = sample_image_color(image, bytes, source_x, source_y_top);
-            let background = sample_image_color(image, bytes, source_x, source_y_bottom);
             if let Some(cell) = get_cell_mut(screen, col, row) {
-                cell.symbol = '▀';
+                let underlay = rgb_channels(cell.background);
+                let quadrants = sample_image_quadrants(rect, image, bytes, col, row, underlay);
+                let (symbol, foreground, background) = fit_quadrant_colors(&quadrants);
+                cell.symbol = symbol;
                 cell.foreground = foreground;
                 cell.background = background;
                 cell.continuation = false;
@@ -1479,13 +1490,219 @@ fn draw_raster_image(rect: BoxRect, image: &RasterImageData, screen: &mut Screen
     }
 }
 
-fn sample_image_color(image: &RasterImageData, bytes: &[u8], x: u32, y: u32) -> Color {
-    let index = ((y as usize * image.width as usize) + x as usize) * 4;
-    Color::Rgb {
-        r: bytes[index],
-        g: bytes[index + 1],
-        b: bytes[index + 2],
+fn sample_image_quadrants(
+    rect: BoxRect,
+    image: &RasterImageData,
+    bytes: &[u8],
+    col: u16,
+    row: u16,
+    underlay: [f64; 3],
+) -> [[f64; 3]; 4] {
+    const SAMPLE_OFFSETS: [f32; 2] = [0.25, 0.75];
+    let mut sums = [[0.0; 3]; 4];
+    let mut counts = [0usize; 4];
+
+    for quadrant in 0..4 {
+        let x_origin = if quadrant % 2 == 0 { 0.0 } else { 0.5 };
+        let y_origin = if quadrant < 2 { 0.0 } else { 0.5 };
+        for y_offset in SAMPLE_OFFSETS {
+            let screen_y = (f32::from(row) + y_origin + y_offset * 0.5) * LINE_HEIGHT_PX as f32;
+            if screen_y < rect.y || screen_y >= rect.y + rect.height {
+                continue;
+            }
+            let source_y = ((screen_y - rect.y) / rect.height * image.height as f32).floor() as u32;
+            for x_offset in SAMPLE_OFFSETS {
+                let screen_x = (f32::from(col) + x_origin + x_offset * 0.5) * CHAR_WIDTH_PX as f32;
+                if screen_x < rect.x || screen_x >= rect.x + rect.width {
+                    continue;
+                }
+                let source_x =
+                    ((screen_x - rect.x) / rect.width * image.width as f32).floor() as u32;
+                if let Some(color) = sample_image_color(image, bytes, source_x, source_y, underlay)
+                {
+                    for channel in 0..3 {
+                        sums[quadrant][channel] += color[channel];
+                    }
+                    counts[quadrant] += 1;
+                }
+            }
+        }
     }
+
+    std::array::from_fn(|quadrant| {
+        if counts[quadrant] == 0 {
+            underlay
+        } else {
+            std::array::from_fn(|channel| sums[quadrant][channel] / counts[quadrant] as f64)
+        }
+    })
+}
+
+fn sample_image_color(
+    image: &RasterImageData,
+    bytes: &[u8],
+    x: u32,
+    y: u32,
+    underlay: [f64; 3],
+) -> Option<[f64; 3]> {
+    if x >= image.width || y >= image.height {
+        return None;
+    }
+    let index = (y as usize)
+        .checked_mul(image.width as usize)?
+        .checked_add(x as usize)?
+        .checked_mul(4)?;
+    let pixel = bytes.get(index..index + 4)?;
+    let alpha = f64::from(pixel[3]) / 255.0;
+    Some(std::array::from_fn(|channel| {
+        f64::from(pixel[channel]) * alpha + underlay[channel] * (1.0 - alpha)
+    }))
+}
+
+fn fit_quadrant_colors(quadrants: &[[f64; 3]; 4]) -> (char, Color, Color) {
+    // Put the existing horizontal half-block first so flat cells and equal-error
+    // fits retain the previous output.
+    const PATTERNS: [(char, u8); 16] = [
+        ('▀', 0b0011),
+        ('▄', 0b1100),
+        ('▌', 0b0101),
+        ('▐', 0b1010),
+        ('▚', 0b1001),
+        ('▞', 0b0110),
+        ('▘', 0b0001),
+        ('▝', 0b0010),
+        ('▖', 0b0100),
+        ('▗', 0b1000),
+        ('▛', 0b0111),
+        ('▜', 0b1011),
+        ('▙', 0b1101),
+        ('▟', 0b1110),
+        ('█', 0b1111),
+        (' ', 0b0000),
+    ];
+    let mut best = ('▀', Color::Reset, Color::Reset);
+    let mut best_error = f64::INFINITY;
+
+    for (symbol, foreground_mask) in PATTERNS {
+        let mut foreground = [0.0; 3];
+        let mut background = [0.0; 3];
+        let mut foreground_count = 0usize;
+        let mut background_count = 0usize;
+        for (quadrant, color) in quadrants.iter().enumerate() {
+            let (sum, count) = if foreground_mask & (1 << quadrant) != 0 {
+                (&mut foreground, &mut foreground_count)
+            } else {
+                (&mut background, &mut background_count)
+            };
+            for channel in 0..3 {
+                sum[channel] += color[channel];
+            }
+            *count += 1;
+        }
+
+        if foreground_count == 0 {
+            foreground = background;
+        } else {
+            for channel in &mut foreground {
+                *channel /= foreground_count as f64;
+            }
+        }
+        if background_count == 0 {
+            background = foreground;
+        } else {
+            for channel in &mut background {
+                *channel /= background_count as f64;
+            }
+        }
+
+        let error = quadrants
+            .iter()
+            .enumerate()
+            .map(|(quadrant, color)| {
+                let mean = if foreground_mask & (1 << quadrant) != 0 {
+                    foreground
+                } else {
+                    background
+                };
+                (0..3)
+                    .map(|channel| (color[channel] - mean[channel]).powi(2))
+                    .sum::<f64>()
+            })
+            .sum::<f64>();
+        if error < best_error {
+            best_error = error;
+            best = (symbol, rgb_color(foreground), rgb_color(background));
+        }
+    }
+    best
+}
+
+fn rgb_color(channels: [f64; 3]) -> Color {
+    Color::Rgb {
+        r: channels[0].round().clamp(0.0, 255.0) as u8,
+        g: channels[1].round().clamp(0.0, 255.0) as u8,
+        b: channels[2].round().clamp(0.0, 255.0) as u8,
+    }
+}
+
+fn rgb_channels(color: Color) -> [f64; 3] {
+    let (r, g, b) = match color {
+        Color::Reset => (10, 16, 32),
+        Color::Black => (0, 0, 0),
+        Color::DarkGrey => (128, 128, 128),
+        Color::Red => (255, 0, 0),
+        Color::DarkRed => (128, 0, 0),
+        Color::Green => (0, 255, 0),
+        Color::DarkGreen => (0, 128, 0),
+        Color::Yellow => (255, 255, 0),
+        Color::DarkYellow => (128, 128, 0),
+        Color::Blue => (0, 0, 255),
+        Color::DarkBlue => (0, 0, 128),
+        Color::Magenta => (255, 0, 255),
+        Color::DarkMagenta => (128, 0, 128),
+        Color::Cyan => (0, 255, 255),
+        Color::DarkCyan => (0, 128, 128),
+        Color::White => (255, 255, 255),
+        Color::Grey => (192, 192, 192),
+        Color::Rgb { r, g, b } => (r, g, b),
+        Color::AnsiValue(value) => ansi_rgb(value),
+    };
+    [f64::from(r), f64::from(g), f64::from(b)]
+}
+
+fn ansi_rgb(value: u8) -> (u8, u8, u8) {
+    const ANSI_16: [(u8, u8, u8); 16] = [
+        (0, 0, 0),
+        (128, 0, 0),
+        (0, 128, 0),
+        (128, 128, 0),
+        (0, 0, 128),
+        (128, 0, 128),
+        (0, 128, 128),
+        (192, 192, 192),
+        (128, 128, 128),
+        (255, 0, 0),
+        (0, 255, 0),
+        (255, 255, 0),
+        (0, 0, 255),
+        (255, 0, 255),
+        (0, 255, 255),
+        (255, 255, 255),
+    ];
+    if value < 16 {
+        return ANSI_16[usize::from(value)];
+    }
+    if value < 232 {
+        let component = |index: u8| if index == 0 { 0 } else { 55 + index * 40 };
+        let value = value - 16;
+        return (
+            component(value / 36),
+            component((value / 6) % 6),
+            component(value % 6),
+        );
+    }
+    let gray = 8 + (value - 232) * 10;
+    (gray, gray, gray)
 }
 
 fn draw_status(screen: &mut Screen) {
@@ -1719,6 +1936,44 @@ fn parse_color(value: &str) -> Option<Color> {
     }
 }
 
+fn parse_border_color(value: &str) -> Result<Option<Color>, ()> {
+    let value = value.trim().to_ascii_lowercase();
+    if value == "transparent" {
+        return Ok(None);
+    }
+    if let Some(contents) = value
+        .strip_prefix("rgba(")
+        .and_then(|value| value.strip_suffix(')'))
+    {
+        let components = contents.split(',').map(str::trim).collect::<Vec<_>>();
+        if components.len() != 4 {
+            return Err(());
+        }
+        let r = parse_color_channel(components[0])?;
+        let g = parse_color_channel(components[1])?;
+        let b = parse_color_channel(components[2])?;
+        let alpha = components[3]
+            .strip_suffix('%')
+            .map(|percent| percent.parse::<f32>().map(|percent| percent / 100.0))
+            .unwrap_or_else(|| components[3].parse::<f32>())
+            .map_err(|_| ())?;
+        if alpha <= 0.0 {
+            return Ok(None);
+        }
+        return Ok(Some(Color::Rgb { r, g, b }));
+    }
+    parse_color(&value).map(Some).ok_or(())
+}
+
+fn parse_color_channel(value: &str) -> Result<u8, ()> {
+    if let Some(percent) = value.strip_suffix('%') {
+        let percent = percent.parse::<f32>().map_err(|_| ())?;
+        return Ok((percent.clamp(0.0, 100.0) * 2.55).round() as u8);
+    }
+    let channel = value.parse::<f32>().map_err(|_| ())?;
+    Ok(channel.clamp(0.0, 255.0).round() as u8)
+}
+
 fn pixel_value(value: &str) -> f32 {
     value.trim_end_matches("px").trim().parse().unwrap_or(0.0)
 }
@@ -1732,6 +1987,7 @@ mod tests {
         fs,
         io::Cursor,
         path::PathBuf,
+        sync::Arc,
         sync::atomic::{AtomicU64, Ordering},
     };
 
@@ -1753,6 +2009,52 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn raster_cell(image: RasterImageData, background: Color) -> Cell {
+        let mut screen = Screen {
+            cols: 1,
+            rows: 2,
+            cells: vec![Cell {
+                background,
+                ..Cell::default()
+            }],
+            button: None,
+            scroll_target: None,
+            status: String::new(),
+            clip: CellRect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            page_scroll_y: 0.0,
+        };
+        draw_raster_image(
+            BoxRect {
+                x: 0.0,
+                y: 0.0,
+                width: CHAR_WIDTH_PX as f32,
+                height: LINE_HEIGHT_PX as f32,
+            },
+            &image,
+            &mut screen,
+        );
+        screen.cells[0]
+    }
+
+    fn quadrant_raster(colors: [[u8; 4]; 4]) -> RasterImageData {
+        let width = 16;
+        let height = 16;
+        let mut pixels = vec![0; width * height * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let quadrant = usize::from(y >= height / 2) * 2 + usize::from(x >= width / 2);
+                let index = (y * width + x) * 4;
+                pixels[index..index + 4].copy_from_slice(&colors[quadrant]);
+            }
+        }
+        RasterImageData::new(width as u32, height as u32, Arc::new(pixels))
     }
 
     #[test]
@@ -1981,6 +2283,201 @@ mod tests {
             },
             "the underline keeps its CSS border color"
         );
+    }
+
+    #[test]
+    fn transparent_border_colors_are_not_replaced_with_visible_defaults() {
+        for (border_color, expected_symbol, expected_foreground) in [
+            ("rgba(40, 50, 60, 0)", ' ', None),
+            (
+                "rgba(40, 50, 60, 0.5)",
+                '┌',
+                Some(Color::Rgb {
+                    r: 40,
+                    g: 50,
+                    b: 60,
+                }),
+            ),
+            (
+                "rgba(0, 0, 0, 1)",
+                '┌',
+                Some(Color::Rgb { r: 0, g: 0, b: 0 }),
+            ),
+        ] {
+            let html = format!(
+                "<!doctype html><html><head><style>html,body{{margin:0}}#box{{width:24px;height:20px;border:2px solid {border_color}}}</style></head><body><div id='box'></div></body></html>"
+            );
+            let mut document = HtmlDocument::from_html(
+                &html,
+                DocumentConfig {
+                    viewport: Some(crate::viewport_for_terminal(20, 6)),
+                    ..DocumentConfig::default()
+                },
+            );
+            document.resolve(0.0);
+            let rect = crate::element_rect(&document, "#box").unwrap();
+            let screen = render_document(&document, 20, 6, "20×6");
+            let (x, y, _, _) = pixel_rect(rect, &screen);
+            let corner = screen.cells[usize::from(y) * usize::from(screen.cols) + usize::from(x)];
+            assert_eq!(
+                corner.symbol, expected_symbol,
+                "border color: {border_color}"
+            );
+            assert_eq!(
+                corner.background,
+                Color::Rgb {
+                    r: 10,
+                    g: 16,
+                    b: 32,
+                },
+                "border color: {border_color}"
+            );
+            if let Some(expected_foreground) = expected_foreground {
+                assert_eq!(
+                    corner.foreground, expected_foreground,
+                    "border color: {border_color}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cropped_boxes_do_not_draw_edges_at_the_viewport_boundary() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0}
+            #top-left{position:absolute;left:-8px;top:-20px;width:56px;height:80px;border:1px solid #ff0000}
+            #bottom{position:absolute;left:80px;top:0;width:56px;height:120px;border:1px solid #00ff00}
+        </style></head><body><div id="top-left"></div><div id="bottom"></div></body></html>"#;
+        let mut document = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_terminal(20, 5)),
+                ..DocumentConfig::default()
+            },
+        );
+        document.resolve(0.0);
+        let screen = render_document(&document, 20, 5, "20×5");
+        let row_text = |row| screen.row_text(row);
+        let top_left_rect = crate::element_rect(&document, "#top-left").unwrap();
+        let top_left_right = (((top_left_rect.x + top_left_rect.width) / CHAR_WIDTH_PX as f32)
+            .ceil() as i32
+            - 1) as usize;
+        let bottom_rect = crate::element_rect(&document, "#bottom").unwrap();
+        let bottom_left = (bottom_rect.x / CHAR_WIDTH_PX as f32).floor() as usize;
+
+        assert_eq!(row_text(0).chars().nth(1), Some(' '), "cropped top border");
+        assert_eq!(
+            row_text(0).chars().nth(top_left_right),
+            Some('│'),
+            "visible right side"
+        );
+        assert_eq!(row_text(0).chars().nth(0), Some(' '), "cropped left side");
+        assert_eq!(
+            row_text(3).chars().nth(bottom_left),
+            Some('│'),
+            "visible side above cropped bottom"
+        );
+        assert_eq!(
+            row_text(3).chars().nth(bottom_left + 1),
+            Some(' '),
+            "cropped bottom border"
+        );
+    }
+
+    #[test]
+    fn raster_image_uses_vertical_half_blocks_for_vertical_edges() {
+        let image = quadrant_raster([
+            [240, 20, 30, 255],
+            [10, 30, 230, 255],
+            [240, 20, 30, 255],
+            [10, 30, 230, 255],
+        ]);
+        let cell = raster_cell(image, Color::Rgb { r: 0, g: 0, b: 0 });
+
+        assert_eq!(cell.symbol, '▌');
+        assert_eq!(
+            cell.foreground,
+            Color::Rgb {
+                r: 240,
+                g: 20,
+                b: 30
+            }
+        );
+        assert_eq!(
+            cell.background,
+            Color::Rgb {
+                r: 10,
+                g: 30,
+                b: 230
+            }
+        );
+    }
+
+    #[test]
+    fn raster_image_uses_quadrant_blocks_for_diagonal_edges() {
+        let image = quadrant_raster([
+            [240, 20, 30, 255],
+            [10, 30, 230, 255],
+            [10, 30, 230, 255],
+            [240, 20, 30, 255],
+        ]);
+        let cell = raster_cell(image, Color::Rgb { r: 0, g: 0, b: 0 });
+
+        assert_eq!(cell.symbol, '▚');
+        assert_eq!(
+            cell.foreground,
+            Color::Rgb {
+                r: 240,
+                g: 20,
+                b: 30
+            }
+        );
+        assert_eq!(
+            cell.background,
+            Color::Rgb {
+                r: 10,
+                g: 30,
+                b: 230
+            }
+        );
+    }
+
+    #[test]
+    fn raster_image_composites_transparent_pixels_over_the_cell_background() {
+        let background = Color::Rgb {
+            r: 20,
+            g: 40,
+            b: 60,
+        };
+        let transparent = RasterImageData::new(1, 1, Arc::new(vec![255, 0, 0, 0]));
+        let cell = raster_cell(transparent, background);
+        assert_eq!(cell.foreground, background);
+        assert_eq!(cell.background, background);
+
+        let translucent = RasterImageData::new(1, 1, Arc::new(vec![220, 20, 60, 128]));
+        let cell = raster_cell(translucent, background);
+        let blended = Color::Rgb {
+            r: 120,
+            g: 30,
+            b: 60,
+        };
+        assert_eq!(cell.foreground, blended);
+        assert_eq!(cell.background, blended);
+    }
+
+    #[test]
+    fn solid_raster_image_keeps_the_horizontal_half_block() {
+        let image = quadrant_raster([[220, 20, 60, 255]; 4]);
+        let cell = raster_cell(image, Color::Rgb { r: 0, g: 0, b: 0 });
+
+        assert_eq!(cell.symbol, '▀');
+        let red = Color::Rgb {
+            r: 220,
+            g: 20,
+            b: 60,
+        };
+        assert_eq!(cell.foreground, red);
+        assert_eq!(cell.background, red);
     }
 
     #[test]

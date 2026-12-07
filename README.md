@@ -22,6 +22,6 @@ Start at about 147 columns by 33 rows. Click the button in the article, or press
 
 The [demo page](src/page.html) contains the HTML, CSS media query, and JavaScript. Blitz parses the HTML and uses Stylo and Taffy for styling and box layout. Our renderer maps boxes and text to terminal cells and draws them with Crossterm. The CSS viewport assigns eight pixels per column. The prototype uses Blitz and Stylo without embedding the Servo browser engine.
 
-The reader draws decoded raster images with two colors per cell using the upper half-block character `▀`. The bundled demo runs its own script in V8 through `deno_core`. Its Rust binding exposes `document.querySelector()` and `textContent` on the same document Blitz lays out.
+The reader samples four quadrants of each image cell and chooses a block character and two colors to represent them. Transparent pixels blend into the page background. The bundled demo runs its own script in V8 through `deno_core`. Its Rust binding exposes `document.querySelector()` and `textContent` on the same document Blitz lays out.
 
 Run the checks with `cargo test --locked`. The first build needs access to Cargo dependencies and the prebuilt V8 library for a supported target.
