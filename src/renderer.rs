@@ -19,6 +19,7 @@ struct Cell {
     symbol: char,
     foreground: Color,
     background: Color,
+    border_directions: u8,
     continuation: bool,
     link: Option<NodeId>,
 }
@@ -37,6 +38,7 @@ impl Default for Cell {
                 g: 16,
                 b: 32,
             },
+            border_directions: 0,
             continuation: false,
             link: None,
         }
@@ -49,6 +51,15 @@ pub struct CellRect {
     pub y: u16,
     pub width: u16,
     pub height: u16,
+}
+
+#[derive(Clone, Copy)]
+struct CollapsedTableBorderClip {
+    visible: CellRect,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
 }
 
 impl CellRect {
@@ -455,7 +466,9 @@ fn draw_subtree(
                 "html" | "head" | "body" | "script" | "style" | "meta" | "title"
             )
         {
-            draw_box(document, node_id, rect, screen);
+            let border_clip =
+                collapsed_table_border_clip(document, node_id, screen, is_fixed, cache);
+            draw_box(document, node_id, rect, screen, border_clip);
             if tag == "img" {
                 draw_image(node, rect, screen);
             } else {
@@ -666,7 +679,78 @@ fn inline_text(document: &BaseDocument, node: &Node) -> Option<String> {
     saw_text.then(|| result.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
-fn draw_box(document: &BaseDocument, node_id: NodeId, rect: BoxRect, screen: &mut Screen) {
+fn collapsed_table_border_clip(
+    document: &BaseDocument,
+    node_id: NodeId,
+    screen: &Screen,
+    is_fixed: bool,
+    cache: &mut RenderCache,
+) -> Option<CollapsedTableBorderClip> {
+    let node = document.get_node(node_id)?;
+    let tag = node.element_data()?.name.local.as_ref();
+    if !matches!(tag, "td" | "th")
+        || document.resolved_style_value(node_id, "display") != "table-cell"
+    {
+        return None;
+    }
+
+    let row_id = node.parent?;
+    let row = document.get_node(row_id)?;
+    if row
+        .element_data()
+        .is_none_or(|element| element.name.local.to_string() != "tr")
+        || document.resolved_style_value(row_id, "display") != "table-row"
+    {
+        return None;
+    }
+
+    let mut ancestor = row.parent;
+    while let Some(ancestor_id) = ancestor {
+        let parent = document.get_node(ancestor_id)?;
+        if parent
+            .element_data()
+            .is_some_and(|element| element.name.local.to_string() == "table")
+        {
+            if !matches!(
+                document
+                    .resolved_style_value(ancestor_id, "display")
+                    .as_str(),
+                "table" | "inline table"
+            ) || document.resolved_style_value(ancestor_id, "border-collapse") != "collapse"
+            {
+                return None;
+            }
+            let table_rect = node_rect(document, parent, screen, is_fixed, cache);
+            let (x, y, width, height) = pixel_rect(table_rect, screen);
+            return Some(CollapsedTableBorderClip {
+                visible: CellRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                }
+                .intersect(screen.clip),
+                left: (table_rect.x / CHAR_WIDTH_PX as f32).floor() as i32,
+                top: (table_rect.y / LINE_HEIGHT_PX as f32).floor() as i32,
+                right: (((table_rect.x + table_rect.width) / CHAR_WIDTH_PX as f32).ceil() as i32)
+                    .saturating_sub(1),
+                bottom: (((table_rect.y + table_rect.height) / LINE_HEIGHT_PX as f32).ceil()
+                    as i32)
+                    .saturating_sub(1),
+            });
+        }
+        ancestor = parent.parent;
+    }
+    None
+}
+
+fn draw_box(
+    document: &BaseDocument,
+    node_id: NodeId,
+    rect: BoxRect,
+    screen: &mut Screen,
+    border_clip: Option<CollapsedTableBorderClip>,
+) {
     let background = parse_color(&document.resolved_style_value(node_id, "background-color"));
     let original_left = (rect.x / CHAR_WIDTH_PX as f32).floor() as i32;
     let original_top = (rect.y / LINE_HEIGHT_PX as f32).floor() as i32;
@@ -720,53 +804,76 @@ fn draw_box(document: &BaseDocument, node_id: NodeId, rect: BoxRect, screen: &mu
         return;
     }
 
+    let visible_bounds = CellRect {
+        x,
+        y,
+        width,
+        height,
+    };
+    let border_bounds = border_clip
+        .map(|clip| visible_bounds.intersect(clip.visible))
+        .unwrap_or(visible_bounds);
+    let border_right = border_bounds.x.saturating_add(border_bounds.width);
+    let border_bottom = border_bounds.y.saturating_add(border_bounds.height);
     let content_right = i32::from(screen.cols);
     let content_bottom = i32::from(screen.rows.saturating_sub(1));
-    let top_visible = (0..content_bottom).contains(&original_top);
-    let bottom_visible = (0..content_bottom).contains(&original_bottom);
-    let left_visible = (0..content_right).contains(&original_left);
-    let right_visible = (0..content_right).contains(&original_right);
-    for col in x..x.saturating_add(width) {
+    let top_visible = (0..content_bottom).contains(&original_top)
+        && i32::from(border_bounds.y) <= original_top
+        && original_top < i32::from(border_bottom);
+    let bottom_visible = (0..content_bottom).contains(&original_bottom)
+        && i32::from(border_bounds.y) <= original_bottom
+        && original_bottom < i32::from(border_bottom);
+    let left_visible = (0..content_right).contains(&original_left)
+        && i32::from(border_bounds.x) <= original_left
+        && original_left < i32::from(border_right);
+    let right_visible = (0..content_right).contains(&original_right)
+        && i32::from(border_bounds.x) <= original_right
+        && original_right < i32::from(border_right);
+    for col in border_bounds.x..border_right {
         if top_enabled && top_visible {
-            set_symbol(
+            set_box_border_symbol(
                 screen,
                 col,
                 original_top as u16,
                 '─',
                 top_color.unwrap(),
                 background.unwrap_or_else(|| cell_background(screen, col, original_top as u16)),
+                border_clip,
             );
         }
         if bottom_enabled && bottom_visible {
-            set_symbol(
+            set_box_border_symbol(
                 screen,
                 col,
                 original_bottom as u16,
                 '─',
                 bottom_color.unwrap(),
                 background.unwrap_or_else(|| cell_background(screen, col, original_bottom as u16)),
+                border_clip,
             );
         }
     }
-    for row in y..y.saturating_add(height) {
+    for row in border_bounds.y..border_bottom {
         if left_enabled && left_visible {
-            set_symbol(
+            set_box_border_symbol(
                 screen,
                 original_left as u16,
                 row,
                 '│',
                 left_color.unwrap(),
                 background.unwrap_or_else(|| cell_background(screen, original_left as u16, row)),
+                border_clip,
             );
         }
         if right_enabled && right_visible {
-            set_symbol(
+            set_box_border_symbol(
                 screen,
                 original_right as u16,
                 row,
                 '│',
                 right_color.unwrap(),
                 background.unwrap_or_else(|| cell_background(screen, original_right as u16, row)),
+                border_clip,
             );
         }
     }
@@ -798,13 +905,14 @@ fn draw_box(document: &BaseDocument, node_id: NodeId, rect: BoxRect, screen: &mu
     ];
     for (col, row, corner) in corners {
         if let Some((symbol, color)) = corner {
-            set_symbol(
+            set_box_border_symbol(
                 screen,
                 col,
                 row,
                 symbol,
                 color,
                 background.unwrap_or_else(|| cell_background(screen, col, row)),
+                border_clip,
             );
         }
     }
@@ -1138,6 +1246,7 @@ fn draw_inline_run_text(
                 let target = (col - 1).clamp(0, i16::MAX as isize) as u16;
                 if let Some(cell) = get_cell_mut(screen, target, row) {
                     cell.symbol = character;
+                    cell.border_directions = 0;
                 }
             }
             continue;
@@ -1422,6 +1531,7 @@ fn draw_text_runs(
                 let target = (col as usize).saturating_sub(1) as u16;
                 if let Some(cell) = get_cell_mut(screen, target, row as u16) {
                     cell.symbol = glyph.character;
+                    cell.border_directions = 0;
                 }
             }
             index += 1;
@@ -1555,6 +1665,7 @@ fn draw_raster_image(rect: BoxRect, image: &RasterImageData, screen: &mut Screen
                 let quadrants = sample_image_quadrants(rect, image, bytes, col, row, underlay);
                 let (symbol, foreground, background) = fit_quadrant_colors(&quadrants);
                 cell.symbol = symbol;
+                cell.border_directions = 0;
                 cell.foreground = foreground;
                 cell.background = background;
                 cell.continuation = false;
@@ -1816,6 +1927,7 @@ fn draw_status(screen: &mut Screen) {
         let index = usize::from(row) * usize::from(screen.cols) + col;
         if let Some(cell) = screen.cells.get_mut(index) {
             cell.symbol = ch;
+            cell.border_directions = 0;
             cell.foreground = Color::Rgb {
                 r: 144,
                 g: 162,
@@ -1923,9 +2035,93 @@ fn set_symbol(
 ) {
     if let Some(cell) = get_cell_mut(screen, col, row) {
         cell.symbol = symbol;
+        cell.border_directions = border_directions(symbol).unwrap_or(0);
         cell.foreground = foreground;
         cell.background = background;
     }
+}
+
+fn set_box_border_symbol(
+    screen: &mut Screen,
+    col: u16,
+    row: u16,
+    symbol: char,
+    foreground: Color,
+    background: Color,
+    border_clip: Option<CollapsedTableBorderClip>,
+) {
+    let mut symbol = symbol;
+    if let Some(clip) = border_clip {
+        let at_table_edge = i32::from(col) == clip.left
+            || i32::from(col) == clip.right
+            || i32::from(row) == clip.top
+            || i32::from(row) == clip.bottom;
+        if at_table_edge {
+            let index = usize::from(row) * usize::from(screen.cols) + usize::from(col);
+            if let Some(existing) = screen
+                .cells
+                .get(index)
+                .map(|cell| cell.border_directions)
+                .filter(|directions| *directions != 0)
+                && let Some(new) = border_directions(symbol)
+            {
+                let mut directions = existing | new;
+                if i32::from(col) == clip.left {
+                    directions &= !BORDER_LEFT;
+                }
+                if i32::from(col) == clip.right {
+                    directions &= !BORDER_RIGHT;
+                }
+                if i32::from(row) == clip.top {
+                    directions &= !BORDER_UP;
+                }
+                if i32::from(row) == clip.bottom {
+                    directions &= !BORDER_DOWN;
+                }
+                symbol = border_symbol(directions).unwrap_or(symbol);
+            }
+        }
+    }
+    set_symbol(screen, col, row, symbol, foreground, background);
+}
+
+const BORDER_LEFT: u8 = 0b0001;
+const BORDER_RIGHT: u8 = 0b0010;
+const BORDER_UP: u8 = 0b0100;
+const BORDER_DOWN: u8 = 0b1000;
+
+fn border_directions(symbol: char) -> Option<u8> {
+    Some(match symbol {
+        '─' => BORDER_LEFT | BORDER_RIGHT,
+        '│' => BORDER_UP | BORDER_DOWN,
+        '┌' => BORDER_RIGHT | BORDER_DOWN,
+        '┐' => BORDER_LEFT | BORDER_DOWN,
+        '└' => BORDER_RIGHT | BORDER_UP,
+        '┘' => BORDER_LEFT | BORDER_UP,
+        '├' => BORDER_RIGHT | BORDER_UP | BORDER_DOWN,
+        '┤' => BORDER_LEFT | BORDER_UP | BORDER_DOWN,
+        '┬' => BORDER_LEFT | BORDER_RIGHT | BORDER_DOWN,
+        '┴' => BORDER_LEFT | BORDER_RIGHT | BORDER_UP,
+        '┼' => BORDER_LEFT | BORDER_RIGHT | BORDER_UP | BORDER_DOWN,
+        _ => return None,
+    })
+}
+
+fn border_symbol(directions: u8) -> Option<char> {
+    Some(match directions {
+        0b0011 => '─',
+        0b1100 => '│',
+        0b1010 => '┌',
+        0b1001 => '┐',
+        0b0110 => '└',
+        0b0101 => '┘',
+        0b1110 => '├',
+        0b1101 => '┤',
+        0b1011 => '┬',
+        0b0111 => '┴',
+        0b1111 => '┼',
+        _ => return None,
+    })
 }
 
 fn write_text_cell(
@@ -1938,6 +2134,7 @@ fn write_text_cell(
 ) {
     if let Some(cell) = get_cell_mut(screen, col, row) {
         cell.symbol = symbol;
+        cell.border_directions = 0;
         cell.foreground = foreground;
         if let Some(background) = background {
             cell.background = background;
@@ -2131,6 +2328,54 @@ mod tests {
             }
         }
         RasterImageData::new(width as u32, height as u32, Arc::new(pixels))
+    }
+
+    fn collapsed_infobox_screen() -> (Screen, CellRect, u16) {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0}
+            table{width:320px;table-layout:fixed;border:2px solid #34445a;border-collapse:collapse}
+            td{height:32px;padding:0 4px;border-top:2px solid #a2a9b1}
+            td:first-child{width:88px}
+        </style></head><body>
+            <table id="target">
+                <tbody>
+                    <tr><td colspan="2">Infobox title</td></tr>
+                    <tr><td>Born</td><td id="divider">Place and date</td></tr>
+                    <tr><td>Service</td><td>Years and details</td></tr>
+                </tbody>
+            </table>
+        </body></html>"#;
+        let mut document = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_terminal(60, 12)),
+                ..DocumentConfig::default()
+            },
+        );
+        document.resolve(0.0);
+        let table_rect = crate::element_rect(&document, "#target").unwrap();
+        let divider_rect = crate::element_rect(&document, "#divider").unwrap();
+        let screen = render_document(&document, 60, 12, "60×12");
+        let (x, y, width, height) = pixel_rect(table_rect, &screen);
+        let (_, divider_y, divider_width, _) = pixel_rect(divider_rect, &screen);
+        assert!(width > 0 && height > 0 && divider_width > 0);
+        (
+            screen,
+            CellRect {
+                x,
+                y,
+                width,
+                height,
+            },
+            divider_y,
+        )
+    }
+
+    fn border_frame(screen: &Screen) -> String {
+        (0..screen.rows.saturating_sub(1))
+            .map(|row| format!("{row:02} {}", screen.row_text(row)))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     #[test]
@@ -2358,6 +2603,248 @@ mod tests {
                 b: 177,
             },
             "the underline keeps its CSS border color"
+        );
+    }
+
+    #[test]
+    fn collapsed_infobox_divider_stops_at_the_outer_border() {
+        let (screen, table, divider_row) = collapsed_infobox_screen();
+        let right = table.x + table.width - 1;
+        let divider = screen.row_text(divider_row);
+        let last_border_col = divider
+            .chars()
+            .enumerate()
+            .filter(|(_, ch)| {
+                matches!(
+                    *ch,
+                    '─' | '│' | '┌' | '┐' | '└' | '┘' | '├' | '┤' | '┬' | '┴' | '┼'
+                )
+            })
+            .map(|(col, _)| col as u16)
+            .max();
+        assert_eq!(
+            last_border_col,
+            Some(right),
+            "divider row:\n{}",
+            border_frame(&screen)
+        );
+    }
+
+    #[test]
+    fn collapsed_infobox_divider_keeps_outer_corners_and_joins() {
+        let (screen, table, divider_row) = collapsed_infobox_screen();
+        let left = table.x;
+        let right = table.x + table.width - 1;
+        let bottom = table.y + table.height - 1;
+        let cell = |col: u16, row: u16| {
+            screen.cells[usize::from(row) * usize::from(screen.cols) + usize::from(col)].symbol
+        };
+        let observed = [
+            cell(left, table.y),
+            cell(right, table.y),
+            cell(left, bottom),
+            cell(right, bottom),
+            cell(left, divider_row),
+            cell(right, divider_row),
+        ];
+        assert_eq!(
+            observed,
+            ['┌', '┐', '└', '┘', '├', '┤'],
+            "table corners and divider joins (table={table:?}, divider row={divider_row}):\n{}",
+            border_frame(&screen)
+        );
+    }
+
+    #[test]
+    fn neighboring_independent_boxes_keep_their_own_corners() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0}
+            #first,#second{position:absolute;top:0;width:40px;height:40px;border:1px solid #34445a}
+            #first{left:0}
+            #second{left:64px}
+        </style></head><body><div id="first"></div><div id="second"></div></body></html>"#;
+        let mut document = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_terminal(20, 6)),
+                ..DocumentConfig::default()
+            },
+        );
+        document.resolve(0.0);
+        let screen = render_document(&document, 20, 6, "20×6");
+        let corners = ["#first", "#second"].map(|selector| {
+            let rect = crate::element_rect(&document, selector).unwrap();
+            let (x, y, width, height) = pixel_rect(rect, &screen);
+            (x, y, x + width - 1, y + height - 1)
+        });
+        let cell = |col: u16, row: u16| {
+            screen.cells[usize::from(row) * usize::from(screen.cols) + usize::from(col)].symbol
+        };
+        for (left, top, right, bottom) in corners {
+            assert_eq!(cell(left, top), '┌');
+            assert_eq!(cell(right, top), '┐');
+            assert_eq!(cell(left, bottom), '└');
+            assert_eq!(cell(right, bottom), '┘');
+        }
+        assert_eq!(cell(7, 0), ' ', "the gap between boxes stays clear");
+    }
+
+    #[test]
+    fn nested_separate_table_keeps_its_own_divider_extent() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0}
+            #outer{width:80px;table-layout:fixed;border-collapse:collapse;border:1px solid #34445a}
+            #outer>tbody>tr>td{padding:0}
+            #inner{width:160px;border-collapse:separate;border-spacing:0;border:1px solid #a2a9b1}
+            #inner td{padding:0;border-top:1px solid #a2a9b1}
+        </style></head><body>
+            <table id="outer"><tbody><tr><td>
+                <table id="inner"><tbody>
+                    <tr><td>first</td></tr>
+                    <tr><td id="inner-divider">second</td></tr>
+                </tbody></table>
+            </td></tr></tbody></table>
+        </body></html>"#;
+        let mut document = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_terminal(40, 8)),
+                ..DocumentConfig::default()
+            },
+        );
+        document.resolve(0.0);
+        let screen = render_document(&document, 40, 8, "40×8");
+        let outer_rect = crate::element_rect(&document, "#outer").unwrap();
+        let inner_rect = crate::element_rect(&document, "#inner").unwrap();
+        let divider_rect = crate::element_rect(&document, "#inner-divider").unwrap();
+        let (outer_x, _, outer_width, _) = pixel_rect(outer_rect, &screen);
+        let (inner_x, _, inner_width, _) = pixel_rect(inner_rect, &screen);
+        let (_, divider_row, _, _) = pixel_rect(divider_rect, &screen);
+        let outer_right = outer_x + outer_width - 1;
+        let inner_right = inner_x + inner_width - 1;
+        assert!(
+            inner_right > outer_right,
+            "inner table must overflow the fixed outer table"
+        );
+        let last_border_col = screen
+            .row_text(divider_row)
+            .chars()
+            .enumerate()
+            .filter(|(_, ch)| *ch == '─')
+            .map(|(col, _)| col as u16)
+            .max();
+        assert_eq!(
+            last_border_col,
+            Some(inner_right),
+            "separate nested table divider should reach its own edge, not outer edge:\n{}",
+            border_frame(&screen)
+        );
+    }
+
+    #[test]
+    fn block_display_cells_are_not_clipped_as_table_cells() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0}
+            table{width:80px;border-collapse:collapse;border:1px solid #34445a}
+            #cell{display:block;width:160px;border-top:1px solid #a2a9b1}
+        </style></head><body>
+            <table><tbody><tr><td id="cell">content</td></tr></tbody></table>
+        </body></html>"#;
+        let mut document = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_terminal(40, 8)),
+                ..DocumentConfig::default()
+            },
+        );
+        document.resolve(0.0);
+        let cell = document.query_selector("#cell").unwrap().unwrap();
+        assert_eq!(document.resolved_style_value(cell, "display"), "block");
+        let screen = render_document(&document, 40, 8, "40×8");
+        let mut cache = RenderCache::default();
+        cache.prepare(&document);
+        assert!(collapsed_table_border_clip(&document, cell, &screen, false, &mut cache).is_none());
+    }
+
+    #[test]
+    fn text_border_glyph_does_not_create_a_table_junction() {
+        let clip = CollapsedTableBorderClip {
+            visible: CellRect {
+                x: 0,
+                y: 0,
+                width: 3,
+                height: 3,
+            },
+            left: 0,
+            top: 0,
+            right: 2,
+            bottom: 2,
+        };
+        let mut screen = Screen {
+            cols: 3,
+            rows: 4,
+            cells: vec![Cell::default(); 12],
+            button: None,
+            scroll_target: None,
+            status: String::new(),
+            clip: CellRect {
+                x: 0,
+                y: 0,
+                width: 3,
+                height: 3,
+            },
+            page_scroll_y: 0.0,
+        };
+        let index = usize::from(screen.cols) + 2;
+        screen.cells[index].symbol = '│';
+        assert_eq!(screen.cells[index].border_directions, 0);
+
+        set_box_border_symbol(
+            &mut screen,
+            2,
+            1,
+            '─',
+            Color::White,
+            Color::Black,
+            Some(clip),
+        );
+
+        assert_eq!(screen.cells[index].symbol, '─');
+    }
+
+    #[test]
+    fn saved_infobox_dividers_stop_at_the_outer_table_and_keep_joins() {
+        let page = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wikipedia/en.wikipedia.org/wiki/Philippines.html");
+        let document = crate::reader::load_page(&page, 127, 39).unwrap();
+        let table_rect = crate::element_rect(&document, ".infobox").unwrap();
+        let header_rect = crate::element_rect(&document, ".infobox-above").unwrap();
+        let divider_rect = crate::element_rect(&document, ".infobox-image").unwrap();
+        let screen = render_document_at_scroll(&document, 127, 39, "127×39", 0.0);
+        let (left, top, width, _) = pixel_rect(table_rect, &screen);
+        let right = left + width - 1;
+        let (_, header_row, _, _) = pixel_rect(header_rect, &screen);
+        let (_, divider_row, _, _) = pixel_rect(divider_rect, &screen);
+        let frame = border_frame(&screen);
+        let cell = |col: u16, row: u16| {
+            screen.cells[usize::from(row) * usize::from(screen.cols) + usize::from(col)].symbol
+        };
+        let overrun = [header_row, divider_row].into_iter().find_map(|row| {
+            (right.saturating_add(1)..screen.cols).find(|col| cell(*col, row) == '─')
+        });
+        assert_eq!(
+            overrun, None,
+            "collapsed table line extends past the outer border; table={table_rect:?}, header={header_rect:?}, divider={divider_rect:?}:\n{frame}"
+        );
+        assert_eq!(
+            [
+                cell(left, top),
+                cell(right, top),
+                cell(left, divider_row),
+                cell(right, divider_row),
+            ],
+            ['┌', '┐', '├', '┤'],
+            "collapsed table corners and divider joins; table={table_rect:?}, header={header_rect:?}, divider={divider_rect:?}:\n{frame}"
         );
     }
 
