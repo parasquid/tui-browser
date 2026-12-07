@@ -466,6 +466,7 @@ pub fn load_location_with_final_url(
         ..DocumentConfig::default()
     });
     let mut document = HtmlDocument::from_html(&html.0, config);
+    crate::configure_terminal_text_layout(&mut document);
     // Resource callbacks are delivered to Blitz's message queue. A few
     // synchronous settle passes let it ingest linked stylesheets, discover
     // their imports/images, and then ingest those saved resources as well.
@@ -1430,13 +1431,18 @@ mod tests {
         let fixture = FixtureDir::new();
         fs::write(
             fixture.0.join("index.html"),
-            r#"<!doctype html><html><head><link rel="stylesheet" href="styles/site.css"></head><body><main id="content">Saved documentation</main></body></html>"#,
+            r##"<!doctype html><html><head><link rel="stylesheet" href="styles/site.css"></head><body>
+                <main id="content">Saved documentation</main>
+                <nav id="actions"><a id="trail" href="#trail-target">Trail notes</a><a id="species" href="#species-target">Species list</a><a id="safety" href="#safety-target">Safety guide</a></nav>
+                <nav id="tight"><a id="tight-trail" href="#trail-target">Trail notes</a><a id="tight-species" href="#species-target">Species list</a><a id="tight-safety" href="#safety-target">Safety guide</a></nav>
+                <p id="trail-target">Trail target</p><p id="species-target">Species target</p><p id="safety-target">Safety target</p>
+            </body></html>"##,
         )
         .unwrap();
         fs::create_dir_all(fixture.0.join("styles")).unwrap();
         fs::write(
             fixture.0.join("styles/site.css"),
-            "#content { width: 184px; height: 40px; color: #123456; }",
+            "#content { width: 184px; height: 40px; color: #123456; } nav { display:flex; gap:8px; width:300px; font:16px/20px monospace; } nav a { display:block; flex:0 0 auto; white-space:nowrap; } #tight { width:272px; }",
         )
         .unwrap();
 
@@ -1450,6 +1456,45 @@ mod tests {
         assert_eq!(
             document.resolved_style_value(id, "color"),
             "rgb(18, 52, 86)"
+        );
+
+        assert!(
+            document.stylesheet_generation() > 0,
+            "linked CSS should settle"
+        );
+        let screen = renderer::render_document(&document, 80, 25, "reader stream");
+        let links = [
+            ("#trail", "Trail notes"),
+            ("#species", "Species list"),
+            ("#safety", "Safety guide"),
+        ]
+        .map(|(selector, label)| {
+            let id = document.query_selector(selector).unwrap().unwrap();
+            let row = (0..24)
+                .find(|row| screen.row_text(*row).contains(label))
+                .unwrap_or_else(|| panic!("reader stream lost {label:?}"));
+            let hit_count = (0..80)
+                .filter(|col| screen.link_at(*col, row) == Some(id))
+                .count();
+            assert_eq!(
+                hit_count,
+                label.len(),
+                "all {label:?} cells remain clickable"
+            );
+            (row, id)
+        });
+        assert_eq!(
+            [links[0].0, links[1].0, links[2].0],
+            [links[0].0; 3],
+            "the reader's settled stylesheet fits the terminal action row"
+        );
+        let tight_safety = document.query_selector("#tight-safety").unwrap().unwrap();
+        let tight_safety_row = (0..24)
+            .find(|row| (0..80).any(|col| screen.link_at(col, *row) == Some(tight_safety)))
+            .unwrap();
+        assert!(
+            tight_safety_row > links[0].0,
+            "the tighter reader row still wraps"
         );
     }
 

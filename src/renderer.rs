@@ -5225,6 +5225,319 @@ mod tests {
     }
 
     #[test]
+    fn field_guide_actions_keep_terminal_spaces_targets_and_wrap_when_tight() {
+        let html = r##"<!doctype html><html><head><style>
+            html,body{margin:0}
+            #guide{width:300px;font:16px/20px monospace}
+            nav.actions{display:flex;flex-wrap:wrap;gap:8px;width:300px}
+            nav.actions a{display:block;flex:0 0 auto;white-space:nowrap}
+            #tight{width:272px}
+            p{margin:0;font:16px/20px monospace}
+        </style></head><body><main id="guide">
+            <nav class="actions" aria-label="Field guide actions">
+                <a id="nav-trail" href="#trail">Trail notes</a>
+                <a id="nav-species" href="#species">Species list</a>
+                <a id="nav-safety" href="#safety">Safety guide</a>
+            </nav>
+            <nav class="actions" id="tight" aria-label="Tight actions">
+                <a id="tight-trail" href="#trail">Trail notes</a>
+                <a id="tight-species" href="#species">Species list</a>
+                <a id="tight-safety" href="#safety">Safety guide</a>
+            </nav>
+            <p id="mixed">Look for <strong>bold</strong>, <em>italic</em>, and <a href="#map">map notes</a>.</p>
+            <p id="break">Before the turn<br>After the turn</p>
+            <p id="trail">Trail details</p><p id="species">Species details</p>
+            <p id="safety">Safety details</p><p id="map">Map details</p>
+        </main></body></html>"##;
+
+        for cols in [80, 40] {
+            let mut document = HtmlDocument::from_html(
+                html,
+                DocumentConfig {
+                    viewport: Some(crate::viewport_for_terminal(cols, 18)),
+                    ..DocumentConfig::default()
+                },
+            );
+            crate::configure_terminal_text_layout(&mut document);
+            document.resolve(0.0);
+            let screen = render_document(&document, cols, 18, &format!("field guide {cols}"));
+            let frame = (0..18)
+                .map(|row| format!("{row:02} {}", screen.row_text(row)))
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            let links = [
+                ("nav-trail", "Trail notes", "#trail"),
+                ("nav-species", "Species list", "#species"),
+                ("nav-safety", "Safety guide", "#safety"),
+            ]
+            .map(|(selector, label, target)| {
+                let id = document
+                    .query_selector(&format!("#{selector}"))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    document
+                        .get_node(id)
+                        .unwrap()
+                        .attr(blitz_dom::local_name!("href")),
+                    Some(target),
+                    "correct target for {label}"
+                );
+                assert!(
+                    document.query_selector(target).unwrap().is_some(),
+                    "the {label} fragment target exists"
+                );
+                let row = (0..17)
+                    .find(|row| screen.row_text(*row).contains(label))
+                    .unwrap_or_else(|| panic!("complete {label} should be visible:\n{frame}"));
+                let columns = (0..cols)
+                    .filter(|col| screen.link_at(*col, row) == Some(id))
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    columns.len(),
+                    label.len(),
+                    "all {label} cells should point to their link at {cols} columns:\n{frame}"
+                );
+                (id, row, columns[0], *columns.last().unwrap())
+            });
+
+            assert_eq!(
+                links.map(|link| link.1),
+                [links[0].1; 3],
+                "all three field guide actions should share a row at {cols} columns:\n{frame}"
+            );
+            assert_eq!(
+                links[1].2 - links[0].3,
+                2,
+                "one clear blank cell separates Trail notes and Species list:\n{frame}"
+            );
+            assert_eq!(
+                links[2].2 - links[1].3,
+                2,
+                "one clear blank cell separates Species list and Safety guide:\n{frame}"
+            );
+
+            let tight_trail = document.query_selector("#tight-trail").unwrap().unwrap();
+            let tight_safety = document.query_selector("#tight-safety").unwrap().unwrap();
+            let trail_row = (0..17)
+                .find(|row| (0..cols).any(|col| screen.link_at(col, *row) == Some(tight_trail)))
+                .unwrap();
+            let safety_row = (0..17)
+                .find(|row| (0..cols).any(|col| screen.link_at(col, *row) == Some(tight_safety)))
+                .unwrap();
+            assert!(
+                safety_row > trail_row,
+                "the tighter action row should wrap at its flex boundary:\n{frame}"
+            );
+            let visible_text = (0..17)
+                .map(|row| screen.row_text(row))
+                .collect::<Vec<_>>()
+                .join(" ");
+            for text in ["bold", "italic", "map notes"] {
+                assert!(
+                    visible_text.contains(text),
+                    "mixed text keeps {text:?}:\n{frame}"
+                );
+            }
+            let before_row = (0..17)
+                .find(|row| screen.row_text(*row).contains("Before the turn"))
+                .unwrap();
+            let after_row = (0..17)
+                .find(|row| screen.row_text(*row).contains("After the turn"))
+                .unwrap();
+            assert_eq!(
+                after_row,
+                before_row + 1,
+                "the explicit break stays explicit:\n{frame}"
+            );
+            let break_node = document.query_selector("#break").unwrap().unwrap();
+            let break_layout = &document
+                .get_node(break_node)
+                .unwrap()
+                .element_data()
+                .unwrap()
+                .inline_layout_data
+                .as_ref()
+                .unwrap()
+                .layout;
+            assert_eq!(
+                break_layout.lines().next().unwrap().break_reason(),
+                BreakReason::Explicit,
+                "the line break remains explicit, rather than a width-induced wrap"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_advance_policy_preserves_vertical_metrics_and_inline_objects() {
+        let html = r##"<!doctype html><html><head><style>
+            html,body{margin:0}
+            p{margin:0;font:16px/20px monospace}
+            img{width:24px;height:16px}
+            #wrap{width:16px}
+        </style></head><body>
+            <p id="sample">Alpha<img id="marker" src="missing.png" alt=""/>Omega</p>
+            <p id="mark">&#x301;A</p>
+            <p id="bidi">Latin <bdi dir="rtl">אבג 123</bdi> end</p>
+            <p id="wrap">A A</p>
+        </body></html>"##;
+        let mut natural = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_terminal(80, 8)),
+                ..DocumentConfig::default()
+            },
+        );
+        natural.resolve(0.0);
+        let mut terminal = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_terminal(80, 8)),
+                ..DocumentConfig::default()
+            },
+        );
+        crate::configure_terminal_text_layout(&mut terminal);
+        terminal.resolve(0.0);
+
+        let natural_paragraph = natural.query_selector("#sample").unwrap().unwrap();
+        let natural_layout = &natural
+            .get_node(natural_paragraph)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .inline_layout_data
+            .as_ref()
+            .unwrap()
+            .layout;
+        let terminal_paragraph = terminal.query_selector("#sample").unwrap().unwrap();
+        let terminal_layout = &terminal
+            .get_node(terminal_paragraph)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .inline_layout_data
+            .as_ref()
+            .unwrap()
+            .layout;
+        assert_eq!(
+            natural_layout.root_span_metrics(),
+            terminal_layout.root_span_metrics(),
+            "grapheme advances do not change font ascent/descent"
+        );
+        let natural_line = natural_layout.lines().next().unwrap();
+        let terminal_line = terminal_layout.lines().next().unwrap();
+        assert_eq!(
+            natural_line.metrics().line_height,
+            terminal_line.metrics().line_height,
+            "CSS line-height is unchanged"
+        );
+        assert_eq!(
+            natural_line.metrics().baseline,
+            terminal_line.metrics().baseline,
+            "baseline placement is unchanged"
+        );
+        assert!(
+            (terminal_layout.width() - 104.0).abs() < 0.01,
+            "five 8px cells on either side plus the 24px inline object: got {}",
+            terminal_layout.width()
+        );
+        assert!(
+            (natural_layout.width() - 104.0).abs() > 0.01,
+            "the default layout retains browser shaping advances when no provider is configured"
+        );
+
+        let marker = terminal.query_selector("#marker").unwrap().unwrap();
+        let marker_layout = terminal_layout
+            .inline_boxes()
+            .find(|inline_box| inline_box.id == marker.as_u64())
+            .expect("the replaced img should remain an inline box");
+        assert_eq!(
+            marker_layout.width, 24.0,
+            "CSS replaced-element width is retained"
+        );
+        assert_eq!(
+            marker_layout.height, 16.0,
+            "CSS replaced-element height is retained"
+        );
+
+        let mark = terminal.query_selector("#mark").unwrap().unwrap();
+        let mark_layout = &terminal
+            .get_node(mark)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .inline_layout_data
+            .as_ref()
+            .unwrap()
+            .layout;
+        assert!(
+            (mark_layout.width() - 8.0).abs() < 0.01,
+            "a leading zero-cell combining grapheme adds no width: got {}",
+            mark_layout.width()
+        );
+
+        let bidi_clusters = |layout: &parley::layout::Layout<blitz_dom::node::TextBrush>| {
+            layout
+                .lines()
+                .next()
+                .unwrap()
+                .runs()
+                .flat_map(|run| {
+                    run.visual_clusters()
+                        .map(|cluster| (cluster.text_range(), cluster.is_rtl()))
+                })
+                .collect::<Vec<_>>()
+        };
+        let natural_bidi = natural.query_selector("#bidi").unwrap().unwrap();
+        let natural_bidi_layout = &natural
+            .get_node(natural_bidi)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .inline_layout_data
+            .as_ref()
+            .unwrap()
+            .layout;
+        let terminal_bidi = terminal.query_selector("#bidi").unwrap().unwrap();
+        let terminal_bidi_layout = &terminal
+            .get_node(terminal_bidi)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .inline_layout_data
+            .as_ref()
+            .unwrap()
+            .layout;
+        assert_eq!(
+            bidi_clusters(natural_bidi_layout),
+            bidi_clusters(terminal_bidi_layout),
+            "terminal advances preserve Parley's visual cluster ordering and bidi levels"
+        );
+
+        let wrap = terminal.query_selector("#wrap").unwrap().unwrap();
+        let wrap_layout = &terminal
+            .get_node(wrap)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .inline_layout_data
+            .as_ref()
+            .unwrap()
+            .layout;
+        assert_eq!(
+            wrap_layout.lines().len(),
+            2,
+            "the narrow text paragraph wraps"
+        );
+        assert_eq!(
+            wrap_layout.lines().next().unwrap().break_reason(),
+            BreakReason::Regular,
+            "the width policy retains Parley's regular soft-wrap reason"
+        );
+    }
+
+    #[test]
     fn clipped_boxes_do_not_leak_overflowing_inline_words() {
         let html = r#"<!doctype html><html><head><style>
             html,body{margin:0}
@@ -6925,84 +7238,131 @@ mod tests {
     }
 
     #[test]
-    fn demo_script_text_fits_two_lines_inside_callout_at_85x27() {
+    fn demo_script_text_stays_inside_callout_across_terminal_widths() {
         use std::{cell::RefCell, rc::Rc};
 
-        let document = Rc::new(RefCell::new(crate::load_document(85, 27)));
-        let page_script = {
-            let page = document.borrow();
-            let script_id = page.query_selector("script").unwrap().unwrap();
-            page.get_node(script_id).unwrap().text_content()
-        };
-        let click_handler = {
-            let page = document.borrow();
-            let button_id = page.query_selector("button").unwrap().unwrap();
-            page.get_node(button_id)
-                .unwrap()
-                .attr(blitz_dom::local_name!("onclick"))
-                .unwrap()
-                .to_owned()
-        };
-        let mut runtime = crate::runtime::PageRuntime::new(document.clone(), page_script).unwrap();
-        runtime.run_handler(&click_handler).unwrap();
-        document.borrow_mut().resolve(0.0);
-
-        let page = document.borrow();
-        let message_id = page.query_selector("#message").unwrap().unwrap();
-        let message_text = page.get_node(message_id).unwrap().text_content();
-        let message_rect = crate::element_rect(&page, "#message").unwrap();
-        let button_rect = crate::element_rect(&page, "button").unwrap();
-        let screen = render_document(&page, 85, 27, "85×27");
-
-        let left_border = (message_rect.x / CHAR_WIDTH_PX as f32).floor() as u16;
-        let right_border =
-            ((message_rect.x + message_rect.width) / CHAR_WIDTH_PX as f32).ceil() as u16 - 1;
-        let top_border = (message_rect.y / LINE_HEIGHT_PX as f32).floor() as u16;
-        let bottom_border =
-            ((message_rect.y + message_rect.height) / LINE_HEIGHT_PX as f32).ceil() as u16 - 1;
-        let content_rows = (top_border + 1)..bottom_border;
-        let rendered_message = content_rows
-            .clone()
-            .map(|row| {
-                let start =
-                    usize::from(row) * usize::from(screen.cols) + usize::from(left_border + 1);
-                let end = usize::from(row) * usize::from(screen.cols) + usize::from(right_border);
-                screen.cells[start..end]
-                    .iter()
-                    .filter(|cell| !cell.continuation)
-                    .map(|cell| cell.symbol)
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
         let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert_eq!(
-            content_rows.len(),
-            2,
-            "the callout should reserve two text rows"
-        );
-        assert!(
-            normalize(&rendered_message).contains(&normalize(&message_text)),
-            "all updated message text must remain inside the callout's content rows; rect={message_rect:?}\n{}",
-            (0..27)
+        let mut observed_text_rows = Vec::new();
+        for (cols, rows, expected_text_rows) in [(85, 27, 3), (88, 27, 2)] {
+            let document = Rc::new(RefCell::new(crate::load_document(cols, rows)));
+            let page_script = {
+                let page = document.borrow();
+                let script_id = page.query_selector("script").unwrap().unwrap();
+                page.get_node(script_id).unwrap().text_content()
+            };
+            let click_handler = {
+                let page = document.borrow();
+                let button_id = page.query_selector("button").unwrap().unwrap();
+                page.get_node(button_id)
+                    .unwrap()
+                    .attr(blitz_dom::local_name!("onclick"))
+                    .unwrap()
+                    .to_owned()
+            };
+            let mut runtime =
+                crate::runtime::PageRuntime::new(document.clone(), page_script).unwrap();
+            runtime.run_handler(&click_handler).unwrap();
+            document.borrow_mut().resolve(0.0);
+
+            let page = document.borrow();
+            let message_id = page.query_selector("#message").unwrap().unwrap();
+            let message_text = page.get_node(message_id).unwrap().text_content();
+            let message_rect = crate::element_rect(&page, "#message").unwrap();
+            let button_rect = crate::element_rect(&page, "button").unwrap();
+            let screen = render_document(&page, cols, rows, format!("{cols}×{rows}"));
+            let frame = (0..rows)
                 .map(|row| format!("{row:02} {}", screen.row_text(row)))
                 .collect::<Vec<_>>()
-                .join("\n")
-        );
-        let border_cell = |col: u16| {
-            screen.cells[usize::from(bottom_border) * usize::from(screen.cols) + usize::from(col)]
-                .symbol
-        };
-        assert_eq!(border_cell(left_border), '└', "callout lower-left corner");
-        assert_eq!(border_cell(right_border), '┘', "callout lower-right corner");
-        assert!(
-            (left_border + 1..right_border).all(|col| border_cell(col) == '─'),
-            "callout bottom border must remain continuous"
-        );
-        let button_cells = screen.button().unwrap();
-        assert!(
-            button_rect.y >= message_rect.y + message_rect.height && button_cells.y > bottom_border,
-            "button should remain below callout: {message_rect:?} / {button_rect:?} / {button_cells:?}"
+                .join("\n");
+
+            let left_border = (message_rect.x / CHAR_WIDTH_PX as f32).floor() as u16;
+            let right_border =
+                ((message_rect.x + message_rect.width) / CHAR_WIDTH_PX as f32).ceil() as u16 - 1;
+            let top_border = (message_rect.y / LINE_HEIGHT_PX as f32).floor() as u16;
+            let bottom_border =
+                ((message_rect.y + message_rect.height) / LINE_HEIGHT_PX as f32).ceil() as u16 - 1;
+            let content_rows = (top_border + 1)..bottom_border;
+            let rendered_message = content_rows
+                .clone()
+                .map(|row| {
+                    let start =
+                        usize::from(row) * usize::from(screen.cols) + usize::from(left_border + 1);
+                    let end =
+                        usize::from(row) * usize::from(screen.cols) + usize::from(right_border);
+                    screen.cells[start..end]
+                        .iter()
+                        .filter(|cell| !cell.continuation)
+                        .map(|cell| cell.symbol)
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            observed_text_rows.push(content_rows.len());
+            assert_eq!(
+                content_rows.len(),
+                expected_text_rows,
+                "callout line count at {cols}×{rows}; rect={message_rect:?}\n{frame}"
+            );
+            assert_eq!(
+                normalize(&rendered_message),
+                normalize(&message_text),
+                "the click result appears exactly once inside the callout at {cols}×{rows}; rect={message_rect:?}\n{frame}"
+            );
+            assert_eq!(message_text.matches("Run 1:").count(), 1);
+
+            let cell_at = |col: u16, row: u16| {
+                screen.cells[usize::from(row) * usize::from(screen.cols) + usize::from(col)].symbol
+            };
+            assert_eq!(cell_at(left_border, top_border), '┌', "upper-left corner");
+            assert_eq!(cell_at(right_border, top_border), '┐', "upper-right corner");
+            assert!(
+                (left_border + 1..right_border).all(|col| cell_at(col, top_border) == '─'),
+                "callout top border must remain continuous at {cols}×{rows}:\n{frame}"
+            );
+            for row in content_rows.clone() {
+                assert_eq!(
+                    cell_at(left_border, row),
+                    '│',
+                    "left side border at row {row}"
+                );
+                assert_eq!(
+                    cell_at(right_border, row),
+                    '│',
+                    "right side border at row {row}"
+                );
+            }
+            assert_eq!(
+                cell_at(left_border, bottom_border),
+                '└',
+                "lower-left corner"
+            );
+            assert_eq!(
+                cell_at(right_border, bottom_border),
+                '┘',
+                "lower-right corner"
+            );
+            assert!(
+                (left_border + 1..right_border).all(|col| cell_at(col, bottom_border) == '─'),
+                "callout bottom border must remain continuous at {cols}×{rows}:\n{frame}"
+            );
+            assert!(
+                right_border < cols,
+                "callout right border must stay in the viewport"
+            );
+
+            let button_cells = screen.button().unwrap();
+            assert!(
+                button_rect.y >= message_rect.y + message_rect.height
+                    && button_cells.y > bottom_border
+                    && (button_cells.y..button_cells.y + button_cells.height)
+                        .any(|row| screen.row_text(row).contains("Run JS")),
+                "button should remain clear and below callout at {cols}×{rows}: {message_rect:?} / {button_rect:?} / {button_cells:?}\n{frame}"
+            );
+        }
+        assert_eq!(
+            observed_text_rows,
+            [3, 2],
+            "measured 85→88 column transition"
         );
     }
 

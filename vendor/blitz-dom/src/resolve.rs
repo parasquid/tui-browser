@@ -396,6 +396,7 @@ impl BaseDocument {
                         &mut layout,
                         self.viewport.scale(),
                         task.node_id,
+                        self.grapheme_advance_provider.clone(),
                     );
 
                     #[cfg(feature = "parallel-construct")]

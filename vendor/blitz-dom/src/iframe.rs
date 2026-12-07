@@ -107,10 +107,15 @@ impl BaseDocument {
         abort_signal: AbortSignal,
     ) {
         let config = self.iframe_document_config(node_id, base_url, abort_signal);
-        let sub_doc = self
+        let mut sub_doc = self
             .html_parser_provider
             .clone()
             .parse_document(html, config);
+        if let Some(provider) = self.grapheme_advance_provider.clone() {
+            sub_doc
+                .inner_mut()
+                .set_grapheme_advance_provider(provider);
+        }
         self.set_sub_document(node_id, sub_doc);
         self.shell_provider.request_redraw();
     }

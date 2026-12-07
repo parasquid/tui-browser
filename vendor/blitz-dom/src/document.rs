@@ -308,6 +308,8 @@ pub struct BaseDocument {
     pub(crate) thread_font_contexts: ThreadLocal<RefCell<Box<FontContext>>>,
     /// A Parley layout context
     pub(crate) layout_ctx: parley::LayoutContext<TextBrush>,
+    /// Optional alternate advances supplied for each text grapheme.
+    pub(crate) grapheme_advance_provider: Option<crate::GraphemeAdvanceProvider>,
 
     /// The real (non-anonymous) node which is currently hovered (if any).
     /// This is never a layout-generated (anonymous) node, so it remains valid
@@ -551,6 +553,7 @@ impl BaseDocument {
             #[cfg(feature = "parallel-construct")]
             thread_font_contexts: ThreadLocal::new(),
             layout_ctx: parley::LayoutContext::new(),
+            grapheme_advance_provider: None,
 
             hover_node_id: None,
             drag_target_node_id: None,
@@ -630,6 +633,18 @@ impl BaseDocument {
     /// Set the Document's networking provider
     pub fn set_net_provider(&mut self, net_provider: Arc<dyn NetProvider>) {
         self.net_provider = net_provider;
+    }
+
+    /// Set an alternate layout advance for text graphemes.
+    ///
+    /// The provider is applied after shaping and before intrinsic measurement and line breaking.
+    /// It does not alter glyph shaping or CSS vertical metrics. Set it before the first
+    /// [`resolve`](Self::resolve) so all inline layouts use the same advances.
+    pub fn set_grapheme_advance_provider(
+        &mut self,
+        provider: crate::GraphemeAdvanceProvider,
+    ) {
+        self.grapheme_advance_provider = Some(provider);
     }
 
     /// Set the Document's navigation provider

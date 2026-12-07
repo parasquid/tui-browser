@@ -10,6 +10,9 @@ use parley::FontContext;
 use std::sync::Arc;
 use style::media_queries::MediaType;
 
+/// Callback that provides an alternate layout advance, in CSS pixels, for a grapheme.
+pub type GraphemeAdvanceProvider = Arc<dyn Fn(&str) -> f32 + Send + Sync>;
+
 /// Strategy for Stylo's style traversal during `resolve`.
 ///
 /// `Parallel` traversals are serialised process-wide (Stylo's global pool can

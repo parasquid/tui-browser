@@ -25,6 +25,8 @@ flate2 = "1"
 
 [patch.crates-io]
 blitz-dom = { path = "vendor/blitz-dom" }
+parley = { path = "vendor/parley" }
+parley_engine = { path = "vendor/parley_engine" }
 
 [profile.dev.package.stylo]
 opt-level = 3

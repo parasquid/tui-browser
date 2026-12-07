@@ -11,6 +11,7 @@ use style::{
     },
 };
 use stylo_taffy::CopyStyleGetters;
+use std::sync::Arc;
 
 use crate::{
     NodeData,
@@ -28,6 +29,7 @@ pub(crate) fn build_inline_layout_into(
     text_layout: &mut TextLayout,
     scale: f32,
     inline_context_root_node_id: NodeId,
+    grapheme_advance_provider: Option<crate::GraphemeAdvanceProvider>,
 ) {
     // Get the inline context's root node's text styles
     let root_node = &nodes[inline_context_root_node_id];
@@ -47,6 +49,11 @@ pub(crate) fn build_inline_layout_into(
 
     // Create a parley tree builder
     let mut builder = layout_ctx.tree_builder(font_ctx, scale, true, &parley_style);
+    let scaled_grapheme_advance_provider = grapheme_advance_provider.map(|provider| {
+        Arc::new(move |grapheme: &str| provider(grapheme) * scale)
+            as crate::GraphemeAdvanceProvider
+    });
+    builder.set_grapheme_advance_override(scaled_grapheme_advance_provider);
     if let Some(style) = root_node_style.as_deref() {
         builder.set_base_direction(stylo_to_parley::base_direction(
             style.clone_direction(),
