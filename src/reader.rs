@@ -2,21 +2,35 @@ use anyhow::{Context, bail};
 use blitz_dom::DocumentConfig;
 use blitz_html::HtmlDocument;
 use blitz_traits::net::{Bytes, Method, NetHandler, NetProvider, Request, Url};
+use reqwest::{
+    Client, StatusCode,
+    header::{CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER},
+    redirect::Policy,
+};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
     sync::{
-        Arc, Mutex,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
-        mpsc,
     },
-    thread,
+    time::{Duration, SystemTime},
 };
+use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 
 use crate::viewport_for_reader_terminal;
 
 static RESOURCE_COMPLETION_GENERATION: AtomicU64 = AtomicU64::new(0);
+static HTTP_CLIENT: OnceLock<Result<Client, ()>> = OnceLock::new();
+static HTTP_RUNTIME: OnceLock<Result<tokio::runtime::Runtime, ()>> = OnceLock::new();
+
+pub const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_WORKERS: usize = 4;
+const MAX_GET_ATTEMPTS: u8 = 2;
+const DEFAULT_RETRY_DELAY: Duration = Duration::from_millis(500);
+const RETRY_SLEEP_SLICE: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub fn resource_completion_generation() -> u64 {
     RESOURCE_COMPLETION_GENERATION.load(Ordering::Relaxed)
@@ -24,6 +38,234 @@ pub fn resource_completion_generation() -> u64 {
 
 fn resource_completed() {
     RESOURCE_COMPLETION_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HttpTransportCategory {
+    Timeout,
+    Connection,
+    Body,
+    Decode,
+    Other,
+}
+
+impl std::fmt::Display for HttpTransportCategory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let label = match self {
+            Self::Timeout => "timeout",
+            Self::Connection => "connection failure",
+            Self::Body => "response body failure",
+            Self::Decode => "response decoding failure",
+            Self::Other => "request failure",
+        };
+        f.write_str(label)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HttpRequestError {
+    ClientConfiguration,
+    UnsupportedScheme,
+    HttpStatus(u16),
+    Transport(HttpTransportCategory),
+    ResponseTooLarge,
+    Cancelled,
+}
+
+impl std::fmt::Display for HttpRequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ClientConfiguration => f.write_str("HTTP client configuration failed"),
+            Self::UnsupportedScheme => f.write_str("unsupported HTTP resource scheme"),
+            Self::HttpStatus(status) => write!(f, "{}", format_http_status(*status)),
+            Self::Transport(category) => write!(f, "Transport {category}"),
+            Self::ResponseTooLarge => write!(
+                f,
+                "HTTP response exceeded the {} MiB limit",
+                MAX_HTTP_BODY_BYTES / (1024 * 1024)
+            ),
+            Self::Cancelled => f.write_str("HTTP request cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for HttpRequestError {}
+
+#[derive(Clone, Debug)]
+pub struct HttpResponseHead {
+    pub status: u16,
+    pub final_url: Url,
+    pub content_type: Option<String>,
+    pub content_length: Option<u64>,
+    pub retry_after: Option<Duration>,
+}
+
+/// A response head plus a bounded, incrementally readable body.
+///
+/// Dropping this value cancels an incomplete body transfer. `next_chunk` counts
+/// decoded response bytes, so compressed responses are subject to the same cap.
+pub struct HttpResponseStream {
+    pub head: HttpResponseHead,
+    response: reqwest::Response,
+    body_bytes: usize,
+}
+
+impl HttpResponseStream {
+    pub async fn next_chunk(&mut self) -> Result<Option<Bytes>, HttpRequestError> {
+        if self
+            .head
+            .content_length
+            .is_some_and(|length| length > MAX_HTTP_BODY_BYTES as u64)
+        {
+            return Err(HttpRequestError::ResponseTooLarge);
+        }
+        let Some(chunk) = self
+            .response
+            .chunk()
+            .await
+            .map_err(classify_reqwest_error)?
+        else {
+            return Ok(None);
+        };
+        let Some(next_total) = self.body_bytes.checked_add(chunk.len()) else {
+            return Err(HttpRequestError::ResponseTooLarge);
+        };
+        if next_total > MAX_HTTP_BODY_BYTES {
+            return Err(HttpRequestError::ResponseTooLarge);
+        }
+        self.body_bytes = next_total;
+        Ok(Some(chunk))
+    }
+
+    pub async fn read_all(mut self) -> Result<(HttpResponseHead, Vec<u8>), HttpRequestError> {
+        let mut body = Vec::new();
+        while let Some(chunk) = self.next_chunk().await? {
+            body.extend_from_slice(&chunk);
+        }
+        Ok((self.head, body))
+    }
+}
+
+fn shared_http_client() -> Result<&'static Client, HttpRequestError> {
+    match HTTP_CLIENT.get_or_init(|| {
+        Client::builder()
+            .user_agent(concat!("BlitzTuiBrowser/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
+            .timeout(HTTP_REQUEST_TIMEOUT)
+            .read_timeout(HTTP_REQUEST_TIMEOUT)
+            .redirect(Policy::limited(5))
+            .build()
+            .map_err(|_| ())
+    }) {
+        Ok(client) => Ok(client),
+        Err(()) => Err(HttpRequestError::ClientConfiguration),
+    }
+}
+
+fn shared_http_runtime() -> Result<&'static tokio::runtime::Runtime, HttpRequestError> {
+    match HTTP_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("blitz-http")
+            .enable_all()
+            .build()
+            .map_err(|_| ())
+    }) {
+        Ok(runtime) => Ok(runtime),
+        Err(()) => Err(HttpRequestError::ClientConfiguration),
+    }
+}
+
+pub async fn open_http_response(url: &Url) -> Result<HttpResponseStream, HttpRequestError> {
+    ensure_http_scheme(url)?;
+    let response = shared_http_client()?
+        .get(url.clone())
+        .send()
+        .await
+        .map_err(classify_reqwest_error)?;
+    Ok(response_stream(response))
+}
+
+fn response_stream(response: reqwest::Response) -> HttpResponseStream {
+    let head = HttpResponseHead {
+        status: response.status().as_u16(),
+        final_url: response.url().clone(),
+        content_type: response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned),
+        content_length: response
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok()),
+        retry_after: parse_retry_after(response.headers()),
+    };
+    HttpResponseStream {
+        head,
+        response,
+        body_bytes: 0,
+    }
+}
+
+fn ensure_http_scheme(url: &Url) -> Result<(), HttpRequestError> {
+    if matches!(url.scheme(), "http" | "https") {
+        Ok(())
+    } else {
+        Err(HttpRequestError::UnsupportedScheme)
+    }
+}
+
+fn classify_reqwest_error(error: reqwest::Error) -> HttpRequestError {
+    let category = if error.is_timeout() {
+        HttpTransportCategory::Timeout
+    } else if error.is_connect() {
+        HttpTransportCategory::Connection
+    } else if error.is_body() {
+        HttpTransportCategory::Body
+    } else if error.is_decode() {
+        HttpTransportCategory::Decode
+    } else {
+        HttpTransportCategory::Other
+    };
+    HttpRequestError::Transport(category)
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let retry_at = httpdate::parse_http_date(value).ok()?;
+    Some(
+        retry_at
+            .duration_since(SystemTime::now())
+            .unwrap_or_default(),
+    )
+}
+
+fn format_http_status(status: u16) -> String {
+    let reason = StatusCode::from_u16(status)
+        .ok()
+        .and_then(|status| status.canonical_reason())
+        .unwrap_or("HTTP error");
+    format!("HTTP {status} {reason}")
+}
+
+fn retryable_status(status: u16) -> bool {
+    matches!(status, 408 | 425 | 429 | 500 | 502 | 503 | 504)
+}
+
+fn retryable_transport(error: &HttpRequestError) -> bool {
+    matches!(
+        error,
+        HttpRequestError::Transport(
+            HttpTransportCategory::Timeout
+                | HttpTransportCategory::Connection
+                | HttpTransportCategory::Body
+        )
+    )
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -206,7 +448,7 @@ pub fn load_location_with_final_url(
             location.url.clone(),
         )
     } else {
-        let response = fetch_http_response(&location.url).map_err(anyhow::Error::msg)?;
+        let response = fetch_http_response(&location.url).map_err(anyhow::Error::new)?;
         (
             String::from_utf8(response.body).context("decode HTTP page as UTF-8")?,
             response.effective_url,
@@ -215,7 +457,7 @@ pub fn load_location_with_final_url(
     let provider: Arc<dyn NetProvider> = if let Some(root) = &location.resource_root {
         Arc::new(LocalSnapshotProvider::new(root)?)
     } else {
-        Arc::new(HttpNetProvider::new())
+        Arc::new(HttpNetProvider::new()?)
     };
     let config = DocumentConfig {
         viewport: Some(viewport_for_reader_terminal(cols, rows)),
@@ -266,38 +508,59 @@ impl NetProvider for LocalSnapshotProvider {
     }
 }
 
-type HttpJob = (Url, Box<dyn NetHandler>);
+struct HttpJob {
+    url: Url,
+    handler: Box<dyn NetHandler>,
+    attempt: u8,
+}
 
 struct HttpNetProvider {
-    sender: mpsc::Sender<HttpJob>,
+    sender: mpsc::UnboundedSender<HttpJob>,
+    cancellation: watch::Sender<bool>,
 }
 
 impl HttpNetProvider {
-    fn new() -> Self {
-        let (sender, receiver) = mpsc::channel::<HttpJob>();
-        let receiver = Arc::new(Mutex::new(receiver));
-        for worker in 0..4 {
+    fn new() -> anyhow::Result<Self> {
+        let runtime = shared_http_runtime().map_err(anyhow::Error::new)?;
+        let (sender, receiver) = mpsc::unbounded_channel::<HttpJob>();
+        let receiver = Arc::new(AsyncMutex::new(receiver));
+        let (cancellation, _) = watch::channel(false);
+        for _ in 0..HTTP_WORKERS {
             let receiver = Arc::clone(&receiver);
-            let _ = thread::Builder::new()
-                .name(format!("reader-http-{worker}"))
-                .spawn(move || {
-                    loop {
-                        let job = match receiver.lock() {
-                            Ok(receiver) => receiver.recv(),
-                            Err(_) => return,
-                        };
-                        let Ok((url, handler)) = job else {
-                            return;
-                        };
-                        match fetch_http_bytes(&url) {
-                            Ok(bytes) => handler.bytes(url.to_string(), Bytes::from(bytes)),
-                            Err(error) => handler.error(url.to_string(), error),
+            let sender_for_retry = sender.clone();
+            let cancellation_tx = cancellation.clone();
+            let mut cancellation_rx = cancellation.subscribe();
+            runtime.spawn(async move {
+                loop {
+                    let job = {
+                        let mut receiver = receiver.lock().await;
+                        tokio::select! {
+                            biased;
+                            _ = cancellation_rx.changed() => None,
+                            job = receiver.recv() => job,
                         }
-                        resource_completed();
+                    };
+                    let Some(job) = job else {
+                        break;
+                    };
+                    if *cancellation_rx.borrow() {
+                        break;
                     }
-                });
+                    let request_cancellation = cancellation_tx.subscribe();
+                    process_http_job(job, sender_for_retry.clone(), request_cancellation).await;
+                }
+            });
         }
-        Self { sender }
+        Ok(Self {
+            sender,
+            cancellation,
+        })
+    }
+}
+
+impl Drop for HttpNetProvider {
+    fn drop(&mut self) {
+        let _ = self.cancellation.send(true);
     }
 }
 
@@ -305,28 +568,169 @@ impl NetProvider for HttpNetProvider {
     fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
         let url = request.url;
         if request.method != Method::GET {
-            handler.error(url.to_string(), "live pages allow GET only".into());
+            handler.error(url.to_string(), "HTTP method is not supported".into());
             resource_completed();
             return;
         }
-        if !matches!(url.scheme(), "http" | "https") {
-            handler.error(
-                safe_url(&url),
-                "live pages can only request HTTP or HTTPS resources".into(),
+        if let Err(error) = ensure_http_scheme(&url) {
+            handler.error(url.to_string(), error.to_string());
+            resource_completed();
+            return;
+        }
+        if *self.cancellation.borrow() {
+            return;
+        }
+        if let Err(error) = self.sender.send(HttpJob {
+            url: url.clone(),
+            handler,
+            attempt: 1,
+        }) {
+            let job = error.0;
+            job.handler.error(
+                job.url.to_string(),
+                "HTTP request queue is unavailable".into(),
             );
-            resource_completed();
-            return;
-        }
-        if let Err(error) = self.sender.send((url.clone(), handler)) {
-            let (url, handler) = error.0;
-            handler.error(safe_url(&url), "HTTP resource workers have stopped".into());
             resource_completed();
         }
     }
 }
 
-fn fetch_http_bytes(url: &Url) -> Result<Vec<u8>, String> {
-    fetch_http_response(url).map(|response| response.body)
+async fn process_http_job(
+    job: HttpJob,
+    retry_sender: mpsc::UnboundedSender<HttpJob>,
+    mut cancellation: watch::Receiver<bool>,
+) {
+    if *cancellation.borrow() {
+        return;
+    }
+    let mut response = match open_http_response_cancellable(&job.url, &mut cancellation).await {
+        Ok(response) => response,
+        Err(HttpRequestError::Cancelled) => return,
+        Err(error) if retryable_transport(&error) && job.attempt < MAX_GET_ATTEMPTS => {
+            schedule_retry(job, DEFAULT_RETRY_DELAY, retry_sender, cancellation);
+            return;
+        }
+        Err(error) => {
+            job.handler.error(job.url.to_string(), error.to_string());
+            resource_completed();
+            return;
+        }
+    };
+
+    if !(200..300).contains(&response.head.status) {
+        if retryable_status(response.head.status) && job.attempt < MAX_GET_ATTEMPTS {
+            let delay = response.head.retry_after.unwrap_or(DEFAULT_RETRY_DELAY);
+            schedule_retry(job, delay, retry_sender, cancellation);
+            return;
+        }
+        job.handler.error(
+            job.url.to_string(),
+            format_http_status(response.head.status),
+        );
+        resource_completed();
+        return;
+    }
+
+    let mut body = Vec::with_capacity(
+        response
+            .head
+            .content_length
+            .unwrap_or_default()
+            .min(1024 * 1024) as usize,
+    );
+    loop {
+        match next_chunk_cancellable(&mut response, &mut cancellation).await {
+            Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+            Ok(None) => {
+                job.handler.bytes(job.url.to_string(), Bytes::from(body));
+                resource_completed();
+                return;
+            }
+            Err(HttpRequestError::Cancelled) => return,
+            Err(error) if retryable_transport(&error) && job.attempt < MAX_GET_ATTEMPTS => {
+                schedule_retry(job, DEFAULT_RETRY_DELAY, retry_sender, cancellation);
+                return;
+            }
+            Err(error) => {
+                job.handler.error(job.url.to_string(), error.to_string());
+                resource_completed();
+                return;
+            }
+        }
+    }
+}
+
+fn schedule_retry(
+    mut job: HttpJob,
+    delay: Duration,
+    sender: mpsc::UnboundedSender<HttpJob>,
+    mut cancellation: watch::Receiver<bool>,
+) {
+    job.attempt += 1;
+    tokio::spawn(async move {
+        if !wait_retry_delay(delay, &mut cancellation).await {
+            return;
+        }
+        if *cancellation.borrow() {
+            return;
+        }
+        if let Err(error) = sender.send(job) {
+            let job = error.0;
+            job.handler.error(
+                job.url.to_string(),
+                "HTTP request queue is unavailable".into(),
+            );
+            resource_completed();
+        }
+    });
+}
+
+async fn wait_retry_delay(delay: Duration, cancellation: &mut watch::Receiver<bool>) -> bool {
+    let mut remaining = delay;
+    while !remaining.is_zero() {
+        if *cancellation.borrow() {
+            return false;
+        }
+        let slice = remaining.min(RETRY_SLEEP_SLICE);
+        tokio::select! {
+            biased;
+            _ = cancellation.changed() => return false,
+            _ = tokio::time::sleep(slice) => {}
+        }
+        remaining = remaining.saturating_sub(slice);
+    }
+    !*cancellation.borrow()
+}
+
+async fn open_http_response_cancellable(
+    url: &Url,
+    cancellation: &mut watch::Receiver<bool>,
+) -> Result<HttpResponseStream, HttpRequestError> {
+    ensure_http_scheme(url)?;
+    if *cancellation.borrow() {
+        return Err(HttpRequestError::Cancelled);
+    }
+    let request = shared_http_client()?.get(url.clone()).send();
+    let response = tokio::select! {
+        biased;
+        _ = cancellation.changed() => return Err(HttpRequestError::Cancelled),
+        response = request => response.map_err(classify_reqwest_error)?,
+    };
+    Ok(response_stream(response))
+}
+
+async fn next_chunk_cancellable(
+    response: &mut HttpResponseStream,
+    cancellation: &mut watch::Receiver<bool>,
+) -> Result<Option<Bytes>, HttpRequestError> {
+    if *cancellation.borrow() {
+        return Err(HttpRequestError::Cancelled);
+    }
+    tokio::select! {
+        biased;
+        _ = cancellation.changed() => Err(HttpRequestError::Cancelled),
+        chunk = response.next_chunk() => chunk,
+    }
 }
 
 struct HttpResponse {
@@ -334,65 +738,19 @@ struct HttpResponse {
     effective_url: Url,
 }
 
-fn fetch_http_response(url: &Url) -> Result<HttpResponse, String> {
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err("browser requests must use HTTP or HTTPS".into());
-    }
-    const RESPONSE_MARKER: &[u8] = b"\n__BLITZ_EFFECTIVE_URL__";
-    let output = Command::new("curl")
-        .args([
-            "-q",
-            "--fail",
-            "--location",
-            "--max-redirs",
-            "5",
-            "--connect-timeout",
-            "6",
-            "--max-time",
-            "15",
-            "--max-filesize",
-            "33554432",
-            "--proto",
-            "=http,https",
-            "--proto-redir",
-            "=http,https",
-            "--compressed",
-            "--silent",
-            "--show-error",
-            "--write-out",
-            "\n__BLITZ_EFFECTIVE_URL__%{url_effective}",
-            "--",
-        ])
-        .arg(url.as_str())
-        .output()
-        .map_err(|error| format!("could not start curl ({})", error.kind()))?;
-    if output.status.success() {
-        let marker = output
-            .stdout
-            .windows(RESPONSE_MARKER.len())
-            .rposition(|window| window == RESPONSE_MARKER)
-            .ok_or_else(|| "HTTP response did not include its effective URL".to_string())?;
-        let body = output.stdout[..marker].to_vec();
-        let effective = std::str::from_utf8(&output.stdout[marker + RESPONSE_MARKER.len()..])
-            .map_err(|_| "HTTP response effective URL is not valid UTF-8".to_string())?
-            .trim();
-        let effective_url = Url::parse(effective)
-            .map_err(|_| "HTTP response effective URL is invalid".to_string())?;
-        if !matches!(effective_url.scheme(), "http" | "https") {
-            return Err("HTTP redirect resolved to a non-HTTP URL".into());
+fn fetch_http_response(url: &Url) -> Result<HttpResponse, HttpRequestError> {
+    shared_http_runtime()?.block_on(async {
+        let response = open_http_response(url).await?;
+        if !(200..300).contains(&response.head.status) {
+            return Err(HttpRequestError::HttpStatus(response.head.status));
         }
+        let effective_url = response.head.final_url.clone();
+        let (_, body) = response.read_all().await?;
         Ok(HttpResponse {
             body,
             effective_url,
         })
-    } else {
-        let status = output
-            .status
-            .code()
-            .map(|code| code.to_string())
-            .unwrap_or_else(|| "terminated".into());
-        Err(format!("HTTP request failed (curl exit {status})"))
-    }
+    })
 }
 
 fn safe_url(url: &Url) -> String {
@@ -524,7 +882,18 @@ fn mirrored_host_dir(path: &Path) -> Option<(PathBuf, PathBuf, String)> {
 mod tests {
     use super::*;
     use crate::{element_rect, renderer};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use blitz_dom::ScrollBehavior;
+    use std::{
+        collections::HashMap,
+        io::{BufRead, BufReader, Cursor, Write},
+        net::{SocketAddr, TcpListener, TcpStream},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        },
+        thread::JoinHandle,
+        time::{Duration, Instant},
+    };
 
     static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
@@ -544,6 +913,257 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[derive(Clone)]
+    struct TestReply {
+        status: u16,
+        content_type: &'static str,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        delay: Duration,
+    }
+
+    impl TestReply {
+        fn ok(content_type: &'static str, body: Vec<u8>) -> Self {
+            Self {
+                status: 200,
+                content_type,
+                headers: Vec::new(),
+                body,
+                delay: Duration::ZERO,
+            }
+        }
+
+        fn status(
+            status: u16,
+            content_type: &'static str,
+            body: Vec<u8>,
+            headers: &[(&str, &str)],
+        ) -> Self {
+            Self {
+                status,
+                content_type,
+                headers: headers
+                    .iter()
+                    .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                    .collect(),
+                body,
+                delay: Duration::ZERO,
+            }
+        }
+
+        fn delayed(mut self, delay: Duration) -> Self {
+            self.delay = delay;
+            self
+        }
+    }
+
+    #[derive(Default)]
+    struct RequestCounts {
+        counts: HashMap<String, usize>,
+        times: HashMap<String, Vec<Instant>>,
+    }
+
+    type TestResponder = Arc<dyn Fn(&str, usize) -> TestReply + Send + Sync>;
+
+    struct LoopbackServer {
+        address: SocketAddr,
+        stopping: Arc<AtomicBool>,
+        requests: Arc<Mutex<RequestCounts>>,
+        accept_thread: Option<JoinHandle<()>>,
+    }
+
+    impl LoopbackServer {
+        fn new(responder: impl Fn(&str, usize) -> TestReply + Send + Sync + 'static) -> Self {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let stopping = Arc::new(AtomicBool::new(false));
+            let requests = Arc::new(Mutex::new(RequestCounts::default()));
+            let stopping_for_thread = Arc::clone(&stopping);
+            let requests_for_thread = Arc::clone(&requests);
+            let responder: TestResponder = Arc::new(responder);
+            let accept_thread = std::thread::spawn(move || {
+                while !stopping_for_thread.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let requests = Arc::clone(&requests_for_thread);
+                            let responder = Arc::clone(&responder);
+                            std::thread::spawn(move || {
+                                serve_test_request(stream, requests, responder);
+                            });
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                address,
+                stopping,
+                requests,
+                accept_thread: Some(accept_thread),
+            }
+        }
+
+        fn location(&self) -> PageLocation {
+            PageLocation::from_url(
+                Url::parse(&format!("http://{}/index.html", self.address)).unwrap(),
+            )
+            .unwrap()
+        }
+
+        fn count(&self, path: &str) -> usize {
+            self.requests
+                .lock()
+                .unwrap()
+                .counts
+                .get(path)
+                .copied()
+                .unwrap_or_default()
+        }
+
+        fn times(&self, path: &str) -> Vec<Instant> {
+            self.requests
+                .lock()
+                .unwrap()
+                .times
+                .get(path)
+                .cloned()
+                .unwrap_or_default()
+        }
+    }
+
+    impl Drop for LoopbackServer {
+        fn drop(&mut self) {
+            self.stopping.store(true, Ordering::Release);
+            let _ = TcpStream::connect(self.address);
+            if let Some(thread) = self.accept_thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn serve_test_request(
+        mut stream: TcpStream,
+        requests: Arc<Mutex<RequestCounts>>,
+        responder: TestResponder,
+    ) {
+        let Ok(reader_stream) = stream.try_clone() else {
+            return;
+        };
+        let mut reader = BufReader::new(reader_stream);
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line).is_err() {
+            return;
+        }
+        let Some(path) = request_line.split_whitespace().nth(1) else {
+            return;
+        };
+        let path = path.split('?').next().unwrap_or(path).to_string();
+        loop {
+            let mut header = String::new();
+            if reader.read_line(&mut header).is_err() || header == "\r\n" || header.is_empty() {
+                break;
+            }
+        }
+        let count = {
+            let mut requests = requests.lock().unwrap();
+            let count = requests.counts.entry(path.clone()).or_default();
+            *count += 1;
+            let current = *count;
+            requests
+                .times
+                .entry(path.clone())
+                .or_default()
+                .push(Instant::now());
+            current
+        };
+        let reply = responder(&path, count);
+        if !reply.delay.is_zero() {
+            std::thread::sleep(reply.delay);
+        }
+        let reason = match reply.status {
+            200 => "OK",
+            404 => "Not Found",
+            429 => "Too Many Requests",
+            503 => "Service Unavailable",
+            _ => "Test Response",
+        };
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            reply.status,
+            reason,
+            reply.content_type,
+            reply.body.len()
+        );
+        for (name, value) in reply.headers {
+            let _ = write!(stream, "{name}: {value}\r\n");
+        }
+        let _ = write!(stream, "\r\n");
+        let _ = stream.write_all(&reply.body);
+        let _ = stream.flush();
+    }
+
+    fn test_png() -> Vec<u8> {
+        let mut output = Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(4, 3, image::Rgba([30, 80, 190, 255]))
+            .write_to(&mut output, image::ImageFormat::Png)
+            .unwrap();
+        output.into_inner()
+    }
+
+    fn test_html(images: &str) -> Vec<u8> {
+        format!(
+            "<!doctype html><html><head><style>html,body{{margin:0}} #scrollbox{{height:48px;overflow:auto}} #scrollbox-inner{{height:600px}}</style></head><body><main id=article><p>ARTICLE READY</p>{images}<div id=scrollbox><div id=scrollbox-inner>scrollable article detail</div></div></main></body></html>"
+        )
+        .into_bytes()
+    }
+
+    fn wait_for_request(
+        server: &LoopbackServer,
+        path: &str,
+        count: usize,
+        timeout: Duration,
+    ) -> bool {
+        let started = Instant::now();
+        while started.elapsed() < timeout {
+            if server.count(path) >= count {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        server.count(path) >= count
+    }
+
+    fn image_dimensions(document: &HtmlDocument, selector: &str) -> Option<(u32, u32)> {
+        let id = document.query_selector(selector).ok().flatten()?;
+        document
+            .get_node(id)?
+            .element_data()?
+            .raster_image_data()
+            .map(|image| (image.width, image.height))
+    }
+
+    fn wait_for_image(
+        document: &mut HtmlDocument,
+        selector: &str,
+        timeout: Duration,
+    ) -> Option<(u32, u32)> {
+        let started = Instant::now();
+        while started.elapsed() < timeout {
+            document.resolve(0.0);
+            if let Some(dimensions) = image_dimensions(document, selector) {
+                return Some(dimensions);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        document.resolve(0.0);
+        image_dimensions(document, selector)
     }
 
     #[test]
@@ -642,5 +1262,211 @@ mod tests {
             "https://docs.example.test/articles/reader.html"
         );
         assert_eq!(location.resource_root, Some(fixture.0.clone()));
+    }
+
+    #[test]
+    fn live_image_recovers_after_retry_after_without_blocking_article_or_scroll() {
+        let png = test_png();
+        let html = test_html(
+            "<img id=retry src=/retry.png><img id=stall src=/stall.png><img id=fast src=/fast.png>",
+        );
+        let server = LoopbackServer::new(move |path, count| match path {
+            "/index.html" => TestReply::ok("text/html; charset=utf-8", html.clone()),
+            "/retry.png" if count == 1 => TestReply::status(
+                429,
+                "text/plain",
+                b"rate limited".to_vec(),
+                &[("Retry-After", "1")],
+            ),
+            "/retry.png" => TestReply::ok("image/png", png.clone()),
+            "/stall.png" => {
+                TestReply::ok("image/png", png.clone()).delayed(Duration::from_millis(1800))
+            }
+            "/fast.png" => TestReply::ok("image/png", png.clone()),
+            _ => TestReply::status(404, "text/plain", Vec::new(), &[]),
+        });
+
+        let started = Instant::now();
+        let mut document = load_location(&server.location(), 74, 14).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(1200),
+            "the page load must not wait for its stalled image"
+        );
+        let screen = renderer::render_document_at_scroll(&document, 74, 14, "loopback", 0.0);
+        let frame = (0..13)
+            .map(|row| screen.row_text(row))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            frame.contains("ARTICLE READY"),
+            "article should render while an image stalls: {frame}"
+        );
+
+        let scrollbox = document.query_selector("#scrollbox").unwrap().unwrap();
+        document.scroll_to(scrollbox, 0.0, 120.0, ScrollBehavior::Instant);
+        document.resolve(0.0);
+        assert!(
+            document.get_node(scrollbox).unwrap().scroll_offset().y > 0.0,
+            "article scrolling should continue during the stalled image request"
+        );
+
+        assert_eq!(
+            wait_for_image(&mut document, "#fast", Duration::from_millis(800)),
+            Some((4, 3))
+        );
+        assert!(wait_for_request(
+            &server,
+            "/stall.png",
+            1,
+            Duration::from_millis(100)
+        ));
+        assert!(
+            image_dimensions(&document, "#stall").is_none(),
+            "the stalled resource should still be pending"
+        );
+        assert_eq!(
+            wait_for_image(&mut document, "#retry", Duration::from_secs(2)),
+            Some((4, 3))
+        );
+        let times = server.times("/retry.png");
+        assert_eq!(times.len(), 2, "429 should cause one bounded retry");
+        assert!(
+            times[1].duration_since(times[0]) >= Duration::from_millis(900),
+            "retry should honor Retry-After: 1"
+        );
+    }
+
+    #[test]
+    fn live_not_found_is_permanent_even_with_retry_after() {
+        let html = test_html("<img id=missing src=/missing.png>");
+        let server = LoopbackServer::new(move |path, _count| match path {
+            "/index.html" => TestReply::ok("text/html; charset=utf-8", html.clone()),
+            "/missing.png" => TestReply::status(
+                404,
+                "text/plain",
+                b"not found".to_vec(),
+                &[("Retry-After", "1")],
+            ),
+            _ => TestReply::status(404, "text/plain", Vec::new(), &[]),
+        });
+        let mut document = load_location(&server.location(), 74, 14).unwrap();
+        assert!(wait_for_request(
+            &server,
+            "/missing.png",
+            1,
+            Duration::from_secs(1)
+        ));
+        std::thread::sleep(Duration::from_millis(1250));
+        document.resolve(0.0);
+        assert_eq!(
+            server.count("/missing.png"),
+            1,
+            "permanent 404 must not retry"
+        );
+        assert!(image_dimensions(&document, "#missing").is_none());
+    }
+
+    #[test]
+    fn shared_http_stream_exposes_redirected_head_and_incremental_body() {
+        let server = LoopbackServer::new(|path, _count| match path {
+            "/redirect" => {
+                TestReply::status(302, "text/plain", Vec::new(), &[("Location", "/final")])
+            }
+            "/final" => TestReply::ok("text/plain; charset=utf-8", b"stream body".to_vec()),
+            _ => TestReply::status(404, "text/plain", Vec::new(), &[]),
+        });
+        let mut url = server.location().url;
+        url.set_path("/redirect");
+
+        let runtime = shared_http_runtime().unwrap();
+        let mut response = runtime.block_on(open_http_response(&url)).unwrap();
+        assert_eq!(response.head.status, 200);
+        assert_eq!(response.head.final_url.path(), "/final");
+        assert_eq!(
+            response.head.content_type.as_deref(),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(response.head.content_length, Some(11));
+        assert_eq!(
+            runtime
+                .block_on(response.next_chunk())
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            b"stream body"
+        );
+        assert!(runtime.block_on(response.next_chunk()).unwrap().is_none());
+    }
+
+    #[test]
+    fn long_retry_after_is_not_sent_early_and_is_cancelled_when_provider_drops() {
+        let html = test_html("<img id=long src=/long.png>");
+        let png = test_png();
+        let server = LoopbackServer::new(move |path, count| match path {
+            "/index.html" => TestReply::ok("text/html; charset=utf-8", html.clone()),
+            "/long.png" if count == 1 => TestReply::status(
+                429,
+                "text/plain",
+                b"rate limited".to_vec(),
+                &[("Retry-After", "3")],
+            ),
+            "/long.png" => TestReply::ok("image/png", png.clone()),
+            _ => TestReply::status(404, "text/plain", Vec::new(), &[]),
+        });
+        let document = load_location(&server.location(), 74, 14).unwrap();
+        assert!(wait_for_request(
+            &server,
+            "/long.png",
+            1,
+            Duration::from_secs(1)
+        ));
+        std::thread::sleep(Duration::from_millis(1250));
+        assert_eq!(
+            server.count("/long.png"),
+            1,
+            "Retry-After must not be clamped to an earlier retry"
+        );
+        drop(document);
+        std::thread::sleep(Duration::from_millis(2200));
+        assert_eq!(
+            server.count("/long.png"),
+            1,
+            "dropping the document must cancel its scheduled retry"
+        );
+    }
+
+    #[test]
+    fn provider_drop_discards_queued_gets() {
+        let html = test_html(
+            "<img src=/slow1.png><img src=/slow2.png><img src=/slow3.png><img src=/slow4.png><img src=/queued.png>",
+        );
+        let png = test_png();
+        let server = LoopbackServer::new(move |path, _count| match path {
+            "/index.html" => TestReply::ok("text/html; charset=utf-8", html.clone()),
+            "/slow1.png" | "/slow2.png" | "/slow3.png" | "/slow4.png" => {
+                TestReply::ok("image/png", png.clone()).delayed(Duration::from_millis(1400))
+            }
+            "/queued.png" => TestReply::ok("image/png", png.clone()),
+            _ => TestReply::status(404, "text/plain", Vec::new(), &[]),
+        });
+        let document = load_location(&server.location(), 74, 14).unwrap();
+        for path in ["/slow1.png", "/slow2.png", "/slow3.png", "/slow4.png"] {
+            assert!(
+                wait_for_request(&server, path, 1, Duration::from_secs(1)),
+                "{path} should start"
+            );
+        }
+        assert_eq!(
+            server.count("/queued.png"),
+            0,
+            "the fifth image should still be queued"
+        );
+        drop(document);
+        std::thread::sleep(Duration::from_millis(1700));
+        assert_eq!(
+            server.count("/queued.png"),
+            0,
+            "provider drop must discard unstarted requests"
+        );
     }
 }

@@ -5,6 +5,7 @@
 | [Philippines](wikipedia/en.wikipedia.org/wiki/Philippines.html) | A Wikipedia article with a lead, infobox, images, and citations. Local copies of the Vector skin and site stylesheets provide the offline layout. Personal identifiers found during review appear as `[redacted]`. |
 | [Sphinx theme documentation](rtd/sphinx-rtd-theme.readthedocs.io/en/stable/index.html) | A responsive sidebar and a footer with a Next link to the local [Installation page](rtd/sphinx-rtd-theme.readthedocs.io/en/stable/installing.html). |
 | [React task list](todomvc-react/index.html) | An original app with editing, completion filters, and tasks that persist across reloads. Chromium runs the app. The terminal reader currently displays its static shell. |
+| [Local chat](chat/index.html) | Two clients exchange messages over WebSocket. A scrollable message list and a Leave chat link exercise delivery and disconnect. Chromium runs the chat; the terminal reader currently displays its initial connection state. |
 
 ## Opening a saved page
 
@@ -26,6 +27,16 @@ npm run serve
 ```
 
 The server prints its local URL. The browser test runs with `npm test` and uses Playwright Chromium or the executable specified by `CHROME_BIN`.
+
+## Running the chat fixture
+
+```sh
+cd tests/fixtures/chat
+npm ci
+npm run serve
+```
+
+The server listens on loopback and prints its URL. Opening that URL in two browser windows connects both clients. The Chromium acceptance test runs with `npm test` and also accepts `CHROME_BIN`.
 
 ## Sources
 

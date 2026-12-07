@@ -1,0 +1,14 @@
+{
+  "name": "chat-fixture",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/acceptance.test.mjs",
+    "serve": "node server.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.65.2",
+    "ws": "8.21.1"
+  }
+}
