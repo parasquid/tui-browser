@@ -1,0 +1,54 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+body { margin: 0; }
+figure { margin: 0 0 16px; }
+.table { display: table; border-collapse: collapse; border-spacing: 0; }
+.fixed-table { width: 200px; }
+.flow-root { display: flow-root; }
+.float-left { float: left; }
+#after-float { clear: both; height: 8px; }
+.row { display: table-row; }
+.cell { display: table-cell; width: 200px; height: 24px; }
+.direct-content { display: block; height: 24px; }
+figcaption { display: table-caption; font: 16px/18px sans-serif; }
+.top figcaption { caption-side: top; }
+.bottom figcaption { caption-side: bottom; }
+</style>
+</head>
+<body>
+<figure id="figure-implicit-bottom" class="table bottom">
+  <div class="cell">cell content</div>
+  <figcaption>Long wrapping captions must size against the table width instead of expanding the table to their max-content width.</figcaption>
+</figure>
+<figure id="figure-implicit-top" class="table top">
+  <div class="cell">cell content</div>
+  <figcaption>Long wrapping captions must size against the table width instead of expanding the table to their max-content width.</figcaption>
+</figure>
+<figure id="figure-explicit-bottom" class="table bottom">
+  <div class="row"><div class="cell">cell content</div></div>
+  <figcaption>Long wrapping captions must size against the table width instead of expanding the table to their max-content width.</figcaption>
+</figure>
+<figure id="figure-direct-fixed" class="table fixed-table bottom">
+  <div class="direct-content">Direct block content needs anonymous table cell participation.</div>
+  <figcaption>Long wrapping captions must size against the table width instead of expanding the table to their max-content width.</figcaption>
+</figure>
+<figure id="figure-direct-text" class="table fixed-table bottom">
+  Standalone inline text needs anonymous table cell participation.
+  <figcaption>Long wrapping captions must size against the table width instead of expanding the table to their max-content width.</figcaption>
+</figure>
+<figure id="figure-short-bottom" class="table fixed-table bottom">
+  <div class="cell">cell content</div>
+  <figcaption>Short caption</figcaption>
+</figure>
+<section class="flow-root">
+  <figure id="figure-float-bottom" class="table bottom float-left">
+    <div class="cell">cell content</div>
+    <figcaption>Long wrapping captions must size against the table width instead of expanding the table to their max-content width.</figcaption>
+  </figure>
+  <div id="after-float">After the floated table.</div>
+</section>
+</body>
+</html>
