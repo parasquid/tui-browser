@@ -811,19 +811,15 @@ fn draw_subtree(
     }
     if let Some(element) = node.element_data() {
         if node.try_layout_data().is_none() {
-            let mut bounds = SubtreePaintBounds::default();
-            let children = node.children.iter().copied().collect::<Vec<_>>();
-            for child in children {
-                bounds.include(draw_subtree(
-                    document,
-                    child,
-                    screen,
-                    skip_fixed,
-                    is_fixed,
-                    cache,
-                    scroll_candidates,
-                ));
-            }
+            let bounds = draw_subtree_children(
+                document,
+                node_id,
+                screen,
+                skip_fixed,
+                is_fixed,
+                cache,
+                scroll_candidates,
+            );
             cache.subtree_paint_bounds.insert(node_id, bounds);
             return bounds;
         }
@@ -833,6 +829,7 @@ fn draw_subtree(
             cache.subtree_paint_bounds.insert(node_id, bounds);
             return bounds;
         }
+        let anonymous_inline_owners = anonymous_inline_owners(document, node_id);
         let tag = element.name.local.as_ref();
         let raster_image = element.raster_image_data();
         let is_inline_span = matches!(style.display, DisplayMode::Inline | DisplayMode::InlineFlow);
@@ -842,7 +839,11 @@ fn draw_subtree(
         );
         let uses_fallback_text = if renderable_tag && tag == "button" {
             inline_text(document, node).is_some()
-        } else if renderable_tag && !is_inline_span && element.inline_layout_data.is_none() {
+        } else if renderable_tag
+            && !is_inline_span
+            && element.inline_layout_data.is_none()
+            && anonymous_inline_owners.is_empty()
+        {
             inline_text(document, node).is_some()
         } else {
             false
@@ -913,12 +914,15 @@ fn draw_subtree(
             } else {
                 let is_inline_span =
                     matches!(style.display, DisplayMode::Inline | DisplayMode::InlineFlow);
-                if !is_inline_span || tag == "button" {
+                let is_anonymous_inline_owner =
+                    node.is_anonymous() && element.inline_layout_data.is_some();
+                if !is_inline_span || tag == "button" || is_anonymous_inline_owner {
                     if tag == "button" {
                         if let Some(text) = inline_text(document, node) {
                             draw_text_in_box(document, node_id, rect, &text, screen);
                         }
                     } else if !draw_inline_layout(document, node_id, rect, screen)
+                        && anonymous_inline_owners.is_empty()
                         && let Some(text) = inline_text(document, node)
                     {
                         draw_text_in_box(document, node_id, rect, &text, screen);
@@ -929,19 +933,15 @@ fn draw_subtree(
         if (tag == "img" && raster_image.is_none()) || uses_fallback_text {
             bounds.uncertain = true;
         }
-        let children = node.children.iter().copied().collect::<Vec<_>>();
-        let mut children_bounds = SubtreePaintBounds::default();
-        for child in children {
-            children_bounds.include(draw_subtree(
-                document,
-                child,
-                screen,
-                skip_fixed,
-                is_fixed,
-                cache,
-                scroll_candidates,
-            ));
-        }
+        let children_bounds = draw_subtree_children(
+            document,
+            node_id,
+            screen,
+            skip_fixed,
+            is_fixed,
+            cache,
+            scroll_candidates,
+        );
         if !clips_children {
             bounds.include(children_bounds);
         }
@@ -963,6 +963,123 @@ fn draw_subtree(
         ));
     }
     cache.subtree_paint_bounds.insert(node_id, bounds);
+    bounds
+}
+
+struct AnonymousInlineOwner {
+    id: NodeId,
+    first_dom_child: Option<NodeId>,
+    dom_children: Vec<NodeId>,
+}
+
+fn anonymous_inline_owners(
+    document: &BaseDocument,
+    parent_id: NodeId,
+) -> Vec<AnonymousInlineOwner> {
+    let Some(parent) = document.get_node(parent_id) else {
+        return Vec::new();
+    };
+    if parent.anonymous_blocks.is_empty() {
+        return Vec::new();
+    }
+
+    let layout_order = parent
+        .layout_children
+        .borrow()
+        .as_ref()
+        .cloned()
+        .unwrap_or_else(|| parent.anonymous_blocks.iter().copied().collect());
+    layout_order
+        .into_iter()
+        .filter(|id| parent.anonymous_blocks.contains(id))
+        .filter_map(|id| {
+            let owner = document.get_node(id)?;
+            if !owner.is_anonymous()
+                || owner
+                    .element_data()
+                    .is_none_or(|element| element.inline_layout_data.is_none())
+            {
+                return None;
+            }
+
+            let dom_children = owner.children.iter().copied().collect::<Vec<_>>();
+            let first_dom_child = dom_children.iter().copied().find(|child_id| {
+                document
+                    .get_node(*child_id)
+                    .is_some_and(|child| child.parent == Some(parent_id))
+            });
+            Some(AnonymousInlineOwner {
+                id,
+                first_dom_child,
+                dom_children,
+            })
+        })
+        .collect()
+}
+
+fn draw_subtree_children(
+    document: &BaseDocument,
+    parent_id: NodeId,
+    screen: &mut Screen,
+    skip_fixed: bool,
+    fixed_ancestor: bool,
+    cache: &mut RenderCache,
+    scroll_candidates: &mut Vec<ScrollCandidate>,
+) -> SubtreePaintBounds {
+    let Some(parent) = document.get_node(parent_id) else {
+        return SubtreePaintBounds::default();
+    };
+    let children = parent.children.iter().copied().collect::<Vec<_>>();
+    let owners = anonymous_inline_owners(document, parent_id);
+    let mut rendered_owners = vec![false; owners.len()];
+    let mut bounds = SubtreePaintBounds::default();
+
+    for child_id in children {
+        for (index, owner) in owners.iter().enumerate() {
+            if owner.first_dom_child == Some(child_id) {
+                bounds.include(draw_subtree(
+                    document,
+                    owner.id,
+                    screen,
+                    skip_fixed,
+                    fixed_ancestor,
+                    cache,
+                    scroll_candidates,
+                ));
+                rendered_owners[index] = true;
+            }
+        }
+        if owners
+            .iter()
+            .any(|owner| owner.dom_children.contains(&child_id))
+        {
+            continue;
+        }
+        bounds.include(draw_subtree(
+            document,
+            child_id,
+            screen,
+            skip_fixed,
+            fixed_ancestor,
+            cache,
+            scroll_candidates,
+        ));
+    }
+
+    for (index, owner) in owners.iter().enumerate() {
+        if !rendered_owners[index] {
+            bounds.include(draw_subtree(
+                document,
+                owner.id,
+                screen,
+                skip_fixed,
+                fixed_ancestor,
+                cache,
+                scroll_candidates,
+            ));
+        }
+    }
+
     bounds
 }
 
@@ -4877,6 +4994,129 @@ mod tests {
         assert_eq!(uncached.row_text(0), "short");
         assert_eq!(cached.link_at(6, 0), None);
         assert_eq!(uncached.link_at(6, 0), None);
+    }
+
+    #[test]
+    fn anonymous_inline_flow_owners_render_between_block_lines_and_survive_reflow() {
+        let html = r##"<!doctype html><html><head><style>
+            body{background:white;color:black;font:16px/20px monospace;margin:0}
+            p{margin:0}
+        </style></head><body><main><p>Trail starts</p>Loose text <a id="open" href="detail.html">Open record</a><p>Trail ends</p></main><section><p>Wrapped text <a id="wrapped" href="detail.html">Wrapped record</a></p></section></body></html>"##;
+        let mut document = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_reader_terminal(90, 27)),
+                ..DocumentConfig::default()
+            },
+        );
+        document.resolve(0.0);
+
+        let open = document.query_selector("#open").unwrap().unwrap();
+        let wrapped = document.query_selector("#wrapped").unwrap().unwrap();
+        let mut cache = RenderCache::default();
+        let screen = render_document_at_scroll_with_cache(
+            &document,
+            90,
+            27,
+            "route markers",
+            0.0,
+            &mut cache,
+        );
+        assert_eq!(screen.row_text(0), "Trail starts");
+        assert_eq!(screen.row_text(1), "Loose text Open record");
+        assert_eq!(screen.row_text(2), "Trail ends");
+        assert_eq!(screen.row_text(3), "Wrapped text Wrapped record");
+        assert_eq!(screen.link_at(11, 1), Some(open));
+        assert_eq!(screen.link_at(12, 0), None);
+        assert_eq!(screen.link_at(13, 3), Some(wrapped));
+
+        let scrolled = render_document_at_scroll_with_cache(
+            &document,
+            90,
+            27,
+            "route markers",
+            20.0,
+            &mut cache,
+        );
+        assert_eq!(scrolled.row_text(0), "Loose text Open record");
+        assert_eq!(scrolled.link_at(11, 0), Some(open));
+
+        document.set_viewport(crate::viewport_for_reader_terminal(24, 27));
+        document.resolve(0.0);
+        let resized = render_document_at_scroll_with_cache(
+            &document,
+            24,
+            27,
+            "route markers",
+            0.0,
+            &mut cache,
+        );
+        let rows = (0..26).map(|row| resized.row_text(row)).collect::<Vec<_>>();
+        assert!(rows.iter().any(|line| line.contains("Loose")), "{rows:?}");
+        assert!(rows.iter().any(|line| line.contains("Open")), "{rows:?}");
+        assert!(
+            (0..26).any(|row| (0..24).any(|col| resized.link_at(col, row) == Some(open))),
+            "resized link hit is missing: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn bare_footer_anchor_renders_and_keeps_its_hit_after_scrolling_into_view() {
+        let html = r##"<!doctype html><html><head><style>
+            body{margin:0;background:white;color:black}
+            img{display:block;width:80px;height:40px}
+        </style></head><body><p>Field register</p><img src="sample.png" alt="Awaiting sample"><p>Survey notes</p><div style="height:650px"></div><a id="footer" href="detail.html">Open record</a></body></html>"##;
+        let mut document = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_reader_terminal(90, 27)),
+                ..DocumentConfig::default()
+            },
+        );
+        document.resolve(0.0);
+        let footer = document.query_selector("#footer").unwrap().unwrap();
+        let initial = render_document_at_scroll(&document, 90, 27, "footer", 0.0);
+        assert!((0..26).all(|row| !initial.row_text(row).contains("Open record")));
+        assert!((0..26).all(|row| (0..89).all(|col| initial.link_at(col, row).is_none())));
+
+        let revealed = render_document_at_scroll(&document, 90, 27, "footer", 291.0);
+        assert_eq!(revealed.row_text(25), "Open record");
+        assert_eq!(revealed.link_at(0, 25), Some(footer));
+        assert_eq!(revealed.link_at(10, 25), Some(footer));
+    }
+
+    #[test]
+    fn progressive_prefix_renders_early_paragraph_and_bare_link_before_tail() {
+        let html = r##"<!doctype html><html><head><meta charset="utf-8"><title>Progressive loading plain</title><style>
+            html,body{margin:0;min-height:100%;background:#fff;color:#141e28;font:18px/1.5 Arial,sans-serif}
+            main{padding:28px}
+            #early-link{color:rgb(10,80,200)}
+        </style></head><body><main><h1 id="early-heading">Progressive loading before the tail</h1><p id="early-paragraph">This paragraph arrived as a complete node before the streamed tail.</p><a id="early-link" href="/destination?from=early&amp;run=r17">Open the early destination</a>"##;
+        let mut document = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_reader_terminal(90, 27)),
+                ..DocumentConfig::default()
+            },
+        );
+        document.resolve(0.0);
+        let link = document.query_selector("#early-link").unwrap().unwrap();
+        let screen = render_document(&document, 90, 27, "progressive");
+        let rows = (0..26).map(|row| screen.row_text(row)).collect::<Vec<_>>();
+        assert!(
+            rows.iter().any(|line| line.contains("paragraph arrived")),
+            "early paragraph is missing: {rows:?}"
+        );
+        let (link_row, link_column) = rows
+            .iter()
+            .enumerate()
+            .find_map(|(row, line)| {
+                line.find("Open the early destination")
+                    .map(|column| (row as u16, column as u16))
+            })
+            .expect("bare early link should render before the held tail");
+        assert_eq!(screen.link_at(link_column, link_row), Some(link));
+        assert!(!rows.iter().any(|line| line.contains("held tail")));
     }
 
     #[test]

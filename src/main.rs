@@ -1195,8 +1195,18 @@ fn reveal_focused(document: &SharedDocument, page_scroll_y: &mut Option<f64>) {
         let page = document.borrow();
         page.get_focussed_node_id().and_then(|id| {
             let node = page.get_node(id)?;
+            let mut scroll_target = id;
+            let mut height = node.final_layout().size.height;
+            if height <= 0.0
+                && let Some(containing_block_id) = node.containing_block()
+                && let Some(containing_block) = page.get_node(containing_block_id)
+                && containing_block.final_layout().size.height > 0.0
+            {
+                scroll_target = containing_block_id;
+                height = containing_block.final_layout().size.height;
+            }
             let (_, y) = layout_position(&page, id)?;
-            Some((id, f64::from(y), f64::from(node.final_layout().size.height)))
+            Some((scroll_target, f64::from(y), f64::from(height)))
         })
     };
     if let Some((id, y, height)) = target {
@@ -1950,6 +1960,38 @@ mod reader_scroll_tests {
             })
             .expect("scrolled anchor should be visible");
         assert_eq!(screen.link_at(column, row), Some(link));
+    }
+
+    #[test]
+    fn focused_bare_footer_anchor_reveals_its_anonymous_line_and_hit_cells() {
+        let html = r##"<!doctype html><html><head><style>
+            body{margin:0;background:white;color:black}
+            img{display:block;width:80px;height:40px}
+        </style></head><body><p>Field register</p><img src="sample.png" alt="Awaiting sample"><p>Survey notes</p><div style="height:650px"></div><a id="footer" href="detail.html">Open record</a></body></html>"##;
+        let mut page = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(blitz_tui_browser::viewport_for_reader_terminal(90, 27)),
+                ..DocumentConfig::default()
+            },
+        );
+        page.resolve(0.0);
+        let link = page.query_selector("#footer").unwrap().unwrap();
+        assert!(page.set_focus_to(link));
+        let document = Rc::new(RefCell::new(page));
+        let mut page_scroll_y = Some(0.0);
+        reveal_focused(&document, &mut page_scroll_y);
+
+        let screen = renderer::render_document_at_scroll(
+            &document.borrow(),
+            90,
+            27,
+            "footer",
+            page_scroll_y.unwrap(),
+        );
+        assert_eq!(screen.row_text(25), "Open record");
+        assert_eq!(screen.link_at(0, 25), Some(link));
+        assert_eq!(screen.link_at(10, 25), Some(link));
     }
 
     #[test]
