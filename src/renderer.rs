@@ -603,6 +603,8 @@ fn draw_subtree(
             draw_box(document, node_id, paint_rect, screen, border_clip);
             if tag == "img" {
                 draw_image(node, rect, paint_rect, raster_image, screen);
+                let image_link = nearest_link_ancestor(document, node_id);
+                set_link_in_rect(screen, paint_rect, image_link);
             } else {
                 let is_inline_span =
                     matches!(style.display, DisplayMode::Inline | DisplayMode::InlineFlow);
@@ -1864,6 +1866,22 @@ fn cell_is_visible(screen: &Screen, col: u16, row: u16) -> bool {
     col < screen.cols && row < screen.rows.saturating_sub(1) && screen.clip.contains(col, row)
 }
 
+fn set_link_in_rect(screen: &mut Screen, rect: BoxRect, link: Option<NodeId>) {
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
+    }
+    let Some(bounds) = visible_cell_rect(rect, screen) else {
+        return;
+    };
+    for row in bounds.y..bounds.y.saturating_add(bounds.height) {
+        for col in bounds.x..bounds.x.saturating_add(bounds.width) {
+            if let Some(cell) = get_cell_mut(screen, col, row) {
+                cell.link = link;
+            }
+        }
+    }
+}
+
 fn draw_raster_image(rect: BoxRect, image: &RasterImageData, screen: &mut Screen) {
     if image.width == 0 || image.height == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
         return;
@@ -2696,6 +2714,37 @@ mod tests {
         let following_rect = crate::element_rect(&document, "#following").unwrap();
         let link = document.query_selector("#following").unwrap().unwrap();
         (fixture, document, image_rect, following_rect, link)
+    }
+
+    fn raster_link_fixture(
+        css: &str,
+        content: &str,
+        cols: u16,
+        rows: u16,
+    ) -> (FixtureDir, HtmlDocument, Screen) {
+        let fixture = FixtureDir::new();
+        let mut png = Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 0, 0]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        fs::write(fixture.0.join("image.png"), png.into_inner()).unwrap();
+        fs::write(
+            fixture.0.join("detail.html"),
+            "<!doctype html><title>Sample details</title><main>Mineral inventory</main>",
+        )
+        .unwrap();
+        let page = fixture.0.join("index.html");
+        let html = format!(
+            r#"<!doctype html><html><head><title>Inventory</title><style>
+                html,body{{margin:0}}
+                img{{display:block;width:80px;height:40px}}
+                {css}
+            </style></head><body>{content}</body></html>"#
+        );
+        fs::write(&page, html).unwrap();
+        let document = crate::reader::load_page(&page, cols, rows).unwrap();
+        let screen = render_document(&document, cols, rows, format!("{cols}×{rows}"));
+        (fixture, document, screen)
     }
 
     fn raster_screen(cols: u16, rows: u16) -> Screen {
@@ -3732,6 +3781,111 @@ mod tests {
             visible_frame(&scrolled)
         );
         assert_eq!(scrolled.row_text(0), unscrolled.row_text(1));
+    }
+
+    #[test]
+    fn image_link_hit_target_covers_box_and_respects_later_paint_order() {
+        let content = r##"<a id="image-link" href="detail.html"><img id="linked-image" src="image.png" alt="Sample details"></a>"##;
+        let (_fixture, document, screen) = raster_link_fixture("", content, 20, 8);
+        let link = document.query_selector("#image-link").unwrap().unwrap();
+
+        // CSS pixel (28, 30) lands in zero-based terminal cell (3, 1).
+        let transparent_cell = &screen.cells[usize::from(screen.cols) + 3];
+        assert_eq!(transparent_cell.foreground, transparent_cell.background);
+        assert_eq!(screen.link_at(3, 1), Some(link));
+        for row in 0..2 {
+            for col in 0..10 {
+                assert_eq!(screen.link_at(col, row), Some(link), "cell {col},{row}");
+            }
+        }
+        let href = document
+            .get_node(link)
+            .unwrap()
+            .attr(blitz_dom::local_name!("href"))
+            .unwrap();
+        let location =
+            crate::reader::PageLocation::from_path(&_fixture.0.join("index.html")).unwrap();
+        let crate::reader::LinkTarget::Page(target) = location.resolve_link(href) else {
+            panic!("image click should resolve to detail.html");
+        };
+        let detail = crate::reader::load_location(&target, 20, 8).unwrap();
+        let title = detail
+            .query_selector("title")
+            .unwrap()
+            .and_then(|id| detail.get_node(id))
+            .unwrap()
+            .text_content();
+        assert_eq!(title, "Sample details");
+        assert_eq!(screen.link_at(10, 1), None);
+        assert_eq!(screen.link_at(3, 2), None);
+        assert_eq!(screen.link_at(3, 7), None);
+
+        let fallback = r##"<a id="image-link" href="detail.html"><img id="linked-image" src="missing.png" alt="Sample details"></a>"##;
+        let (_fixture, document, screen) = raster_link_fixture("", fallback, 20, 8);
+        let link = document.query_selector("#image-link").unwrap().unwrap();
+        assert_eq!(screen.cells[usize::from(screen.cols) + 9].symbol, ' ');
+        assert_eq!(screen.link_at(9, 1), Some(link));
+
+        let clipped = r##"<div id="clip"><a id="image-link" href="detail.html"><img id="linked-image" src="image.png"></a></div>"##;
+        let css = "#clip{width:16px;height:20px;overflow:hidden}";
+        let (_fixture, document, screen) = raster_link_fixture(css, clipped, 20, 8);
+        let link = document.query_selector("#image-link").unwrap().unwrap();
+        assert_eq!(screen.link_at(1, 0), Some(link));
+        assert_eq!(screen.link_at(2, 0), None);
+        assert_eq!(screen.link_at(1, 1), None);
+
+        let gutter_content = r##"<a id="image-link" href="detail.html"><img id="linked-image" src="image.png"></a>"##;
+        let (_fixture, document, screen) = raster_link_fixture("", gutter_content, 10, 8);
+        let link = document.query_selector("#image-link").unwrap().unwrap();
+        assert_eq!(screen.content_cols, 9);
+        assert_eq!(screen.link_at(8, 1), Some(link));
+        assert_eq!(screen.link_at(9, 1), None);
+
+        let adjacent = r##"<img id="bare-image" src="image.png"><p><a id="next-link" href="detail.html">Details</a></p>"##;
+        let (_fixture, document, screen) = raster_link_fixture("", adjacent, 20, 8);
+        let adjacent_link = document.query_selector("#next-link").unwrap().unwrap();
+        assert_eq!(screen.link_at(3, 1), None);
+        let link_row = linked_row(&screen, adjacent_link).unwrap();
+        assert_eq!(screen.link_at(0, link_row), Some(adjacent_link));
+
+        let css = "#scene{position:relative;height:40px} #bare-image{position:absolute;top:0;left:0} #overlay-link{display:block;position:absolute;top:20px;left:0}";
+        let overlay = r##"<div id="scene"><img id="bare-image" src="image.png"><a id="overlay-link" href="overlay.html">Overlay</a></div>"##;
+        let (_fixture, document, screen) = raster_link_fixture(css, overlay, 20, 8);
+        let overlay_link = document.query_selector("#overlay-link").unwrap().unwrap();
+        assert!(screen.row_text(1).contains("Overlay"));
+        assert_eq!(screen.link_at(0, 1), Some(overlay_link));
+    }
+
+    #[test]
+    fn image_hit_targets_follow_paint_order_and_ignore_zero_area_boxes() {
+        let css = "#scene{position:relative;width:128px;height:40px} #underlay{display:block;position:absolute;top:0;left:0} #image-link{display:block;position:absolute;top:0;left:0} #bare-image{position:absolute;top:0;left:0}";
+        let underlay = r##"<div id="scene"><a id="underlay" href="underlay.html">Underlay<br>LINKTEXTTOOUTSIDE</a></div>"##;
+        let (_fixture, document, baseline) = raster_link_fixture(css, underlay, 20, 8);
+        let underlay_link = document.query_selector("#underlay").unwrap().unwrap();
+        assert_eq!(baseline.link_at(1, 1), Some(underlay_link));
+
+        let unlinked = r##"<div id="scene"><a id="underlay" href="underlay.html">Underlay<br>LINKTEXTTOOUTSIDE</a><img id="bare-image" src="missing.png" alt="A"></div>"##;
+        let (_fixture, document, screen) = raster_link_fixture(css, unlinked, 20, 8);
+        let underlay_link = document.query_selector("#underlay").unwrap().unwrap();
+        assert!(screen.row_text(0).contains("[image: A]"));
+        assert_eq!(screen.link_at(1, 1), None);
+        assert_eq!(screen.link_at(11, 1), Some(underlay_link));
+
+        let linked = r##"<div id="scene"><a id="underlay" href="underlay.html">Underlay<br>LINKTEXTTOOUTSIDE</a><a id="image-link" href="detail.html"><img id="linked-image" src="image.png"></a></div>"##;
+        let (_fixture, document, screen) = raster_link_fixture(css, linked, 20, 8);
+        let image_link = document.query_selector("#image-link").unwrap().unwrap();
+        let underlay_link = document.query_selector("#underlay").unwrap().unwrap();
+        assert_eq!(screen.link_at(1, 1), Some(image_link));
+        assert_eq!(screen.link_at(11, 1), Some(underlay_link));
+
+        let zero_css = "#image-link{display:block;position:relative;width:40px;height:20px} #linked-image{position:absolute;left:8.5px;top:0;width:0;height:20px}";
+        let zero = r##"<a id="image-link" href="detail.html"><img id="linked-image" src="image.png"></a>"##;
+        let (_fixture, _document, screen) = raster_link_fixture(zero_css, zero, 20, 8);
+        assert!(
+            (0..2).all(|row| (0..4).all(|col| screen.link_at(col, row).is_none())),
+            "zero-width image gained a hit cell:\n{}",
+            visible_frame(&screen)
+        );
     }
 
     #[test]
