@@ -595,14 +595,14 @@ fn draw_subtree(
         {
             let border_clip =
                 collapsed_table_border_clip(document, node_id, screen, is_fixed, cache);
-            let paint_rect = if tag == "img" && raster_image.is_some() {
+            let paint_rect = if tag == "img" {
                 raster_destination_rect(rect)
             } else {
                 rect
             };
             draw_box(document, node_id, paint_rect, screen, border_clip);
             if tag == "img" {
-                draw_image(node, paint_rect, raster_image, screen);
+                draw_image(node, rect, paint_rect, raster_image, screen);
             } else {
                 let is_inline_span =
                     matches!(style.display, DisplayMode::Inline | DisplayMode::InlineFlow);
@@ -1736,9 +1736,15 @@ fn write_styled_text_cell(
     }
 }
 
-fn draw_image(node: &Node, rect: BoxRect, raster: Option<&RasterImageData>, screen: &mut Screen) {
+fn draw_image(
+    node: &Node,
+    css_rect: BoxRect,
+    paint_rect: BoxRect,
+    raster: Option<&RasterImageData>,
+    screen: &mut Screen,
+) {
     if let Some(raster) = raster {
-        draw_raster_image(rect, raster, screen);
+        draw_raster_image(paint_rect, raster, screen);
         return;
     }
     let alt = node
@@ -1747,29 +1753,115 @@ fn draw_image(node: &Node, rect: BoxRect, raster: Option<&RasterImageData>, scre
         .filter(|alt| !alt.trim().is_empty())
         .map(|alt| format!("[image: {alt}]"))
         .unwrap_or_else(|| "[image unavailable]".to_string());
-    let width = (rect.width / CHAR_WIDTH_PX as f32).ceil().max(1.0) as usize;
-    let x = (rect.x / CHAR_WIDTH_PX as f32).ceil();
-    let y = (rect.y / LINE_HEIGHT_PX as f32).ceil() as isize;
-    let mut col = x as usize;
-    let mut row = y;
-    for word in alt.split_whitespace() {
-        let word_width = UnicodeWidthStr::width(word);
-        if col > x as usize && col + word_width > x as usize + width {
+    let layout = node.final_layout();
+    let content_width = layout.content_box_width().max(0.0);
+    let content_height = layout.content_box_height().max(0.0);
+    if content_width <= 0.0 || content_height <= 0.0 {
+        return;
+    }
+
+    let content_left = css_rect.x + layout.border.left + layout.padding.left;
+    let content_right = content_left + content_width;
+    let content_top = css_rect.y + layout.border.top + layout.padding.top;
+    let content_bottom = content_top + content_height;
+    let mut first_row = nearest_cell_row(content_top);
+    let mut last_row = nearest_cell_row(content_bottom);
+    if last_row <= first_row {
+        first_row = (content_top + content_height * 0.5).div_euclid(LINE_HEIGHT_PX as f32) as isize;
+        last_row = first_row + 1;
+    }
+    let outer_first_row = nearest_cell_row(paint_rect.y);
+    let outer_last_row = nearest_cell_row(paint_rect.y + paint_rect.height);
+    first_row = first_row.max(outer_first_row);
+    last_row = last_row
+        .min(outer_last_row)
+        .min(screen.clip.y.saturating_add(screen.clip.height) as isize)
+        .min(screen.rows.saturating_sub(1) as isize);
+
+    draw_image_fallback_text(
+        &alt,
+        (content_left / CHAR_WIDTH_PX as f32).ceil() as isize,
+        (content_right / CHAR_WIDTH_PX as f32).ceil() as isize,
+        first_row,
+        last_row,
+        screen,
+    );
+}
+
+fn nearest_cell_row(y: f32) -> isize {
+    (y / LINE_HEIGHT_PX as f32 + 0.5).floor() as isize
+}
+
+fn draw_image_fallback_text(
+    text: &str,
+    first_col: isize,
+    last_col: isize,
+    first_row: isize,
+    last_row: isize,
+    screen: &mut Screen,
+) {
+    if first_col >= last_col || first_row >= last_row {
+        return;
+    }
+    let line_width = last_col - first_col;
+    let mut col = first_col;
+    let mut row = first_row;
+    for word in text.split_whitespace() {
+        let word_width = UnicodeWidthStr::width(word) as isize;
+        if col > first_col && col + word_width > last_col {
             row += 1;
-            col = x as usize;
+            col = first_col;
         }
         for ch in word.chars() {
-            let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-            if char_width > 0 {
-                write_text_cell(screen, col as u16, row as u16, ch, Color::White, None);
-                col += char_width;
+            let char_width = UnicodeWidthChar::width(ch).unwrap_or(0) as isize;
+            if char_width == 0 || char_width > line_width {
+                continue;
             }
+            if col + char_width > last_col {
+                row += 1;
+                col = first_col;
+            }
+            if row >= last_row {
+                return;
+            }
+            let Ok(cell_col) = u16::try_from(col) else {
+                col += char_width;
+                continue;
+            };
+            let Ok(cell_row) = u16::try_from(row) else {
+                col += char_width;
+                continue;
+            };
+            if !cell_is_visible(screen, cell_col, cell_row)
+                || (char_width == 2
+                    && !cell_is_visible(screen, cell_col.saturating_add(1), cell_row))
+            {
+                col += char_width;
+                continue;
+            }
+            write_text_cell(screen, cell_col, cell_row, ch, Color::White, None);
+            if char_width == 2 {
+                let continuation_col = cell_col.saturating_add(1);
+                if let Some(cell) = get_cell_mut(screen, continuation_col, cell_row) {
+                    cell.continuation = true;
+                }
+            }
+            col += char_width;
         }
-        if col > x as usize {
-            write_text_cell(screen, col as u16, row as u16, ' ', Color::White, None);
+        if row >= last_row {
+            return;
+        }
+        if col < last_col {
+            if let (Ok(cell_col), Ok(cell_row)) = (u16::try_from(col), u16::try_from(row)) {
+                write_text_cell(screen, cell_col, cell_row, ' ', Color::White, None);
+            }
             col += 1;
         }
     }
+}
+
+fn cell_is_visible(screen: &Screen, col: u16, row: u16) -> bool {
+    col < screen.cols && row < screen.rows.saturating_sub(1) && screen.clip.contains(col, row)
 }
 
 fn draw_raster_image(rect: BoxRect, image: &RasterImageData, screen: &mut Screen) {
@@ -2578,6 +2670,32 @@ mod tests {
         let caption_link = document.query_selector("#caption-link").unwrap().unwrap();
         let screen = render_document(&document, 12, 12, "12×12");
         (fixture, screen, raster_rect, caption_rect, caption_link)
+    }
+
+    fn missing_image_fixture(
+        css: &str,
+        content: &str,
+        cols: u16,
+        rows: u16,
+    ) -> (FixtureDir, HtmlDocument, BoxRect, BoxRect, NodeId) {
+        let fixture = FixtureDir::new();
+        let page = fixture.0.join("index.html");
+        let html = format!(
+            r#"<!doctype html><html><head><style>
+                *{{box-sizing:border-box}}
+                html,body{{margin:0}}
+                body{{font:16px/20px monospace}}
+                #missing{{display:block;width:112px;height:44px;border:1px solid gray;padding:2px}}
+                #following{{display:block;font:16px/20px monospace}}
+                {css}
+            </style></head><body>{content}</body></html>"#
+        );
+        fs::write(&page, html).unwrap();
+        let document = crate::reader::load_page(&page, cols, rows).unwrap();
+        let image_rect = crate::element_rect(&document, "#missing").unwrap();
+        let following_rect = crate::element_rect(&document, "#following").unwrap();
+        let link = document.query_selector("#following").unwrap().unwrap();
+        (fixture, document, image_rect, following_rect, link)
     }
 
     fn raster_screen(cols: u16, rows: u16) -> Screen {
@@ -3520,6 +3638,100 @@ mod tests {
             "IMG border crosses the caption row:\n{}",
             visible_frame(&screen)
         );
+    }
+
+    #[test]
+    fn broken_image_fallback_stays_inside_projected_box_before_following_link() {
+        let content = r##"<section><img id="missing" src="missing.png" alt="Rock and mineral specimens in storage"><a id="following" href="#notes">Details</a></section>"##;
+        let (_fixture, document, image, following, link) =
+            missing_image_fixture("", content, 20, 8);
+        let screen = render_document(&document, 20, 8, "20×8");
+        let link_row = linked_row(&screen, link).unwrap();
+
+        assert!(
+            image.y + image.height <= following.y,
+            "CSS boxes are adjacent: {image:?} / {following:?}"
+        );
+        assert!(
+            screen.row_text(0).contains("[image: Rock"),
+            "first alt row is missing:\n{}",
+            visible_frame(&screen)
+        );
+        assert!(
+            screen.row_text(1).contains("mineral"),
+            "second alt row is missing:\n{}",
+            visible_frame(&screen)
+        );
+        assert_eq!(screen.row_text(link_row).trim(), "Details");
+        assert_eq!(screen.link_at(0, link_row), Some(link));
+    }
+
+    #[test]
+    fn broken_image_fallback_keeps_positioned_link_overlay_visible() {
+        let css = "#scene{position:relative;height:100px} #missing{position:absolute;top:0;left:0} #following{position:absolute;top:20px;left:0}";
+        let content = r##"<section id="scene"><img id="missing" src="missing.png" alt="Collection cover"><a id="following" href="#notes">Overlay</a></section>"##;
+        let (_fixture, document, image, following, link) =
+            missing_image_fixture(css, content, 20, 8);
+        let screen = render_document(&document, 20, 8, "20×8");
+        let row = linked_row(&screen, link).unwrap();
+
+        assert!(
+            image.y < following.y + following.height && following.y < image.y + image.height,
+            "CSS boxes overlap: {image:?} / {following:?}"
+        );
+        assert!(screen.row_text(row).contains("Overlay"));
+        assert_eq!(screen.link_at(0, row), Some(link));
+    }
+
+    #[test]
+    fn broken_image_fallback_respects_content_clip_wide_glyphs_and_scroll() {
+        let content = r##"<img id="missing" src="missing.png" alt="界界界"><a id="following" href="#notes">Details</a>"##;
+        let css = "#missing{width:80px;height:44px}";
+        let (_fixture, document, _image, _following, _link) =
+            missing_image_fixture(css, content, 20, 8);
+        let screen = render_document(&document, 20, 8, "20×8");
+        assert_eq!(screen.row_text(1).matches('界').count(), 3);
+        for row in 0u16..2 {
+            for col in 0..usize::from(screen.cols) {
+                let cell = &screen.cells[usize::from(row) * usize::from(screen.cols) + col];
+                if cell.continuation {
+                    assert!(col > 0 && col < 10, "wide glyph escaped content edge");
+                    assert_eq!(
+                        screen.cells[usize::from(row) * usize::from(screen.cols) + col - 1].symbol,
+                        '界'
+                    );
+                }
+            }
+        }
+
+        let clipped_content = r##"<div id="clip"><img id="missing" src="missing.png" alt="Rock and mineral specimens"></div><a id="following" href="#notes">Details</a>"##;
+        let clipped_css = "#clip{width:16px;height:20px;overflow:hidden} #missing{width:80px;height:44px;border:0;padding:0} #following{margin-top:60px}";
+        let (_fixture, clipped_document, _image, _following, _link) =
+            missing_image_fixture(clipped_css, clipped_content, 20, 8);
+        let clipped = render_document(&clipped_document, 20, 8, "20×8");
+        assert!(clipped.row_text(0).chars().count() <= 2);
+        assert!(clipped.row_text(1).is_empty());
+
+        let scroll_content = r##"<img id="missing" src="missing.png" alt="Rock and mineral specimens in storage"><a id="following" href="#notes">Details</a>"##;
+        let (_fixture, scroll_document, image, _following, _link) =
+            missing_image_fixture("", scroll_content, 20, 8);
+        let node = scroll_document
+            .get_node(scroll_document.query_selector("#missing").unwrap().unwrap())
+            .unwrap();
+        let layout = node.final_layout();
+        let content_start = image.y - 20.0 + layout.border.top + layout.padding.top;
+        assert!(
+            content_start < 0.0,
+            "test starts above viewport: {content_start}"
+        );
+        let unscrolled = render_document(&scroll_document, 20, 8, "20×8");
+        let scrolled = render_document_at_scroll(&scroll_document, 20, 8, "20×8", 20.0);
+        assert!(
+            scrolled.row_text(0).contains("and mineral"),
+            "fallback disappeared under one-row scroll:\n{}",
+            visible_frame(&scrolled)
+        );
+        assert_eq!(scrolled.row_text(0), unscrolled.row_text(1));
     }
 
     #[test]
