@@ -228,7 +228,16 @@ fn next_inline_flow_position(
     {
         (previous.row, previous.col)
     } else {
-        (previous.row + 1, natural_col)
+        let next_row = previous.row + 1;
+        let interval_expanded = line_min < previous.line_min || line_max > previous.line_max;
+        (
+            if interval_expanded {
+                next_row.max(css_base_row)
+            } else {
+                next_row
+            },
+            natural_col,
+        )
     }
 }
 
@@ -2474,6 +2483,40 @@ mod tests {
         }
     }
 
+    fn visible_frame(screen: &Screen) -> String {
+        (0..screen.rows.saturating_sub(1))
+            .map(|row| format!("{row:02} {}", screen.row_text(row)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn rect_frame(screen: &Screen, rect: BoxRect) -> String {
+        let left = (rect.x / CHAR_WIDTH_PX as f32).ceil().max(0.0) as usize;
+        let right = ((rect.x + rect.width) / CHAR_WIDTH_PX as f32)
+            .ceil()
+            .min(f32::from(screen.cols)) as usize;
+        let top = (rect.y / LINE_HEIGHT_PX as f32).ceil().max(0.0) as usize;
+        let bottom = ((rect.y + rect.height) / LINE_HEIGHT_PX as f32)
+            .ceil()
+            .min(f32::from(screen.rows.saturating_sub(1))) as usize;
+        (top..bottom)
+            .map(|row| {
+                (left..right)
+                    .map(|col| screen.cells[row * usize::from(screen.cols) + col].symbol)
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn link_cell_count(screen: &Screen, link: NodeId) -> usize {
+        screen
+            .cells
+            .iter()
+            .filter(|cell| cell.link == Some(link))
+            .count()
+    }
+
     fn raster_cell(image: RasterImageData, background: Color) -> Cell {
         let mut screen = Screen {
             cols: 1,
@@ -3291,6 +3334,207 @@ mod tests {
             screen.row_text(0).contains("zeta eta"),
             "same-bounds soft CSS lines continue while the terminal row has room:\n{frame}"
         );
+    }
+
+    #[test]
+    fn floated_wikipedia_caption_remains_painted_above_full_width_prose() {
+        let fixture = FixtureDir::new();
+        let mut png = Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(212, 93, image::Rgba([40, 90, 130, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        fs::write(fixture.0.join("ioc.png"), png.into_inner()).unwrap();
+        let page = fixture.0.join("index.html");
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0}
+            #frame{width:447.125px;font-family:Arial,sans-serif}
+            #float{float:right;width:212px;margin-left:8px}
+            #float img{display:block;width:212px;height:93px}
+            #caption{padding:5px 0;font:13px/20px Arial,sans-serif;word-wrap:break-word}
+            #prose{margin:0;font:16px/26px Arial,sans-serif}
+            #following{margin:0;font:16px/26px Arial,sans-serif}
+        </style></head><body><div id="frame">
+            <div id="float"><a id="image-link" href="file.html"><img src="ioc.png" alt="IOC headquarters"></a>
+                <div id="caption">Headquarters of the <a id="caption-link" href="ioc.html">International Olympic Committee</a> in <a href="lausanne.html">Lausanne</a>, Switzerland</div>
+            </div>
+            <div id="prose">This week's article for improvement is sports governing body, a type of organisation that regulates specific sports. Some may cover a range of sports at an international level, while others may only cover a single sport at a national level.</div>
+            <div id="following">You can improve this article by:</div>
+        </div></body></html>"#;
+        fs::write(&page, html).unwrap();
+
+        let document = crate::reader::load_page(&page, 80, 20).unwrap();
+        let screen = render_document(&document, 80, 20, "80×20");
+        let frame = visible_frame(&screen);
+        let caption_link = document.query_selector("#caption-link").unwrap().unwrap();
+        let painted_caption_cells = link_cell_count(&screen, caption_link);
+
+        let caption_rect = crate::element_rect(&document, "#caption").unwrap();
+        let prose_rect = crate::element_rect(&document, "#prose").unwrap();
+        let following_rect = crate::element_rect(&document, "#following").unwrap();
+        let caption_bottom =
+            ((caption_rect.y + caption_rect.height) / LINE_HEIGHT_PX as f32).ceil() as usize;
+        let caption_frame = rect_frame(&screen, caption_rect);
+        let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            normalize(&caption_frame).contains(
+                "Headquarters of the International Olympic Committee in Lausanne, Switzerland"
+            ) && painted_caption_cells == 31,
+            "the complete multiline caption remains visible and clickable after prose painting; link cells={painted_caption_cells}/31:\n{frame}"
+        );
+        assert!(
+            (0..19).any(|row| screen.row_text(row).contains("This week's article for")),
+            "the original paragraph remains visible:\n{frame}"
+        );
+        let prose_tail_row = (0..19)
+            .find(|row| {
+                screen
+                    .row_text(*row)
+                    .contains("single sport at a national level.")
+            })
+            .expect("prose tail remains painted");
+        let following_row = (0..19)
+            .find(|row| {
+                screen
+                    .row_text(*row)
+                    .contains("You can improve this article by:")
+            })
+            .expect("following block remains painted");
+        assert!(
+            usize::from(prose_tail_row) >= caption_bottom
+                && prose_tail_row < following_row
+                && following_rect.y >= prose_rect.y + prose_rect.height,
+            "following block stays after the full paragraph: tail row={prose_tail_row}, next row={following_row}, prose={prose_rect:?}, next={following_rect:?}\n{frame}"
+        );
+    }
+
+    #[test]
+    fn unrelated_float_sides_and_alignments_keep_text_after_caption() {
+        let fixture = FixtureDir::new();
+        let mut png = Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(180, 76, image::Rgba([80, 120, 70, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        fs::write(fixture.0.join("diagram.png"), png.into_inner()).unwrap();
+
+        let prose_prefix = "The renderer reads markup, builds a <a id=\"prose-link\" href=\"#tree\">layout tree</a>, and paints text around each figure. Figure captions and inline links remain part of the same flow. Resizing the viewport changes available cells while preserving the text and link targets. ";
+        let short_prose = format!("{prose_prefix}This final marker stays visible.");
+        let long_prose = format!("{prose_prefix}{prose_prefix}This final marker stays visible.");
+        let cases = [
+            (
+                "left float, left-aligned text, short caption",
+                74,
+                24,
+                "left",
+                "left",
+                76,
+                "Figure 2: ",
+                "rendering stages",
+                " in the docs.",
+                true,
+            ),
+            (
+                "right float, right-aligned text, long caption",
+                52,
+                30,
+                "right",
+                "right",
+                56,
+                "Diagram 3: ",
+                "parsing, layout, and painting",
+                " through the output pipeline.",
+                false,
+            ),
+            (
+                "left float, right-aligned text, long caption",
+                100,
+                28,
+                "left",
+                "right",
+                56,
+                "Diagram 3: ",
+                "parsing, layout, and painting",
+                " through the output pipeline.",
+                false,
+            ),
+        ];
+        for (
+            index,
+            (name, cols, rows, side, align, image_height, before, link_text, after, long),
+        ) in cases.into_iter().enumerate()
+        {
+            let margin_side = if side == "left" { "right" } else { "left" };
+            let caption_text = format!("{before}{link_text}{after}");
+            let case_prose = if long { &long_prose } else { &short_prose };
+            let html = format!(
+                r##"<!doctype html><html><head><style>
+                    html,body{{margin:0}}
+                    #frame{{width:calc(100vw - 32px);max-width:560px;font-family:Arial,sans-serif}}
+                    #figure{{float:{side};width:180px;margin-{margin_side}:12px}}
+                    #figure img{{display:block;width:180px;height:{image_height}px}}
+                    #caption{{padding:5px 0;font:13px/20px Arial,sans-serif;word-wrap:break-word}}
+                    #text{{margin:0;font:16px/26px Arial,sans-serif;text-align:{align}}}
+                    #following{{clear:both;margin:40px 0 0;font:16px/26px Arial,sans-serif}}
+                </style></head><body><div id="frame">
+                    <div id="figure"><a href="diagram.png"><img src="diagram.png" alt="Process diagram"></a>
+                        <div id="caption">{before}<a id="caption-link" href="#diagram">{link_text}</a>{after}</div>
+                    </div>
+                    <div id="text">{case_prose}</div>
+                    <div id="following">The following section stays below the figure.</div>
+                </div></body></html>"##
+            );
+            let page = fixture.0.join(format!("case-{index}.html"));
+            fs::write(&page, html).unwrap();
+
+            let document = crate::reader::load_page(&page, cols, rows).unwrap();
+            let screen = render_document(&document, cols, rows, format!("{cols}×{rows}"));
+            let frame = visible_frame(&screen);
+            let caption_rect = crate::element_rect(&document, "#caption").unwrap();
+            let text_rect = crate::element_rect(&document, "#text").unwrap();
+            let following_rect = crate::element_rect(&document, "#following").unwrap();
+            let caption_bottom =
+                ((caption_rect.y + caption_rect.height) / LINE_HEIGHT_PX as f32).ceil() as usize;
+            let caption_frame = rect_frame(&screen, caption_rect);
+            let caption_link = document.query_selector("#caption-link").unwrap().unwrap();
+            let painted_caption_cells = link_cell_count(&screen, caption_link);
+            let prose_link = document.query_selector("#prose-link").unwrap().unwrap();
+            let painted_prose_link_cells = link_cell_count(&screen, prose_link);
+            let caption_is_intact = caption_frame
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .contains(&caption_text);
+            let tail_row =
+                (0..rows.saturating_sub(1)).find(|row| screen.row_text(*row).contains("visible."));
+            let following_row = (0..rows.saturating_sub(1)).find(|row| {
+                screen
+                    .row_text(*row)
+                    .contains("The following section stays below the figure.")
+            });
+            assert!(
+                caption_is_intact && painted_caption_cells == link_text.len(),
+                "{name}: caption/link incomplete ({painted_caption_cells}/{}): {caption_frame:?}\n{frame}",
+                link_text.len()
+            );
+            let expected_prose_link_cells = "layout tree"
+                .chars()
+                .filter(|character| !character.is_whitespace())
+                .count();
+            assert!(
+                painted_prose_link_cells >= expected_prose_link_cells,
+                "{name}: prose link has {painted_prose_link_cells} painted cells, needs {expected_prose_link_cells}\n{frame}"
+            );
+            assert!(
+                (0..rows.saturating_sub(1))
+                    .any(|row| screen.row_text(row).contains("The renderer reads"))
+                    && tail_row.is_some_and(|row| row as usize >= caption_bottom),
+                "{name}: paragraph start and tail remain below the caption; tail={tail_row:?}, caption_end={caption_bottom}\n{frame}"
+            );
+            assert!(
+                following_row.is_some_and(|row| tail_row.is_some_and(|tail| row > tail))
+                    && following_rect.y >= text_rect.y + text_rect.height,
+                "{name}: following block stays after the paragraph; tail={tail_row:?}, next={following_row:?}, text={text_rect:?}, following={following_rect:?}\n{frame}"
+            );
+        }
     }
 
     #[test]
