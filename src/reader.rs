@@ -883,9 +883,10 @@ mod tests {
     use super::*;
     use crate::{element_rect, renderer};
     use blitz_dom::ScrollBehavior;
+    use flate2::{Compression, write::GzEncoder};
     use std::{
         collections::HashMap,
-        io::{BufRead, BufReader, Cursor, Write},
+        io::{BufRead, BufReader, Cursor, Read, Write},
         net::{SocketAddr, TcpListener, TcpStream},
         sync::{
             Arc, Mutex,
@@ -922,6 +923,7 @@ mod tests {
         headers: Vec<(String, String)>,
         body: Vec<u8>,
         delay: Duration,
+        chunked: bool,
     }
 
     impl TestReply {
@@ -932,6 +934,7 @@ mod tests {
                 headers: Vec::new(),
                 body,
                 delay: Duration::ZERO,
+                chunked: false,
             }
         }
 
@@ -950,11 +953,17 @@ mod tests {
                     .collect(),
                 body,
                 delay: Duration::ZERO,
+                chunked: false,
             }
         }
 
         fn delayed(mut self, delay: Duration) -> Self {
             self.delay = delay;
+            self
+        }
+
+        fn chunked(mut self) -> Self {
+            self.chunked = true;
             self
         }
     }
@@ -972,6 +981,126 @@ mod tests {
         stopping: Arc<AtomicBool>,
         requests: Arc<Mutex<RequestCounts>>,
         accept_thread: Option<JoinHandle<()>>,
+    }
+
+    struct KeepAliveServer {
+        address: SocketAddr,
+        connections: Arc<AtomicU64>,
+        paths: Arc<Mutex<Vec<String>>>,
+        stopping: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl KeepAliveServer {
+        fn new() -> Self {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let connections = Arc::new(AtomicU64::new(0));
+            let paths = Arc::new(Mutex::new(Vec::new()));
+            let stopping = Arc::new(AtomicBool::new(false));
+            let connections_for_thread = Arc::clone(&connections);
+            let paths_for_thread = Arc::clone(&paths);
+            let stopping_for_thread = Arc::clone(&stopping);
+            let thread = std::thread::spawn(move || {
+                while !stopping_for_thread.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            connections_for_thread.fetch_add(1, Ordering::Release);
+                            serve_keep_alive_connection(stream, &paths_for_thread);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                address,
+                connections,
+                paths,
+                stopping,
+                thread: Some(thread),
+            }
+        }
+
+        fn url(&self, path: &str) -> Url {
+            Url::parse(&format!("http://{}{}", self.address, path)).unwrap()
+        }
+    }
+
+    impl Drop for KeepAliveServer {
+        fn drop(&mut self) {
+            self.stopping.store(true, Ordering::Release);
+            let _ = TcpStream::connect(self.address);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    struct ActiveBodyServer {
+        address: SocketAddr,
+        body_started: Arc<AtomicBool>,
+        peer_closed: Arc<AtomicBool>,
+        stopping: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl ActiveBodyServer {
+        fn new(page: Vec<u8>) -> Self {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let body_started = Arc::new(AtomicBool::new(false));
+            let peer_closed = Arc::new(AtomicBool::new(false));
+            let stopping = Arc::new(AtomicBool::new(false));
+            let body_started_for_thread = Arc::clone(&body_started);
+            let peer_closed_for_thread = Arc::clone(&peer_closed);
+            let stopping_for_thread = Arc::clone(&stopping);
+            let thread = std::thread::spawn(move || {
+                while !stopping_for_thread.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => serve_active_body_connection(
+                            stream,
+                            &page,
+                            &body_started_for_thread,
+                            &peer_closed_for_thread,
+                            &stopping_for_thread,
+                        ),
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                address,
+                body_started,
+                peer_closed,
+                stopping,
+                thread: Some(thread),
+            }
+        }
+
+        fn location(&self) -> PageLocation {
+            PageLocation::from_url(
+                Url::parse(&format!("http://{}/index.html", self.address)).unwrap(),
+            )
+            .unwrap()
+        }
+    }
+
+    impl Drop for ActiveBodyServer {
+        fn drop(&mut self) {
+            self.stopping.store(true, Ordering::Release);
+            let _ = TcpStream::connect(self.address);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
     }
 
     impl LoopbackServer {
@@ -1095,18 +1224,137 @@ mod tests {
         };
         let _ = write!(
             stream,
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
-            reply.status,
-            reason,
-            reply.content_type,
-            reply.body.len()
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nConnection: close\r\n",
+            reply.status, reason, reply.content_type
         );
+        if reply.chunked {
+            let _ = write!(stream, "Transfer-Encoding: chunked\r\n");
+        } else {
+            let _ = write!(stream, "Content-Length: {}\r\n", reply.body.len());
+        }
         for (name, value) in reply.headers {
             let _ = write!(stream, "{name}: {value}\r\n");
         }
         let _ = write!(stream, "\r\n");
-        let _ = stream.write_all(&reply.body);
+        if reply.chunked {
+            let _ = write!(stream, "{:X}\r\n", reply.body.len());
+            let _ = stream.write_all(&reply.body);
+            let _ = write!(stream, "\r\n0\r\n\r\n");
+        } else {
+            let _ = stream.write_all(&reply.body);
+        }
         let _ = stream.flush();
+    }
+
+    fn serve_keep_alive_connection(mut stream: TcpStream, paths: &Arc<Mutex<Vec<String>>>) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let Ok(reader_stream) = stream.try_clone() else {
+            return;
+        };
+        let mut reader = BufReader::new(reader_stream);
+        for index in 0..2 {
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).unwrap_or_default() == 0 {
+                return;
+            }
+            let Some(path) = request_line.split_whitespace().nth(1) else {
+                return;
+            };
+            let path = path.split('?').next().unwrap_or(path).to_string();
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).is_err() || header == "\r\n" || header.is_empty() {
+                    break;
+                }
+            }
+            paths.lock().unwrap().push(path.clone());
+            let body = format!("served {path}");
+            let connection = if index == 0 { "keep-alive" } else { "close" };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{}",
+                body.len(),
+                connection,
+                body
+            );
+            let _ = stream.flush();
+        }
+    }
+
+    fn serve_active_body_connection(
+        mut stream: TcpStream,
+        page: &[u8],
+        body_started: &AtomicBool,
+        peer_closed: &AtomicBool,
+        stopping: &AtomicBool,
+    ) {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+        let Ok(reader_stream) = stream.try_clone() else {
+            return;
+        };
+        let mut reader = BufReader::new(reader_stream);
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line).unwrap_or_default() == 0 {
+            return;
+        }
+        let Some(path) = request_line.split_whitespace().nth(1) else {
+            return;
+        };
+        loop {
+            let mut header = String::new();
+            if reader.read_line(&mut header).is_err() || header == "\r\n" || header.is_empty() {
+                break;
+            }
+        }
+        if path == "/index.html" {
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                page.len()
+            );
+            let _ = stream.write_all(page);
+            let _ = stream.flush();
+            return;
+        }
+        if path != "/active.png" {
+            let _ = write!(
+                stream,
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            return;
+        }
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 100\r\nConnection: close\r\n\r\n"
+        );
+        let _ = stream.write_all(b"\x89PNG\r\n");
+        let _ = stream.flush();
+        body_started.store(true, Ordering::Release);
+
+        let mut byte = [0_u8; 1];
+        loop {
+            match reader.read(&mut byte) {
+                Ok(0) => {
+                    peer_closed.store(true, Ordering::Release);
+                    return;
+                }
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if stopping.load(Ordering::Acquire) {
+                        return;
+                    }
+                }
+                Err(_) => {
+                    peer_closed.store(true, Ordering::Release);
+                    return;
+                }
+            }
+        }
     }
 
     fn test_png() -> Vec<u8> {
@@ -1138,6 +1386,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         server.count(path) >= count
+    }
+
+    fn wait_for_flag(flag: &AtomicBool, timeout: Duration) -> bool {
+        let started = Instant::now();
+        while started.elapsed() < timeout {
+            if flag.load(Ordering::Acquire) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        flag.load(Ordering::Acquire)
     }
 
     fn image_dimensions(document: &HtmlDocument, selector: &str) -> Option<(u32, u32)> {
@@ -1396,6 +1655,73 @@ mod tests {
             b"stream body"
         );
         assert!(runtime.block_on(response.next_chunk()).unwrap().is_none());
+    }
+
+    #[test]
+    fn shared_http_client_reuses_a_keep_alive_connection() {
+        let server = KeepAliveServer::new();
+        let runtime = shared_http_runtime().unwrap();
+        runtime.block_on(async {
+            for path in ["/first", "/second"] {
+                let response = open_http_response(&server.url(path)).await.unwrap();
+                assert_eq!(response.head.status, 200);
+                let (_, body) = response.read_all().await.unwrap();
+                assert_eq!(body, format!("served {path}").as_bytes());
+            }
+        });
+
+        assert_eq!(server.connections.load(Ordering::Acquire), 1);
+        assert_eq!(
+            *server.paths.lock().unwrap(),
+            ["/first".to_string(), "/second".to_string()]
+        );
+    }
+
+    #[test]
+    fn dropping_provider_cancels_an_active_body_before_server_release() {
+        let server = ActiveBodyServer::new(test_html("<img id=active src=/active.png>"));
+        let document = load_location(&server.location(), 74, 14).unwrap();
+        assert!(wait_for_flag(&server.body_started, Duration::from_secs(2)));
+        std::thread::sleep(Duration::from_millis(100));
+
+        drop(document);
+
+        assert!(
+            wait_for_flag(&server.peer_closed, Duration::from_secs(2)),
+            "dropping the document should close the active response body socket"
+        );
+    }
+
+    #[test]
+    fn streaming_body_enforces_decoded_byte_limit_without_content_length() {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder
+            .write_all(&vec![0_u8; MAX_HTTP_BODY_BYTES + 1])
+            .unwrap();
+        let gzip = encoder.finish().unwrap();
+        assert!(gzip.len() < MAX_HTTP_BODY_BYTES);
+        let server = LoopbackServer::new(move |path, _count| match path {
+            "/large" => {
+                let mut reply = TestReply::ok("application/octet-stream", gzip.clone()).chunked();
+                reply
+                    .headers
+                    .push(("Content-Encoding".into(), "gzip".into()));
+                reply
+            }
+            _ => TestReply::status(404, "text/plain", Vec::new(), &[]),
+        });
+        let mut url = server.location().url;
+        url.set_path("/large");
+        let mut response = shared_http_runtime()
+            .unwrap()
+            .block_on(open_http_response(&url))
+            .unwrap();
+        assert_eq!(response.head.content_length, None);
+        let result = shared_http_runtime().unwrap().block_on(async {
+            while response.next_chunk().await?.is_some() {}
+            Ok::<(), HttpRequestError>(())
+        });
+        assert_eq!(result, Err(HttpRequestError::ResponseTooLarge));
     }
 
     #[test]

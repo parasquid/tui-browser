@@ -262,6 +262,7 @@ dependencies = [
  "blitz-traits",
  "crossterm",
  "deno_core",
+ "flate2",
  "httpdate",
  "image",
  "parley",
