@@ -241,6 +241,8 @@ fn main() -> anyhow::Result<()> {
                             &mut history,
                             &document,
                             &mut page_scroll_y,
+                            &mut scroll_range_cache,
+                            &mut render_cache,
                             true,
                             cols,
                             rows,
@@ -251,6 +253,8 @@ fn main() -> anyhow::Result<()> {
                             &mut history,
                             &document,
                             &mut page_scroll_y,
+                            &mut scroll_range_cache,
+                            &mut render_cache,
                             false,
                             cols,
                             rows,
@@ -277,6 +281,8 @@ fn main() -> anyhow::Result<()> {
                                 &mut history,
                                 &document,
                                 &mut page_scroll_y,
+                                &mut scroll_range_cache,
+                                &mut render_cache,
                                 cols,
                                 rows,
                             );
@@ -293,6 +299,8 @@ fn main() -> anyhow::Result<()> {
                             &mut history,
                             &document,
                             &mut page_scroll_y,
+                            &mut scroll_range_cache,
+                            &mut render_cache,
                             true,
                             cols,
                             rows,
@@ -303,6 +311,8 @@ fn main() -> anyhow::Result<()> {
                             &mut history,
                             &document,
                             &mut page_scroll_y,
+                            &mut scroll_range_cache,
+                            &mut render_cache,
                             false,
                             cols,
                             rows,
@@ -316,6 +326,8 @@ fn main() -> anyhow::Result<()> {
                             &mut history,
                             &document,
                             &mut page_scroll_y,
+                            &mut scroll_range_cache,
+                            &mut render_cache,
                             true,
                             cols,
                             rows,
@@ -326,6 +338,8 @@ fn main() -> anyhow::Result<()> {
                             &mut history,
                             &document,
                             &mut page_scroll_y,
+                            &mut scroll_range_cache,
+                            &mut render_cache,
                             false,
                             cols,
                             rows,
@@ -404,6 +418,8 @@ fn main() -> anyhow::Result<()> {
                         &mut history,
                         &document,
                         &mut page_scroll_y,
+                        &mut scroll_range_cache,
+                        &mut render_cache,
                         cols,
                         rows,
                     );
@@ -648,6 +664,8 @@ fn follow_link(
     history: &mut Option<BrowserHistory>,
     document: &SharedDocument,
     page_scroll_y: &mut Option<f64>,
+    scroll_range_cache: &mut ScrollRangeCache,
+    render_cache: &mut renderer::RenderCache,
     cols: u16,
     rows: u16,
 ) -> String {
@@ -666,7 +684,20 @@ fn follow_link(
     let target = history.current().location.resolve_link(&href);
     match target {
         LinkTarget::Fragment(fragment) => {
+            let previous_scroll = current_scroll_position(document, *page_scroll_y);
             if scroll_to_fragment(document, &fragment) {
+                let mut location = history.current().location.clone();
+                location.url.set_fragment(Some(&fragment));
+                let entry = history.current_mut();
+                (entry.scroll_y, entry.scroll_nodes) = previous_scroll;
+                history.navigate(location);
+                sync_reader_scroll_from_viewport(
+                    document,
+                    page_scroll_y,
+                    scroll_range_cache,
+                    render_cache,
+                );
+                save_scroll_position(history.current_mut(), document, *page_scroll_y);
                 format!("#{fragment}")
             } else {
                 "Section not found".into()
@@ -690,6 +721,8 @@ fn navigate_history(
     history: &mut Option<BrowserHistory>,
     document: &SharedDocument,
     page_scroll_y: &mut Option<f64>,
+    scroll_range_cache: &mut ScrollRangeCache,
+    render_cache: &mut renderer::RenderCache,
     backward: bool,
     cols: u16,
     rows: u16,
@@ -698,6 +731,7 @@ fn navigate_history(
         return "History is empty".into();
     };
     save_scroll_position(history.current_mut(), document, *page_scroll_y);
+    let from_location = history.current().location.clone();
     let entry = if backward {
         history.back()
     } else {
@@ -712,12 +746,25 @@ fn navigate_history(
         }
         .into();
     };
+    if same_document_without_fragment(&from_location, &entry.location) {
+        restore_scroll_in_place(
+            document,
+            entry.scroll_y,
+            &entry.scroll_nodes,
+            page_scroll_y,
+            scroll_range_cache,
+            render_cache,
+        );
+        return page_label(document, &entry.location);
+    }
     match load_location_with_final_url(&entry.location, cols, rows) {
         Ok((opened, effective_location)) => {
             let restored = restore_scroll(opened, entry.scroll_y, &entry.scroll_nodes);
             *document.borrow_mut() = restored;
             history.current_mut().location = effective_location.clone();
             *page_scroll_y = Some(entry.scroll_y);
+            scroll_range_cache.refresh(&document.borrow());
+            render_cache.invalidate_positions();
             page_label(document, &effective_location)
         }
         Err(error) => {
@@ -768,6 +815,98 @@ fn restore_scroll(
     }
     document.resolve(0.0);
     document
+}
+
+fn same_document_without_fragment(left: &PageLocation, right: &PageLocation) -> bool {
+    if left.resource_root != right.resource_root {
+        return false;
+    }
+    let mut left_url = left.url.clone();
+    let mut right_url = right.url.clone();
+    left_url.set_fragment(None);
+    right_url.set_fragment(None);
+    left_url == right_url
+}
+
+fn sync_reader_scroll_from_viewport(
+    document: &SharedDocument,
+    page_scroll_y: &mut Option<f64>,
+    scroll_range_cache: &mut ScrollRangeCache,
+    render_cache: &mut renderer::RenderCache,
+) {
+    let target_y = {
+        let page = document.borrow();
+        scroll_range_cache.refresh(&page);
+        page.viewport_scroll()
+            .y
+            .clamp(0.0, scroll_range_cache.range())
+    };
+    {
+        // The reader paints document scrolling with its own offset. Return
+        // Blitz's root viewport to zero so layout_position does not apply the
+        // same fragment scroll a second time.
+        let mut page = document.borrow_mut();
+        let viewport_y = page.viewport_scroll().y;
+        page.scroll_viewport_by(0.0, viewport_y);
+        page.resolve(0.0);
+    }
+    *page_scroll_y = Some(target_y);
+    let page = document.borrow();
+    scroll_range_cache.refresh(&page);
+    render_cache.invalidate_positions();
+    render_cache.note_scroll(&page);
+    scroll_range_cache.note_scroll(&page);
+}
+
+fn restore_scroll_in_place(
+    document: &SharedDocument,
+    scroll_y: f64,
+    scroll_nodes: &[(u64, f64)],
+    page_scroll_y: &mut Option<f64>,
+    scroll_range_cache: &mut ScrollRangeCache,
+    render_cache: &mut renderer::RenderCache,
+) {
+    let nested_scrollers = {
+        let page = document.borrow();
+        let root_id = page.root_element().id;
+        let body_id = page.query_selector("body").ok().flatten();
+        page.tree()
+            .iter()
+            .filter_map(|(id, node)| {
+                (id != root_id
+                    && Some(id) != body_id
+                    && node.try_layout_data().is_some()
+                    && node.is_scroll_container())
+                .then_some(id)
+            })
+            .collect::<Vec<_>>()
+    };
+    {
+        let mut page = document.borrow_mut();
+        for id in nested_scrollers {
+            page.scroll_to(id, 0.0, 0.0, ScrollBehavior::Instant);
+        }
+        for &(raw_id, y) in scroll_nodes {
+            let id = NodeId::from_u64(raw_id);
+            if page
+                .get_node(id)
+                .is_some_and(|node| node.try_layout_data().is_some() && node.is_scroll_container())
+            {
+                page.scroll_to(id, 0.0, y, ScrollBehavior::Instant);
+            }
+        }
+        page.resolve(0.0);
+        scroll_range_cache.refresh(&page);
+        let viewport_y = page.viewport_scroll().y;
+        page.scroll_viewport_by(0.0, viewport_y);
+        page.resolve(0.0);
+    }
+    let page = document.borrow();
+    scroll_range_cache.refresh(&page);
+    *page_scroll_y = Some(scroll_y.clamp(0.0, scroll_range_cache.range()));
+    render_cache.invalidate_positions();
+    render_cache.note_scroll(&page);
+    scroll_range_cache.note_scroll(&page);
 }
 
 fn current_scroll_position(
@@ -958,9 +1097,97 @@ impl ScrollRangeCache {
 }
 
 fn scroll_to_fragment(document: &SharedDocument, fragment: &str) -> bool {
-    let found = document.borrow_mut().scroll_to_fragment(fragment);
-    document.borrow_mut().resolve(0.0);
+    let decoded = decode_fragment_identifier(fragment);
+    let (target_id, nested_scrollers) = {
+        let page = document.borrow();
+        let target_id = page.get_fragment_target(&decoded);
+        let root_id = page.root_element().id;
+        let body_id = page.query_selector("body").ok().flatten();
+        let mut nested_scrollers = Vec::new();
+        let mut current = target_id
+            .and_then(|id| page.get_node(id))
+            .and_then(|node| node.parent);
+        while let Some(id) = current {
+            let Some(node) = page.get_node(id) else {
+                break;
+            };
+            if id != root_id && Some(id) != body_id && node.is_scroll_container() {
+                nested_scrollers.push(id);
+            }
+            current = node.parent;
+        }
+        (target_id, nested_scrollers)
+    };
+
+    let mut page = document.borrow_mut();
+    if target_id.is_some() {
+        for scroller_id in nested_scrollers {
+            let Some(target_id) = target_id else {
+                break;
+            };
+            let Some(target) = page.get_node(target_id) else {
+                break;
+            };
+            let Some(scroller) = page.get_node(scroller_id) else {
+                continue;
+            };
+            let target_y = f64::from(target.absolute_position(0.0, 0.0).y);
+            let target_height = f64::from(target.final_layout().size.height);
+            let scroller_y = f64::from(scroller.absolute_position(0.0, 0.0).y);
+            let scroll_offset = scroller.scroll_offset().y;
+            let target_in_content = target_y - scroller_y + scroll_offset;
+            let viewport_height = f64::from(scroller.client_height());
+            let current_offset = scroll_offset;
+            let target_end = target_in_content + target_height;
+            let desired_offset = if target_in_content < current_offset {
+                target_in_content
+            } else if target_end > current_offset + viewport_height {
+                target_end - viewport_height
+            } else {
+                current_offset
+            };
+            let maximum = (f64::from(scroller.scroll_height()) - viewport_height).max(0.0);
+            page.scroll_to(
+                scroller_id,
+                0.0,
+                desired_offset.clamp(0.0, maximum),
+                ScrollBehavior::Instant,
+            );
+            page.resolve(0.0);
+        }
+    }
+    let found = page.scroll_to_fragment(fragment);
+    page.resolve(0.0);
     found
+}
+
+fn decode_fragment_identifier(fragment: &str) -> String {
+    fn hex_value(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    let bytes = fragment.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) =
+                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+            {
+                decoded.push((high << 4) | low);
+                index += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 fn reveal_focused(document: &SharedDocument, page_scroll_y: &mut Option<f64>) {
@@ -1092,6 +1319,291 @@ mod reader_scroll_tests {
             &mut render_cache,
         );
         assert_eq!(page_scroll_y, Some(100.0));
+        let after_scroll = renderer::render_document_at_scroll_with_cache(
+            &document.borrow(),
+            74,
+            12,
+            "reader",
+            page_scroll_y.unwrap(),
+            &mut render_cache,
+        );
+        assert_ne!(screen.row_text(0), after_scroll.row_text(0));
+        assert_eq!(document.borrow().viewport_scroll().y, 0.0);
+    }
+
+    #[test]
+    fn fragment_link_synchronizes_reader_page_scroll() {
+        let mut page = HtmlDocument::from_html(
+            "<!doctype html><html><head><style>html,body{margin:0}p{height:40px;margin:0}</style></head><body><p><a id='jump' href='#return'>Jump</a></p><main style='margin-top:1500px'><h2 id='return'>Return station</h2></main></body></html>",
+            DocumentConfig {
+                viewport: Some(blitz_tui_browser::viewport_for_terminal(74, 12)),
+                ..DocumentConfig::default()
+            },
+        );
+        page.resolve(0.0);
+        let link = page.query_selector("#jump").unwrap().unwrap();
+        let document = Rc::new(RefCell::new(page));
+        let location = PageLocation {
+            url: blitz_traits::net::Url::parse("https://example.test/index.html").unwrap(),
+            resource_root: None,
+        };
+        let mut history = Some(BrowserHistory::new(location));
+        let mut page_scroll_y = Some(0.0);
+        let mut scroll_range_cache = ScrollRangeCache::default();
+        scroll_range_cache.refresh(&document.borrow());
+        let mut render_cache = renderer::RenderCache::default();
+
+        assert_eq!(
+            follow_link(
+                link,
+                &mut history,
+                &document,
+                &mut page_scroll_y,
+                &mut scroll_range_cache,
+                &mut render_cache,
+                74,
+                12,
+            ),
+            "#return"
+        );
+
+        assert!(page_scroll_y.unwrap() > 1_000.0);
+        assert_eq!(document.borrow().viewport_scroll().y, 0.0);
+        let screen = renderer::render_document_at_scroll(
+            &document.borrow(),
+            74,
+            12,
+            "reader",
+            page_scroll_y.unwrap(),
+        );
+        let visible_rows = (0..11).map(|row| screen.row_text(row)).collect::<Vec<_>>();
+        assert!(
+            visible_rows
+                .iter()
+                .any(|row| row.contains("Return station"))
+        );
+    }
+
+    #[test]
+    fn encoded_fragment_top_missing_and_same_document_history_work_without_reload() {
+        let mut page = HtmlDocument::from_html(
+            "<!doctype html><html><head><style>html,body{margin:0}p{height:30px;margin:0}.gap{height:1500px}h2{margin:0;height:40px}</style></head><body><p><a id='encoded' href='#two%20words'>Encoded jump</a> <a id='top-link' href='#top'>Top</a> <a id='missing' href='#not-present'>Missing</a></p><div class='gap'></div><h2 id='two words'>Encoded heading</h2><div class='gap'></div></body></html>",
+            DocumentConfig {
+                viewport: Some(blitz_tui_browser::viewport_for_terminal(74, 12)),
+                ..DocumentConfig::default()
+            },
+        );
+        page.resolve(0.0);
+        let document = Rc::new(RefCell::new(page));
+        let initial_target = document.borrow().query_selector("h2").unwrap().unwrap();
+        let location = PageLocation {
+            url: blitz_traits::net::Url::parse("file:///virtual/fragment-test.html").unwrap(),
+            resource_root: None,
+        };
+        let mut history = Some(BrowserHistory::new(location));
+        let mut page_scroll_y = Some(0.0);
+        let mut scroll_range_cache = ScrollRangeCache::default();
+        scroll_range_cache.refresh(&document.borrow());
+        let mut render_cache = renderer::RenderCache::default();
+        let (encoded_link, top_link, missing_link) = {
+            let page = document.borrow();
+            (
+                page.query_selector("#encoded").unwrap().unwrap(),
+                page.query_selector("#top-link").unwrap().unwrap(),
+                page.query_selector("#missing").unwrap().unwrap(),
+            )
+        };
+
+        assert_eq!(
+            follow_link(
+                encoded_link,
+                &mut history,
+                &document,
+                &mut page_scroll_y,
+                &mut scroll_range_cache,
+                &mut render_cache,
+                74,
+                12,
+            ),
+            "#two%20words"
+        );
+        let encoded_scroll = page_scroll_y.unwrap();
+        assert!(encoded_scroll > 1_000.0);
+        assert_eq!(
+            history.as_ref().unwrap().current().location.url.fragment(),
+            Some("two%20words")
+        );
+        let visible_rows = {
+            let mut cache = renderer::RenderCache::default();
+            let screen = renderer::render_document_at_scroll_with_cache(
+                &document.borrow(),
+                74,
+                12,
+                "reader",
+                encoded_scroll,
+                &mut cache,
+            );
+            (0..11).map(|row| screen.row_text(row)).collect::<Vec<_>>()
+        };
+        assert!(
+            visible_rows
+                .iter()
+                .any(|row| row.contains("Encoded heading"))
+        );
+
+        assert_eq!(
+            navigate_history(
+                &mut history,
+                &document,
+                &mut page_scroll_y,
+                &mut scroll_range_cache,
+                &mut render_cache,
+                true,
+                74,
+                12,
+            ),
+            "fragment-test.html"
+        );
+        assert_eq!(page_scroll_y, Some(0.0));
+        assert_eq!(
+            document.borrow().query_selector("h2").unwrap(),
+            Some(initial_target)
+        );
+        assert_eq!(
+            navigate_history(
+                &mut history,
+                &document,
+                &mut page_scroll_y,
+                &mut scroll_range_cache,
+                &mut render_cache,
+                false,
+                74,
+                12,
+            ),
+            "fragment-test.html"
+        );
+        assert!((page_scroll_y.unwrap() - encoded_scroll).abs() < 1.0);
+        assert_eq!(
+            document.borrow().query_selector("h2").unwrap(),
+            Some(initial_target)
+        );
+
+        assert_eq!(
+            follow_link(
+                top_link,
+                &mut history,
+                &document,
+                &mut page_scroll_y,
+                &mut scroll_range_cache,
+                &mut render_cache,
+                74,
+                12,
+            ),
+            "#top"
+        );
+        assert_eq!(page_scroll_y, Some(0.0));
+        assert_eq!(
+            history.as_ref().unwrap().current().location.url.fragment(),
+            Some("top")
+        );
+        assert_eq!(
+            follow_link(
+                missing_link,
+                &mut history,
+                &document,
+                &mut page_scroll_y,
+                &mut scroll_range_cache,
+                &mut render_cache,
+                74,
+                12,
+            ),
+            "Section not found"
+        );
+        assert_eq!(page_scroll_y, Some(0.0));
+        assert_eq!(
+            history.as_ref().unwrap().current().location.url.fragment(),
+            Some("top")
+        );
+    }
+
+    #[test]
+    fn fragment_target_inside_nested_scroller_moves_and_restores_that_scroller() {
+        let mut page = HtmlDocument::from_html(
+            "<!doctype html><html><head><style>html,body{margin:0}#pane{height:80px;overflow:auto}#spacer{height:200px}h2{height:24px;margin:0}</style></head><body><p><a id='jump' href='#inside%20pane'>Jump inside pane</a></p><div id='pane'><div id='spacer'></div><h2 id='inside pane'>Nested target</h2></div></body></html>",
+            DocumentConfig {
+                viewport: Some(blitz_tui_browser::viewport_for_terminal(74, 12)),
+                ..DocumentConfig::default()
+            },
+        );
+        page.resolve(0.0);
+        let document = Rc::new(RefCell::new(page));
+        let pane = document.borrow().query_selector("#pane").unwrap().unwrap();
+        let target = document.borrow().query_selector("h2").unwrap().unwrap();
+        let link = document.borrow().query_selector("#jump").unwrap().unwrap();
+        let location = PageLocation {
+            url: blitz_traits::net::Url::parse("file:///virtual/nested.html").unwrap(),
+            resource_root: None,
+        };
+        let mut history = Some(BrowserHistory::new(location));
+        let mut page_scroll_y = Some(0.0);
+        let mut scroll_range_cache = ScrollRangeCache::default();
+        scroll_range_cache.refresh(&document.borrow());
+        let mut render_cache = renderer::RenderCache::default();
+
+        assert_eq!(
+            follow_link(
+                link,
+                &mut history,
+                &document,
+                &mut page_scroll_y,
+                &mut scroll_range_cache,
+                &mut render_cache,
+                74,
+                12,
+            ),
+            "#inside%20pane"
+        );
+        let nested_offset = document.borrow().get_node(pane).unwrap().scroll_offset().y;
+        assert!(nested_offset > 0.0);
+        assert_eq!(page_scroll_y, Some(0.0));
+        assert_eq!(document.borrow().viewport_scroll().y, 0.0);
+        assert_eq!(
+            document.borrow().query_selector("h2").unwrap(),
+            Some(target)
+        );
+
+        navigate_history(
+            &mut history,
+            &document,
+            &mut page_scroll_y,
+            &mut scroll_range_cache,
+            &mut render_cache,
+            true,
+            74,
+            12,
+        );
+        assert_eq!(
+            document.borrow().get_node(pane).unwrap().scroll_offset().y,
+            0.0
+        );
+        navigate_history(
+            &mut history,
+            &document,
+            &mut page_scroll_y,
+            &mut scroll_range_cache,
+            &mut render_cache,
+            false,
+            74,
+            12,
+        );
+        assert!(
+            (document.borrow().get_node(pane).unwrap().scroll_offset().y - nested_offset).abs()
+                < 1.0
+        );
+        assert_eq!(
+            document.borrow().query_selector("h2").unwrap(),
+            Some(target)
+        );
     }
 
     #[test]
