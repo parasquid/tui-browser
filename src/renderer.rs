@@ -562,7 +562,7 @@ fn scroll_candidate_score(document: &BaseDocument, node: &Node, rect: BoxRect) -
     )
     .to_ascii_lowercase();
     let primary_content = matches!(name.as_str(), "main" | "article")
-        || ["mw-content-text", "document", "article", "content"]
+        || ["document", "article", "content"]
             .iter()
             .any(|marker| attrs.contains(marker));
     let viewport_area = viewport_width * viewport_height;
