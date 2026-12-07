@@ -132,6 +132,32 @@ pub struct RenderCache {
     style_flags: HashMap<NodeId, RenderStyleFlags>,
 }
 
+fn next_inline_flow_position(
+    previous: Option<InlineFlowCursor>,
+    css_base_row: isize,
+    natural_col: isize,
+    line_min: isize,
+    line_max: isize,
+    left_aligned: bool,
+) -> (isize, isize) {
+    let Some(previous) = previous else {
+        return (css_base_row, natural_col);
+    };
+    if left_aligned
+        && previous.left_aligned
+        && previous.line_min == line_min
+        && previous.line_max == line_max
+        && matches!(
+            previous.break_reason,
+            BreakReason::Regular | BreakReason::Emergency
+        )
+    {
+        (previous.row, previous.col)
+    } else {
+        (previous.row + 1, natural_col)
+    }
+}
+
 impl Default for RenderCache {
     fn default() -> Self {
         Self {
@@ -847,50 +873,49 @@ fn draw_inline_layout(
 
     for line in inline.layout.lines() {
         let metrics = line.metrics();
-        let css_base_row = ((rect.y + origin_y + metrics.block_min_coord / scale)
-            / LINE_HEIGHT_PX as f32)
-            .ceil() as isize;
-        let line_min = ((rect.x + origin_x + metrics.inline_min_coord / scale)
-            / CHAR_WIDTH_PX as f32)
-            .ceil() as isize;
-        let rect_max = ((rect.x + rect.width) / CHAR_WIDTH_PX as f32).ceil() as isize;
-        let line_max = (((rect.x + origin_x + metrics.inline_max_coord / scale)
-            / CHAR_WIDTH_PX as f32)
-            .ceil() as isize)
-            .min(rect_max)
-            .min(screen.cols as isize);
         let items = line.items().collect::<Vec<_>>();
         let first_glyph_offset = items.iter().find_map(|item| match item {
             PositionedLayoutItem::GlyphRun(glyph_run) => Some(glyph_run.offset()),
             _ => None,
         });
-        let natural_col = first_glyph_offset.map_or(line_min, |offset| {
-            ((rect.x + origin_x + offset / scale) / CHAR_WIDTH_PX as f32).ceil() as isize
-        });
         let left_aligned = first_glyph_offset.is_some_and(|offset| offset.abs() <= 0.5);
-        let continue_soft_line = left_aligned
-            && previous_line.is_some_and(|previous| {
-                previous.left_aligned
-                    && previous.line_min == line_min
-                    && previous.line_max == line_max
-                    && matches!(
-                        previous.break_reason,
-                        BreakReason::Regular | BreakReason::Emergency
-                    )
-            });
-        let (mut row, mut col) = if let Some(previous) = previous_line {
-            if continue_soft_line {
-                (previous.row, previous.col)
-            } else {
-                (previous.row + 1, natural_col)
-            }
+        let rect_top = (rect.y / LINE_HEIGHT_PX as f32).floor() as isize;
+        let rect_bottom = ((rect.y + rect.height) / LINE_HEIGHT_PX as f32).ceil() as isize;
+        let physical_top = rect_top + isize::from(layout.border.top > 0.0);
+        let physical_bottom = rect_bottom - isize::from(layout.border.bottom > 0.0);
+        let projected_base_row = ((rect.y + origin_y + metrics.block_min_coord / scale)
+            / LINE_HEIGHT_PX as f32)
+            .round() as isize;
+        let css_base_row = if physical_top < physical_bottom {
+            projected_base_row.clamp(physical_top, physical_bottom - 1)
         } else {
-            (css_base_row, natural_col)
+            projected_base_row
         };
-        // Parley positions each style run separately; some run iterators return
-        // the whole line while others return only their source range. Combine
-        // their clusters by source range, then lay them out using terminal cell
-        // widths and the line's available CSS bounds.
+        let rect_left = (rect.x / CHAR_WIDTH_PX as f32).floor() as isize;
+        let rect_right = ((rect.x + rect.width) / CHAR_WIDTH_PX as f32).ceil() as isize;
+        let clip_left = screen.clip.x as isize;
+        let clip_right = screen.clip.x.saturating_add(screen.clip.width) as isize;
+        let physical_min = (rect_left + isize::from(layout.border.left > 0.0))
+            .max(clip_left)
+            .max(0);
+        let physical_max = (rect_right - isize::from(layout.border.right > 0.0))
+            .min(clip_right)
+            .min(screen.cols as isize);
+        let line_min = (((rect.x + origin_x + metrics.inline_min_coord / scale)
+            / CHAR_WIDTH_PX as f32)
+            .ceil() as isize)
+            .max(physical_min);
+        let line_max = (((rect.x + origin_x + metrics.inline_max_coord / scale)
+            / CHAR_WIDTH_PX as f32)
+            .ceil() as isize)
+            .min(rect_right)
+            .min(screen.cols as isize)
+            .min(physical_max);
+        let natural_col = first_glyph_offset
+            .map_or(line_min, |offset| {
+                ((rect.x + origin_x + offset / scale) / CHAR_WIDTH_PX as f32).ceil() as isize
+            })
+            .max(physical_min);
         let mut seen_clusters = HashSet::new();
         let mut clusters = Vec::new();
         for item in items {
@@ -925,6 +950,14 @@ fn draw_inline_layout(
             }
         }
         if clusters.is_empty() {
+            let (row, col) = next_inline_flow_position(
+                previous_line,
+                css_base_row,
+                natural_col,
+                line_min,
+                line_max,
+                left_aligned,
+            );
             previous_line = Some(InlineFlowCursor {
                 row,
                 col,
@@ -935,6 +968,47 @@ fn draw_inline_layout(
             });
             continue;
         }
+
+        let mut line_min = line_min;
+        let mut line_max = line_max;
+        let mut natural_col = natural_col;
+        let terminal_line_width = clusters
+            .iter()
+            .rev()
+            .skip_while(|cluster| cluster.0.chars().all(char::is_whitespace))
+            .map(|cluster| cluster.4)
+            .sum::<isize>();
+        let spans_full_content_width = metrics.inline_min_coord.abs() <= 0.5
+            && (metrics.inline_max_coord / scale - layout.content_box_width()).abs() <= 0.5;
+        if left_aligned
+            && spans_full_content_width
+            && line.break_reason() != BreakReason::Explicit
+            && terminal_line_width > line_max.saturating_sub(line_min)
+        {
+            let projected_origin = ((rect.x + origin_x + metrics.inline_min_coord / scale)
+                / CHAR_WIDTH_PX as f32)
+                .round() as isize;
+            let projected_end = projected_origin.saturating_add(terminal_line_width);
+            if projected_origin >= physical_min && projected_end <= physical_max {
+                line_min = projected_origin;
+                line_max = line_max.max(projected_end);
+                natural_col = first_glyph_offset
+                    .map_or(line_min, |offset| {
+                        ((rect.x + origin_x + offset / scale) / CHAR_WIDTH_PX as f32).round()
+                            as isize
+                    })
+                    .max(physical_min);
+            }
+        }
+
+        let (mut row, mut col) = next_inline_flow_position(
+            previous_line,
+            css_base_row,
+            natural_col,
+            line_min,
+            line_max,
+            left_aligned,
+        );
         let mut index = 0;
         while index < clusters.len() {
             let is_space = clusters[index].0.chars().all(char::is_whitespace);
@@ -2684,6 +2758,137 @@ mod tests {
         assert!(
             (0..24).any(|row| screen.row_text(row).contains('▀')),
             "loaded image should occupy visible color cells"
+        );
+    }
+
+    #[test]
+    fn demo_script_text_fits_two_lines_inside_callout_at_85x27() {
+        use std::{cell::RefCell, rc::Rc};
+
+        let document = Rc::new(RefCell::new(crate::load_document(85, 27)));
+        let page_script = {
+            let page = document.borrow();
+            let script_id = page.query_selector("script").unwrap().unwrap();
+            page.get_node(script_id).unwrap().text_content()
+        };
+        let click_handler = {
+            let page = document.borrow();
+            let button_id = page.query_selector("button").unwrap().unwrap();
+            page.get_node(button_id)
+                .unwrap()
+                .attr(blitz_dom::local_name!("onclick"))
+                .unwrap()
+                .to_owned()
+        };
+        let mut runtime = crate::runtime::PageRuntime::new(document.clone(), page_script).unwrap();
+        runtime.run_handler(&click_handler).unwrap();
+        document.borrow_mut().resolve(0.0);
+
+        let page = document.borrow();
+        let message_id = page.query_selector("#message").unwrap().unwrap();
+        let message_text = page.get_node(message_id).unwrap().text_content();
+        let message_rect = crate::element_rect(&page, "#message").unwrap();
+        let button_rect = crate::element_rect(&page, "button").unwrap();
+        let screen = render_document(&page, 85, 27, "85×27");
+
+        let left_border = (message_rect.x / CHAR_WIDTH_PX as f32).floor() as u16;
+        let right_border =
+            ((message_rect.x + message_rect.width) / CHAR_WIDTH_PX as f32).ceil() as u16 - 1;
+        let top_border = (message_rect.y / LINE_HEIGHT_PX as f32).floor() as u16;
+        let bottom_border =
+            ((message_rect.y + message_rect.height) / LINE_HEIGHT_PX as f32).ceil() as u16 - 1;
+        let content_rows = (top_border + 1)..bottom_border;
+        let rendered_message = content_rows
+            .clone()
+            .map(|row| {
+                let start =
+                    usize::from(row) * usize::from(screen.cols) + usize::from(left_border + 1);
+                let end = usize::from(row) * usize::from(screen.cols) + usize::from(right_border);
+                screen.cells[start..end]
+                    .iter()
+                    .filter(|cell| !cell.continuation)
+                    .map(|cell| cell.symbol)
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(
+            content_rows.len(),
+            2,
+            "the callout should reserve two text rows"
+        );
+        assert!(
+            normalize(&rendered_message).contains(&normalize(&message_text)),
+            "all updated message text must remain inside the callout's content rows; rect={message_rect:?}\n{}",
+            (0..27)
+                .map(|row| format!("{row:02} {}", screen.row_text(row)))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let border_cell = |col: u16| {
+            screen.cells[usize::from(bottom_border) * usize::from(screen.cols) + usize::from(col)]
+                .symbol
+        };
+        assert_eq!(border_cell(left_border), '└', "callout lower-left corner");
+        assert_eq!(border_cell(right_border), '┘', "callout lower-right corner");
+        assert!(
+            (left_border + 1..right_border).all(|col| border_cell(col) == '─'),
+            "callout bottom border must remain continuous"
+        );
+        let button_cells = screen.button().unwrap();
+        assert!(
+            button_rect.y >= message_rect.y + message_rect.height && button_cells.y > bottom_border,
+            "button should remain below callout: {message_rect:?} / {button_rect:?} / {button_cells:?}"
+        );
+    }
+
+    #[test]
+    fn fractional_inline_origins_project_to_adjacent_rows_and_fit_short_label() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0}
+            .note{position:absolute;left:0;width:160px;margin:0;font:16px/26px monospace}
+            #first{top:479px}
+            #second{top:505px}
+            #login{position:absolute;left:946px;top:0;width:42px;margin:0;font:11px/20px monospace}
+        </style></head><body>
+            <p class="note" id="first">First note</p>
+            <p class="note" id="second">Second note</p>
+            <div id="login">Log in</div>
+        </body></html>"#;
+        let mut document = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_terminal(125, 40)),
+                ..DocumentConfig::default()
+            },
+        );
+        document.resolve(0.0);
+        let screen = render_document(&document, 125, 40, "125×40");
+        let frame = (0..40)
+            .map(|row| format!("{row:02} {}", screen.row_text(row)))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            screen.row_text(24).contains("First note"),
+            "first note row:\n{frame}"
+        );
+        assert!(
+            screen.row_text(25).contains("Second note"),
+            "second note row:\n{frame}"
+        );
+        assert!(
+            !screen.row_text(26).contains("Second note"),
+            "second note must not skip a row:\n{frame}"
+        );
+        assert!(
+            screen.row_text(0).contains("Log in"),
+            "short label should fit one row:\n{frame}"
+        );
+        assert!(
+            !screen.row_text(1).contains("Log in"),
+            "short label should not wrap:\n{frame}"
         );
     }
 }
