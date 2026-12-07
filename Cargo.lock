@@ -247,6 +247,7 @@ dependencies = [
  "image",
  "parley",
  "resvg",
+ "unicode-segmentation",
  "unicode-width",
 ]
 

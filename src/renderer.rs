@@ -12,11 +12,13 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::{self, Write},
 };
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Cell {
     symbol: char,
+    grapheme_tail: Option<String>,
     foreground: Color,
     background: Color,
     border_directions: u8,
@@ -28,6 +30,7 @@ impl Default for Cell {
     fn default() -> Self {
         Self {
             symbol: ' ',
+            grapheme_tail: None,
             foreground: Color::Rgb {
                 r: 220,
                 g: 230,
@@ -591,13 +594,16 @@ impl Screen {
 
     pub fn row_text(&self, row: u16) -> String {
         let start = usize::from(row) * usize::from(self.cols);
-        self.cells[start..start + usize::from(self.cols)]
-            .iter()
-            .filter(|cell| !cell.continuation)
-            .map(|cell| cell.symbol)
-            .collect::<String>()
-            .trim_end()
-            .to_string()
+        let mut text = String::new();
+        for cell in &self.cells[start..start + usize::from(self.cols)] {
+            if !cell.continuation {
+                text.push(cell.symbol);
+                if let Some(tail) = &cell.grapheme_tail {
+                    text.push_str(tail);
+                }
+            }
+        }
+        text.trim_end().to_string()
     }
 }
 
@@ -1588,8 +1594,8 @@ fn terminal_cluster_width(text: &str, advance: f32, scale: f32) -> isize {
     if text.contains('\u{fffc}') {
         return (advance / scale / CHAR_WIDTH_PX as f32).round().max(1.0) as isize;
     }
-    text.chars()
-        .map(|character| UnicodeWidthChar::width(character).unwrap_or(0) as isize)
+    text.graphemes(true)
+        .map(|grapheme| UnicodeWidthStr::width(grapheme) as isize)
         .sum()
 }
 
@@ -1623,39 +1629,40 @@ fn draw_inline_run_text(
     let row = row as u16;
     let min_col = (rect.x / CHAR_WIDTH_PX as f32).floor() as isize;
     let max_col = ((rect.x + rect.width) / CHAR_WIDTH_PX as f32).ceil() as isize;
-    for character in text.chars() {
-        if character == '\u{fffc}' || character.is_control() {
+    for grapheme in text.graphemes(true) {
+        if grapheme.contains('\u{fffc}') || grapheme.chars().any(char::is_control) {
             continue;
         }
-        let width = UnicodeWidthChar::width(character).unwrap_or(0);
+        let width = UnicodeWidthStr::width(grapheme);
         if width == 0 {
             if col > min_col {
                 let target = (col - 1).clamp(0, i16::MAX as isize) as u16;
-                if let Some(cell) = get_cell_mut(screen, target, row) {
-                    cell.symbol = character;
-                    cell.border_directions = 0;
-                }
+                append_grapheme_tail(screen, target, row, grapheme);
+            } else {
+                write_styled_text_cell(
+                    screen,
+                    col.clamp(0, i16::MAX as isize) as u16,
+                    row,
+                    grapheme,
+                    foreground,
+                    background,
+                    link,
+                    focused,
+                );
             }
             continue;
         }
-        if col >= min_col && col < max_col {
+        if col >= min_col && col + width as isize <= max_col {
             write_styled_text_cell(
                 screen,
                 col.clamp(0, i16::MAX as isize) as u16,
                 row,
-                character,
+                grapheme,
                 foreground,
                 background,
                 link,
                 focused,
             );
-            if width == 2 && col + 1 < max_col {
-                let next = (col + 1).clamp(0, i16::MAX as isize) as u16;
-                if let Some(cell) = get_cell_mut(screen, next, row) {
-                    cell.continuation = true;
-                    cell.link = link;
-                }
-            }
         }
         col += width as isize;
     }
@@ -1812,8 +1819,8 @@ fn draw_text_runs(
         runs.to_vec()
     };
     #[derive(Clone, Copy)]
-    struct Glyph {
-        character: char,
+    struct Glyph<'a> {
+        grapheme: &'a str,
         foreground: Color,
         background: Option<Color>,
         link: Option<NodeId>,
@@ -1821,10 +1828,10 @@ fn draw_text_runs(
     }
     let mut glyphs = Vec::new();
     let mut pending_space = false;
-    for run in runs {
+    for run in &runs {
         if run.line_break {
             glyphs.push(Glyph {
-                character: '\0',
+                grapheme: "",
                 foreground: run.color,
                 background: run.background,
                 link: run.link,
@@ -1833,8 +1840,8 @@ fn draw_text_runs(
             pending_space = false;
             continue;
         }
-        for character in run.text.chars() {
-            if character.is_whitespace() {
+        for grapheme in run.text.graphemes(true) {
+            if grapheme.chars().all(char::is_whitespace) {
                 pending_space = true;
                 continue;
             }
@@ -1844,7 +1851,7 @@ fn draw_text_runs(
                     .is_some_and(|previous: &Glyph| !previous.line_break)
             {
                 glyphs.push(Glyph {
-                    character: ' ',
+                    grapheme: " ",
                     foreground: run.color,
                     background: run.background,
                     link: run.link,
@@ -1852,7 +1859,7 @@ fn draw_text_runs(
                 });
             }
             glyphs.push(Glyph {
-                character,
+                grapheme,
                 foreground: run.color,
                 background: run.background,
                 link: run.link,
@@ -1872,11 +1879,11 @@ fn draw_text_runs(
             index += 1;
             continue;
         }
-        if glyph.character == ' ' {
+        if glyph.grapheme == " " {
             let next_word_width = glyphs[index + 1..]
                 .iter()
-                .take_while(|next| !next.line_break && next.character != ' ')
-                .map(|next| UnicodeWidthChar::width(next.character).unwrap_or(0))
+                .take_while(|next| !next.line_break && next.grapheme != " ")
+                .map(|next| UnicodeWidthStr::width(next.grapheme))
                 .sum::<usize>();
             if col > left as f32 && col as usize + 1 + next_word_width > right {
                 row += 1;
@@ -1886,7 +1893,7 @@ fn draw_text_runs(
                     screen,
                     col as u16,
                     row as u16,
-                    ' ',
+                    glyph.grapheme,
                     glyph.foreground,
                     glyph.background,
                     glyph.link,
@@ -1899,12 +1906,12 @@ fn draw_text_runs(
             continue;
         }
         let at_word_start =
-            index == 0 || glyphs[index - 1].line_break || glyphs[index - 1].character == ' ';
+            index == 0 || glyphs[index - 1].line_break || glyphs[index - 1].grapheme == " ";
         if at_word_start {
             let word_width = glyphs[index..]
                 .iter()
-                .take_while(|next| !next.line_break && next.character != ' ')
-                .map(|next| UnicodeWidthChar::width(next.character).unwrap_or(0))
+                .take_while(|next| !next.line_break && next.grapheme != " ")
+                .map(|next| UnicodeWidthStr::width(next.grapheme))
                 .sum::<usize>();
             if col > left as f32 && col as usize + word_width > right {
                 row += 1;
@@ -1912,19 +1919,27 @@ fn draw_text_runs(
             }
             overflowing_word = word_width > width;
         }
-        let char_width = UnicodeWidthChar::width(glyph.character).unwrap_or(0);
-        if char_width == 0 {
+        let grapheme_width = UnicodeWidthStr::width(glyph.grapheme);
+        if grapheme_width == 0 {
             if col > left as f32 {
                 let target = (col as usize).saturating_sub(1) as u16;
-                if let Some(cell) = get_cell_mut(screen, target, row as u16) {
-                    cell.symbol = glyph.character;
-                    cell.border_directions = 0;
-                }
+                append_grapheme_tail(screen, target, row as u16, glyph.grapheme);
+            } else {
+                write_styled_text_cell(
+                    screen,
+                    col as u16,
+                    row as u16,
+                    glyph.grapheme,
+                    glyph.foreground,
+                    glyph.background,
+                    glyph.link,
+                    focused,
+                );
             }
             index += 1;
             continue;
         }
-        if col as usize + char_width > right && col > left as f32 && !overflowing_word {
+        if col as usize + grapheme_width > right && col > left as f32 && !overflowing_word {
             row += 1;
             col = left as f32;
         }
@@ -1932,22 +1947,16 @@ fn draw_text_runs(
             screen,
             col as u16,
             row as u16,
-            glyph.character,
+            glyph.grapheme,
             glyph.foreground,
             glyph.background,
             glyph.link,
             focused,
         );
-        if char_width == 2 {
-            if let Some(cell) = get_cell_mut(screen, (col as u16).saturating_add(1), row as u16) {
-                cell.continuation = true;
-                cell.link = glyph.link;
-            }
-        }
-        col += char_width as f32;
+        col += grapheme_width as f32;
         let ends_word = index + 1 == glyphs.len()
             || glyphs[index + 1].line_break
-            || glyphs[index + 1].character == ' ';
+            || glyphs[index + 1].grapheme == " ";
         index += 1;
         if ends_word {
             overflowing_word = false;
@@ -1960,7 +1969,7 @@ fn write_styled_text_cell(
     screen: &mut Screen,
     col: u16,
     row: u16,
-    symbol: char,
+    grapheme: &str,
     foreground: Color,
     background: Option<Color>,
     link: Option<NodeId>,
@@ -1985,10 +1994,7 @@ fn write_styled_text_cell(
     } else {
         background
     };
-    write_text_cell(screen, col, row, symbol, foreground, background);
-    if let Some(cell) = get_cell_mut(screen, col, row) {
-        cell.link = link;
-    }
+    write_grapheme_cell(screen, col, row, grapheme, foreground, background, link);
 }
 
 fn draw_image(
@@ -2183,11 +2189,16 @@ fn draw_raster_image(rect: BoxRect, image: &RasterImageData, screen: &mut Screen
     let (x, y, width, height) = pixel_rect(rect, screen);
     for row in y..y.saturating_add(height) {
         for col in x..x.saturating_add(width) {
+            if get_cell_mut(screen, col, row).is_none() {
+                continue;
+            }
+            clear_text_cluster_at(screen, col, row);
             if let Some(cell) = get_cell_mut(screen, col, row) {
                 let underlay = rgb_channels(cell.background);
                 let quadrants = sample_image_quadrants(rect, image, bytes, col, row, underlay);
                 let (symbol, foreground, background) = fit_quadrant_colors(&quadrants);
                 cell.symbol = symbol;
+                cell.grapheme_tail = None;
                 cell.border_directions = 0;
                 cell.foreground = foreground;
                 cell.background = background;
@@ -2460,26 +2471,44 @@ fn draw_status(screen: &mut Screen) {
         format!("{dimensions} · {action} · {controls}")
     };
     let mut col = 0usize;
-    for ch in status.chars() {
-        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+    for grapheme in status.graphemes(true) {
+        let width = UnicodeWidthStr::width(grapheme);
         if col + width > usize::from(screen.cols) {
             break;
         }
-        let index = usize::from(row) * usize::from(screen.cols) + col;
-        if let Some(cell) = screen.cells.get_mut(index) {
-            cell.symbol = ch;
-            cell.border_directions = 0;
-            cell.foreground = Color::Rgb {
+        if width == 0 {
+            if col > 0 {
+                append_grapheme_tail_at(screen, (col - 1) as u16, row, grapheme);
+            }
+            continue;
+        }
+        let Some(symbol) = grapheme.chars().next() else {
+            continue;
+        };
+        let tail = grapheme
+            .get(symbol.len_utf8()..)
+            .filter(|tail| !tail.is_empty())
+            .map(str::to_owned);
+        write_screen_cell(
+            screen,
+            col as u16,
+            row,
+            symbol,
+            tail,
+            width,
+            Color::Rgb {
                 r: 144,
                 g: 162,
                 b: 188,
-            };
-            cell.background = Color::Rgb {
+            },
+            Some(Color::Rgb {
                 r: 17,
                 g: 26,
                 b: 43,
-            };
-        }
+            }),
+            None,
+            false,
+        );
         col += width;
     }
 }
@@ -2493,13 +2522,13 @@ fn truncate_cells(text: &str, max_width: usize) -> String {
     }
     let mut result = String::new();
     let mut width = 0;
-    for character in text.chars() {
-        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
-        if width + character_width > max_width.saturating_sub(1) {
+    for grapheme in text.graphemes(true) {
+        let grapheme_width = UnicodeWidthStr::width(grapheme);
+        if width + grapheme_width > max_width.saturating_sub(1) {
             break;
         }
-        result.push(character);
-        width += character_width;
+        result.push_str(grapheme);
+        width += grapheme_width;
     }
     result.push('…');
     result
@@ -2512,7 +2541,7 @@ pub fn draw<W: Write>(writer: &mut W, screen: &Screen) -> io::Result<()> {
         let mut style = None;
         let mut run = String::new();
         while col < usize::from(screen.cols) {
-            let cell = screen.cells[usize::from(row) * usize::from(screen.cols) + col];
+            let cell = &screen.cells[usize::from(row) * usize::from(screen.cols) + col];
             let next_style = (cell.foreground, cell.background);
             if style.is_some_and(|previous| previous != next_style) {
                 queue!(writer, Print(&run))?;
@@ -2528,6 +2557,9 @@ pub fn draw<W: Write>(writer: &mut W, screen: &Screen) -> io::Result<()> {
             }
             if !cell.continuation {
                 run.push(cell.symbol);
+                if let Some(tail) = &cell.grapheme_tail {
+                    run.push_str(tail);
+                }
             }
             col += 1;
         }
@@ -2574,8 +2606,13 @@ fn set_symbol(
     foreground: Color,
     background: Color,
 ) {
+    if get_cell_mut(screen, col, row).is_none() {
+        return;
+    }
+    clear_text_cluster_at(screen, col, row);
     if let Some(cell) = get_cell_mut(screen, col, row) {
         cell.symbol = symbol;
+        cell.grapheme_tail = None;
         cell.border_directions = border_directions(symbol).unwrap_or(0);
         cell.foreground = foreground;
         cell.background = background;
@@ -2583,12 +2620,17 @@ fn set_symbol(
 }
 
 fn set_bar_cell(screen: &mut Screen, col: u16, row: u16, symbol: char, foreground: Color) {
+    if col >= screen.cols || row >= screen.rows.saturating_sub(1) {
+        return;
+    }
     let index = usize::from(row) * usize::from(screen.cols) + usize::from(col);
+    clear_text_cluster_at(screen, col, row);
     if col < screen.cols
         && row < screen.rows.saturating_sub(1)
         && let Some(cell) = screen.cells.get_mut(index)
     {
         cell.symbol = symbol;
+        cell.grapheme_tail = None;
         cell.border_directions = 0;
         cell.foreground = foreground;
         cell.background = Color::Rgb {
@@ -2692,13 +2734,229 @@ fn write_text_cell(
     foreground: Color,
     background: Option<Color>,
 ) {
-    if let Some(cell) = get_cell_mut(screen, col, row) {
+    write_cell(
+        screen,
+        col,
+        row,
+        symbol,
+        None,
+        UnicodeWidthChar::width(symbol).unwrap_or(0),
+        foreground,
+        background,
+        None,
+    );
+}
+
+fn write_grapheme_cell(
+    screen: &mut Screen,
+    col: u16,
+    row: u16,
+    grapheme: &str,
+    foreground: Color,
+    background: Option<Color>,
+    link: Option<NodeId>,
+) {
+    let Some(symbol) = grapheme.chars().next() else {
+        return;
+    };
+    let tail = grapheme
+        .get(symbol.len_utf8()..)
+        .filter(|tail| !tail.is_empty())
+        .map(str::to_owned);
+    write_cell(
+        screen,
+        col,
+        row,
+        symbol,
+        tail,
+        UnicodeWidthStr::width(grapheme),
+        foreground,
+        background,
+        link,
+    );
+}
+
+fn write_cell(
+    screen: &mut Screen,
+    col: u16,
+    row: u16,
+    symbol: char,
+    grapheme_tail: Option<String>,
+    width: usize,
+    foreground: Color,
+    background: Option<Color>,
+    link: Option<NodeId>,
+) {
+    if get_cell_mut(screen, col, row).is_none() {
+        return;
+    }
+    write_screen_cell(
+        screen,
+        col,
+        row,
+        symbol,
+        grapheme_tail,
+        width,
+        foreground,
+        background,
+        link,
+        true,
+    );
+}
+
+fn write_screen_cell(
+    screen: &mut Screen,
+    col: u16,
+    row: u16,
+    symbol: char,
+    grapheme_tail: Option<String>,
+    width: usize,
+    foreground: Color,
+    background: Option<Color>,
+    link: Option<NodeId>,
+    respect_clip: bool,
+) {
+    if cell_index(screen, col, row).is_none() {
+        return;
+    }
+    let merge_leading_marks = width > 0
+        && cell_index(screen, col, row).is_some_and(|index| {
+            let cell = &screen.cells[index];
+            !cell.continuation && UnicodeWidthChar::width(cell.symbol).unwrap_or(0) == 0
+        });
+    let (symbol, grapheme_tail) = if merge_leading_marks {
+        let index = cell_index(screen, col, row).unwrap();
+        let existing = &screen.cells[index];
+        let mut tail = existing.grapheme_tail.clone().unwrap_or_default();
+        tail.push(symbol);
+        if let Some(new_tail) = grapheme_tail {
+            tail.push_str(&new_tail);
+        }
+        (existing.symbol, Some(tail))
+    } else {
+        clear_text_cluster_at(screen, col, row);
+        (symbol, grapheme_tail)
+    };
+    for offset in 1..width {
+        let Some(next) = col.checked_add(offset as u16) else {
+            break;
+        };
+        if next >= screen.cols || (respect_clip && !screen.clip.contains(next, row)) {
+            break;
+        }
+        clear_text_cluster_at(screen, next, row);
+    }
+
+    if let Some(index) = cell_index(screen, col, row) {
+        let cell = &mut screen.cells[index];
         cell.symbol = symbol;
+        cell.grapheme_tail = grapheme_tail;
         cell.border_directions = 0;
         cell.foreground = foreground;
         if let Some(background) = background {
             cell.background = background;
         }
+        cell.continuation = false;
+        cell.link = link;
+    }
+
+    for offset in 1..width {
+        let Some(next) = col.checked_add(offset as u16) else {
+            break;
+        };
+        let Some(lead_index) = cell_index(screen, col, row) else {
+            break;
+        };
+        let lead_foreground = screen.cells[lead_index].foreground;
+        let lead_background = background;
+        if next >= screen.cols || (respect_clip && !screen.clip.contains(next, row)) {
+            break;
+        }
+        if let Some(index) = cell_index(screen, next, row) {
+            let cell = &mut screen.cells[index];
+            cell.symbol = ' ';
+            cell.grapheme_tail = None;
+            cell.border_directions = 0;
+            cell.foreground = lead_foreground;
+            if let Some(background) = lead_background {
+                cell.background = background;
+            }
+            cell.continuation = true;
+            cell.link = link;
+        }
+    }
+}
+
+fn append_grapheme_tail(screen: &mut Screen, col: u16, row: u16, tail: &str) {
+    append_grapheme_tail_in_area(screen, col, row, tail, true);
+}
+
+fn append_grapheme_tail_at(screen: &mut Screen, col: u16, row: u16, tail: &str) {
+    append_grapheme_tail_in_area(screen, col, row, tail, false);
+}
+
+fn append_grapheme_tail_in_area(
+    screen: &mut Screen,
+    col: u16,
+    row: u16,
+    tail: &str,
+    respect_clip: bool,
+) {
+    if tail.is_empty() {
+        return;
+    }
+    let Some(index) = cell_index(screen, col, row) else {
+        return;
+    };
+    let lead_col = if screen.cells[index].continuation && col > 0 {
+        col - 1
+    } else {
+        col
+    };
+    let allowed = !respect_clip || screen.clip.contains(lead_col, row);
+    let cell_index = if allowed {
+        cell_index(screen, lead_col, row)
+    } else {
+        None
+    };
+    if let Some(index) = cell_index {
+        let cell = &mut screen.cells[index];
+        cell.grapheme_tail
+            .get_or_insert_with(String::new)
+            .push_str(tail);
+        cell.border_directions = 0;
+    }
+}
+
+fn cell_index(screen: &Screen, col: u16, row: u16) -> Option<usize> {
+    (col < screen.cols && row < screen.rows)
+        .then(|| usize::from(row) * usize::from(screen.cols) + usize::from(col))
+}
+
+fn clear_text_cluster_at(screen: &mut Screen, col: u16, row: u16) {
+    let Some(index) = cell_index(screen, col, row) else {
+        return;
+    };
+    let start_col = if screen.cells[index].continuation && col > 0 {
+        col - 1
+    } else {
+        col
+    };
+    let Some(start_index) = cell_index(screen, start_col, row) else {
+        return;
+    };
+    let end_col = start_col.saturating_add(1);
+    let has_continuation = end_col < screen.cols
+        && cell_index(screen, end_col, row)
+            .is_some_and(|next_index| screen.cells[next_index].continuation);
+    let end_index = has_continuation
+        .then(|| cell_index(screen, end_col, row))
+        .flatten();
+    for index in [Some(start_index), end_index].into_iter().flatten() {
+        let cell = &mut screen.cells[index];
+        cell.symbol = ' ';
+        cell.grapheme_tail = None;
+        cell.border_directions = 0;
         cell.continuation = false;
         cell.link = None;
     }
@@ -3501,6 +3759,223 @@ mod tests {
         }
     }
 
+    fn grapheme_projection_document() -> HtmlDocument {
+        HtmlDocument::from_html(
+            r##"<!doctype html><html><head><style>html,body,p{margin:0;padding:0}p{font:16px/16px monospace}</style></head><body><p id="text">e&#x301; กิ <a id="link" href="#">👨‍👩‍👧‍👦</a>X</p></body></html>"##,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_terminal(32, 4)),
+                ..DocumentConfig::default()
+            },
+        )
+    }
+
+    const GRAPHEME_SAMPLE: &str = "e\u{301} กิ 👨‍👩‍👧‍👦X";
+
+    #[test]
+    fn inline_text_keeps_complete_graphemes_in_rows_ansi_and_hit_cells() {
+        let mut document = grapheme_projection_document();
+        document.resolve(0.0);
+        let link = document.query_selector("#link").unwrap().unwrap();
+        let actual_screen = render_document(&document, 32, 4, "32×4");
+        let (actual_row, actual_text) = (0..3)
+            .find_map(|row| {
+                let text = actual_screen.row_text(row);
+                text.contains(GRAPHEME_SAMPLE).then_some((row, text))
+            })
+            .expect("the actual inline layout retains the complete graphemes");
+        assert!(actual_text.starts_with(GRAPHEME_SAMPLE));
+        let actual_start = usize::from(actual_row) * usize::from(actual_screen.cols);
+        let emoji_col = actual_screen.cells
+            [actual_start..actual_start + usize::from(actual_screen.cols)]
+            .iter()
+            .position(|cell| cell.symbol == '👨')
+            .expect("the linked emoji cell is painted") as u16;
+        assert!(actual_screen.cells[actual_start + usize::from(emoji_col) + 1].continuation);
+        assert_eq!(actual_screen.link_at(emoji_col, actual_row), Some(link));
+        assert_eq!(actual_screen.link_at(emoji_col + 1, actual_row), Some(link));
+        let mut actual_ansi = Cursor::new(Vec::new());
+        draw(&mut actual_ansi, &actual_screen).unwrap();
+        let actual_ansi = String::from_utf8(actual_ansi.into_inner()).unwrap();
+        for grapheme in ["e\u{301}", "กิ", "👨‍👩‍👧‍👦", "X"] {
+            assert!(
+                actual_ansi.contains(grapheme),
+                "ANSI output: {actual_ansi:?}"
+            );
+        }
+
+        let mut screen = raster_screen(32, 4);
+        let rect = BoxRect {
+            x: 0.0,
+            y: 0.0,
+            width: 32.0 * CHAR_WIDTH_PX as f32,
+            height: 4.0 * LINE_HEIGHT_PX as f32,
+        };
+
+        draw_inline_run_text(
+            &mut screen,
+            GRAPHEME_SAMPLE,
+            0,
+            0,
+            Color::White,
+            None,
+            None,
+            None,
+            rect,
+        );
+        let row = screen.row_text(0);
+        assert!(row.starts_with(GRAPHEME_SAMPLE), "row text: {row:?}");
+        assert_eq!(screen.cells[4].symbol, '👨');
+        assert!(
+            screen.cells[5].continuation,
+            "the wide grapheme owns two cells"
+        );
+        assert_eq!(
+            screen.cells[6].symbol, 'X',
+            "the next glyph follows at cell six"
+        );
+        assert!(
+            screen.cells[6].grapheme_tail.is_none(),
+            "plain chars need no tail allocation"
+        );
+
+        let mut linked = raster_screen(32, 4);
+        draw_inline_run_text(
+            &mut linked,
+            "👨‍👩‍👧‍👦X",
+            0,
+            0,
+            Color::White,
+            None,
+            Some(link),
+            None,
+            rect,
+        );
+        assert_eq!(linked.link_at(0, 0), Some(link));
+        assert_eq!(linked.link_at(1, 0), Some(link));
+        assert_eq!(
+            linked.cells[2].symbol, 'X',
+            "the hit cells match the two-cell width"
+        );
+        assert_eq!(linked.link_at(3, 0), None);
+
+        let mut output = Cursor::new(Vec::new());
+        draw(&mut output, &screen).unwrap();
+        let output = String::from_utf8(output.into_inner()).unwrap();
+        assert!(output.contains(GRAPHEME_SAMPLE), "ANSI output: {output:?}");
+    }
+
+    #[test]
+    fn backup_text_path_keeps_complete_graphemes_in_rows_and_ansi() {
+        let mut document = grapheme_projection_document();
+        document.resolve(0.0);
+        let paragraph = document.query_selector("#text").unwrap().unwrap();
+        let rect = crate::element_rect(&document, "#text").unwrap();
+        let runs = [TextRun {
+            text: GRAPHEME_SAMPLE.to_string(),
+            color: Color::White,
+            background: None,
+            link: None,
+            line_break: false,
+        }];
+        let mut screen = raster_screen(32, 4);
+
+        draw_text_runs(&document, paragraph, rect, &runs, "", (0.0, 0), &mut screen);
+
+        let row = screen.row_text(0);
+        assert!(row.starts_with(GRAPHEME_SAMPLE), "row text: {row:?}");
+        assert_eq!(screen.cells[4].symbol, '👨');
+        assert!(
+            screen.cells[5].continuation,
+            "the wide grapheme owns two cells"
+        );
+        assert_eq!(
+            screen.cells[6].symbol, 'X',
+            "the next glyph follows at cell six"
+        );
+
+        let mut output = Cursor::new(Vec::new());
+        draw(&mut output, &screen).unwrap();
+        let output = String::from_utf8(output.into_inner()).unwrap();
+        assert!(output.contains(GRAPHEME_SAMPLE), "ANSI output: {output:?}");
+    }
+
+    #[test]
+    fn repainting_a_wide_grapheme_clears_its_stale_hit_cells() {
+        let mut document = grapheme_projection_document();
+        document.resolve(0.0);
+        let link = document.query_selector("#link").unwrap().unwrap();
+        let mut screen = raster_screen(8, 2);
+        let rect = BoxRect {
+            x: 0.0,
+            y: 0.0,
+            width: 8.0 * CHAR_WIDTH_PX as f32,
+            height: 2.0 * LINE_HEIGHT_PX as f32,
+        };
+
+        draw_inline_run_text(
+            &mut screen,
+            "👨‍👩‍👧‍👦",
+            0,
+            0,
+            Color::White,
+            None,
+            Some(link),
+            None,
+            rect,
+        );
+        draw_inline_run_text(&mut screen, "x", 0, 0, Color::White, None, None, None, rect);
+
+        assert_eq!(screen.row_text(0), "x");
+        assert_eq!(
+            screen.link_at(1, 0),
+            None,
+            "the old wide continuation is cleared"
+        );
+        assert!(!screen.cells[1].continuation);
+    }
+
+    #[test]
+    fn leading_combining_marks_survive_a_base_at_the_same_cell() {
+        let mut document = grapheme_projection_document();
+        document.resolve(0.0);
+        let paragraph = document.query_selector("#text").unwrap().unwrap();
+        let link = document.query_selector("#link").unwrap().unwrap();
+        let rect = BoxRect {
+            x: 0.0,
+            y: 0.0,
+            width: 32.0 * CHAR_WIDTH_PX as f32,
+            height: 4.0 * LINE_HEIGHT_PX as f32,
+        };
+        let text = "\u{301}a";
+
+        let mut inline = raster_screen(32, 4);
+        draw_inline_run_text(
+            &mut inline,
+            text,
+            0,
+            0,
+            Color::White,
+            None,
+            Some(link),
+            None,
+            rect,
+        );
+        assert!(inline.row_text(0).starts_with(text));
+        assert_eq!(inline.cells[0].grapheme_tail.as_deref(), Some("a"));
+
+        let runs = [TextRun {
+            text: text.to_string(),
+            color: Color::White,
+            background: None,
+            link: None,
+            line_break: false,
+        }];
+        let mut backup = raster_screen(32, 4);
+        draw_text_runs(&document, paragraph, rect, &runs, "", (0.0, 0), &mut backup);
+        assert!(backup.row_text(0).starts_with(text));
+        assert_eq!(backup.cells[0].grapheme_tail.as_deref(), Some("a"));
+    }
+
     fn draw_raster_css_rect(rect: BoxRect, image: &RasterImageData, screen: &mut Screen) {
         draw_raster_image(raster_destination_rect(rect), image, screen);
     }
@@ -3518,7 +3993,7 @@ mod tests {
             &image,
             &mut screen,
         );
-        screen.cells[0]
+        screen.cells[0].clone()
     }
 
     fn quadrant_raster(colors: [[u8; 4]; 4]) -> RasterImageData {
@@ -4004,6 +4479,7 @@ mod tests {
         };
         let index = usize::from(screen.cols) + 2;
         screen.cells[index].symbol = '│';
+        screen.cells[index].grapheme_tail = None;
         assert_eq!(screen.cells[index].border_directions, 0);
 
         set_box_border_symbol(
@@ -4088,7 +4564,7 @@ mod tests {
             let rect = crate::element_rect(&document, "#box").unwrap();
             let screen = render_document(&document, 20, 6, "20×6");
             let (x, y, _, _) = pixel_rect(rect, &screen);
-            let corner = screen.cells[usize::from(y) * usize::from(screen.cols) + usize::from(x)];
+            let corner = &screen.cells[usize::from(y) * usize::from(screen.cols) + usize::from(x)];
             assert_eq!(
                 corner.symbol, expected_symbol,
                 "border color: {border_color}"
@@ -4952,7 +5428,7 @@ mod tests {
             let rect = crate::element_rect(&document, "#target").unwrap();
             let screen = render_document(&document, 40, 10, "40×10");
             let (x, y, _, _) = pixel_rect(rect, &screen);
-            let border = screen.cells[usize::from(y) * usize::from(screen.cols) + usize::from(x)];
+            let border = &screen.cells[usize::from(y) * usize::from(screen.cols) + usize::from(x)];
             assert_eq!(
                 border.background, expected,
                 "transparent table border should retain its existing painted underlay"

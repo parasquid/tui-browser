@@ -12,6 +12,7 @@ blitz-traits = "=0.3.0-beta.6"
 crossterm = "0.29"
 deno_core = "0.413.0"
 unicode-width = "0.2"
+unicode-segmentation = "1.13"
 image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 parley = { version = "=0.13.0", features = ["complex-scripts"] }
 resvg = { version = "=0.50.0", default-features = false, features = ["text"] }
