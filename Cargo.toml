@@ -1,0 +1,17 @@
+[package]
+name = "blitz-tui-browser"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+
+[dependencies]
+anyhow = "1.0"
+blitz-dom = { version = "=0.3.0-beta.6", default-features = false, features = ["system-fonts", "floats"] }
+blitz-html = "=0.3.0-beta.6"
+blitz-traits = "=0.3.0-beta.6"
+crossterm = "0.29"
+deno_core = "0.413.0"
+unicode-width = "0.2"
+image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+parley = "=0.13.0"
+

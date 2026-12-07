@@ -1,0 +1,2155 @@
+use crate::{BoxRect, CHAR_WIDTH_PX, LINE_HEIGHT_PX, element_rect, layout_position};
+use blitz_dom::node::RasterImageData;
+use blitz_dom::{BaseDocument, Node, NodeId};
+use crossterm::style::Color;
+use crossterm::{
+    cursor::MoveTo,
+    queue,
+    style::{Print, ResetColor, SetBackgroundColor, SetForegroundColor},
+};
+use parley::layout::{BreakReason, PositionedLayoutItem};
+use std::{
+    collections::{HashMap, HashSet},
+    io::{self, Write},
+};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+#[derive(Clone, Copy, Debug)]
+struct Cell {
+    symbol: char,
+    foreground: Color,
+    background: Color,
+    continuation: bool,
+    link: Option<NodeId>,
+}
+
+impl Default for Cell {
+    fn default() -> Self {
+        Self {
+            symbol: ' ',
+            foreground: Color::Rgb {
+                r: 220,
+                g: 230,
+                b: 243,
+            },
+            background: Color::Rgb {
+                r: 10,
+                g: 16,
+                b: 32,
+            },
+            continuation: false,
+            link: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CellRect {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl CellRect {
+    pub fn contains(self, col: u16, row: u16) -> bool {
+        col >= self.x
+            && row >= self.y
+            && col < self.x.saturating_add(self.width)
+            && row < self.y.saturating_add(self.height)
+    }
+
+    fn intersect(self, other: Self) -> Self {
+        let left = self.x.max(other.x);
+        let top = self.y.max(other.y);
+        let right = self
+            .x
+            .saturating_add(self.width)
+            .min(other.x.saturating_add(other.width));
+        let bottom = self
+            .y
+            .saturating_add(self.height)
+            .min(other.y.saturating_add(other.height));
+        Self {
+            x: left,
+            y: top,
+            width: right.saturating_sub(left),
+            height: bottom.saturating_sub(top),
+        }
+    }
+}
+
+pub struct Screen {
+    cols: u16,
+    rows: u16,
+    cells: Vec<Cell>,
+    button: Option<CellRect>,
+    scroll_target: Option<NodeId>,
+    status: String,
+    clip: CellRect,
+    page_scroll_y: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RenderCacheKey {
+    geometry_generation: u64,
+    stylesheet_generation: u64,
+    root_address: usize,
+    viewport_width: u32,
+    viewport_height: u32,
+    scale_bits: u64,
+}
+
+#[derive(Clone, Copy)]
+struct RenderStyleFlags {
+    display: DisplayMode,
+    hidden: bool,
+    clips_overflow: bool,
+}
+
+#[derive(Clone, Copy)]
+struct InlineFlowCursor {
+    row: isize,
+    col: isize,
+    line_min: isize,
+    line_max: isize,
+    break_reason: BreakReason,
+    left_aligned: bool,
+}
+
+#[derive(Clone, Copy)]
+enum DisplayMode {
+    Inline,
+    InlineFlow,
+    Other,
+}
+
+pub struct RenderCache {
+    key: Option<RenderCacheKey>,
+    fixed_roots: Vec<NodeId>,
+    fixed_root_set: HashSet<NodeId>,
+    positions: HashMap<NodeId, (f32, f32)>,
+    style_flags: HashMap<NodeId, RenderStyleFlags>,
+}
+
+impl Default for RenderCache {
+    fn default() -> Self {
+        Self {
+            key: None,
+            fixed_roots: Vec::new(),
+            fixed_root_set: HashSet::new(),
+            positions: HashMap::new(),
+            style_flags: HashMap::new(),
+        }
+    }
+}
+
+impl RenderCache {
+    fn prepare(&mut self, document: &BaseDocument) {
+        let key = RenderCacheKey {
+            geometry_generation: document.tree().geometry_generation(),
+            stylesheet_generation: document.stylesheet_generation(),
+            root_address: std::ptr::from_ref(document.root_node()) as usize,
+            viewport_width: document.viewport().window_size.0,
+            viewport_height: document.viewport().window_size.1,
+            scale_bits: (document.viewport().scale() as f64).to_bits(),
+        };
+        if self.key == Some(key) {
+            return;
+        }
+        self.fixed_roots = fixed_position_roots(document);
+        self.fixed_root_set = self.fixed_roots.iter().copied().collect();
+        self.positions.clear();
+        self.style_flags.clear();
+        self.key = Some(key);
+    }
+
+    pub fn invalidate_positions(&mut self) {
+        self.positions.clear();
+    }
+
+    pub fn note_scroll(&mut self, document: &BaseDocument) {
+        if let Some(key) = self.key.as_mut() {
+            key.geometry_generation = document.tree().geometry_generation();
+        }
+    }
+
+    fn style_flags(&mut self, document: &BaseDocument, node_id: NodeId) -> RenderStyleFlags {
+        if let Some(flags) = self.style_flags.get(&node_id) {
+            return *flags;
+        }
+        let display = document.resolved_style_value(node_id, "display");
+        let visibility = document.resolved_style_value(node_id, "visibility");
+        let opacity = document
+            .resolved_style_value(node_id, "opacity")
+            .parse::<f32>()
+            .unwrap_or(1.0);
+        let clips_overflow = matches!(
+            document.resolved_style_value(node_id, "overflow").as_str(),
+            "hidden" | "clip" | "auto" | "scroll"
+        ) || has_explicit_pixel_limit(document, node_id, "max-height")
+            || has_explicit_pixel_limit(document, node_id, "max-width");
+        let flags = RenderStyleFlags {
+            display: if display == "inline" {
+                DisplayMode::Inline
+            } else if display == "inline flow" {
+                DisplayMode::InlineFlow
+            } else {
+                DisplayMode::Other
+            },
+            hidden: display == "none"
+                || matches!(visibility.as_str(), "hidden" | "collapse")
+                || opacity <= 0.0,
+            clips_overflow,
+        };
+        self.style_flags.insert(node_id, flags);
+        flags
+    }
+
+    fn is_fixed_root(&self, node_id: NodeId) -> bool {
+        self.fixed_root_set.contains(&node_id)
+    }
+
+    fn layout_position(&mut self, document: &BaseDocument, node_id: NodeId) -> Option<(f32, f32)> {
+        if let Some(position) = self.positions.get(&node_id) {
+            return Some(*position);
+        }
+        let node = document.get_node(node_id)?;
+        let location = node.final_layout().location;
+        let mut x = location.x;
+        let mut y = location.y;
+        if let Some(parent_id) = node.layout_parent.get() {
+            let parent_position = self.layout_position(document, parent_id)?;
+            let parent = document.get_node(parent_id)?;
+            if parent.try_layout_data().is_some() {
+                x -= parent.scroll_offset().x as f32;
+                y -= parent.scroll_offset().y as f32;
+            }
+            x += parent_position.0;
+            y += parent_position.1;
+        }
+        let position = (x, y);
+        self.positions.insert(node_id, position);
+        Some(position)
+    }
+}
+
+impl Screen {
+    pub fn button(&self) -> Option<CellRect> {
+        self.button
+    }
+
+    pub fn button_contains(&self, col: u16, row: u16) -> bool {
+        self.button.is_some_and(|rect| rect.contains(col, row))
+    }
+
+    pub fn scroll_target(&self) -> Option<NodeId> {
+        self.scroll_target
+    }
+
+    pub fn link_at(&self, col: u16, row: u16) -> Option<NodeId> {
+        if col >= self.cols || row >= self.rows.saturating_sub(1) {
+            return None;
+        }
+        self.cells
+            .get(usize::from(row) * usize::from(self.cols) + usize::from(col))
+            .and_then(|cell| cell.link)
+    }
+
+    pub fn row_text(&self, row: u16) -> String {
+        let start = usize::from(row) * usize::from(self.cols);
+        self.cells[start..start + usize::from(self.cols)]
+            .iter()
+            .filter(|cell| !cell.continuation)
+            .map(|cell| cell.symbol)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+}
+
+pub fn render_document(
+    document: &BaseDocument,
+    cols: u16,
+    rows: u16,
+    status: impl Into<String>,
+) -> Screen {
+    render_document_at_scroll(document, cols, rows, status, document.viewport_scroll().y)
+}
+
+pub fn render_document_at_scroll(
+    document: &BaseDocument,
+    cols: u16,
+    rows: u16,
+    status: impl Into<String>,
+    page_scroll_y: f64,
+) -> Screen {
+    let mut cache = RenderCache::default();
+    render_document_at_scroll_with_cache(document, cols, rows, status, page_scroll_y, &mut cache)
+}
+
+pub fn render_document_at_scroll_with_cache(
+    document: &BaseDocument,
+    cols: u16,
+    rows: u16,
+    status: impl Into<String>,
+    page_scroll_y: f64,
+    cache: &mut RenderCache,
+) -> Screen {
+    cache.prepare(document);
+    let mut screen = Screen {
+        cols,
+        rows,
+        cells: vec![Cell::default(); usize::from(cols) * usize::from(rows)],
+        button: None,
+        scroll_target: None,
+        status: status.into(),
+        page_scroll_y,
+        clip: CellRect {
+            x: 0,
+            y: 0,
+            width: cols,
+            height: rows.saturating_sub(1),
+        },
+    };
+    let root_id = document.root_node().id;
+    let mut scroll_candidates = Vec::new();
+    draw_subtree(
+        document,
+        root_id,
+        &mut screen,
+        true,
+        false,
+        cache,
+        &mut scroll_candidates,
+    );
+    let fixed_roots = cache.fixed_roots.clone();
+    for fixed_root in fixed_roots {
+        draw_subtree(
+            document,
+            fixed_root,
+            &mut screen,
+            false,
+            false,
+            cache,
+            &mut scroll_candidates,
+        );
+    }
+    screen.scroll_target = choose_scroll_target(document, &scroll_candidates);
+    screen.button =
+        element_rect(document, "button").and_then(|rect| visible_cell_rect(rect, &screen));
+    draw_status(&mut screen);
+    screen
+}
+
+fn fixed_position_roots(document: &BaseDocument) -> Vec<NodeId> {
+    document
+        .tree()
+        .iter()
+        .filter_map(|(id, node)| {
+            if node.element_data().is_none()
+                || document.resolved_style_value(id, "position") != "fixed"
+            {
+                return None;
+            }
+            let mut ancestor = node.parent;
+            while let Some(parent_id) = ancestor {
+                let Some(parent) = document.get_node(parent_id) else {
+                    break;
+                };
+                if document.resolved_style_value(parent_id, "position") == "fixed" {
+                    return None;
+                }
+                ancestor = parent.parent;
+            }
+            Some(id)
+        })
+        .collect()
+}
+
+fn draw_subtree(
+    document: &BaseDocument,
+    node_id: NodeId,
+    screen: &mut Screen,
+    skip_fixed: bool,
+    fixed_ancestor: bool,
+    cache: &mut RenderCache,
+    scroll_candidates: &mut Vec<ScrollCandidate>,
+) {
+    let Some(node) = document.get_node(node_id) else {
+        return;
+    };
+    if let Some(element) = node.element_data() {
+        let is_fixed = fixed_ancestor || cache.is_fixed_root(node_id);
+        if skip_fixed && is_fixed {
+            return;
+        }
+        if node.try_layout_data().is_none() {
+            let children = node.children.iter().copied().collect::<Vec<_>>();
+            for child in children {
+                draw_subtree(
+                    document,
+                    child,
+                    screen,
+                    skip_fixed,
+                    is_fixed,
+                    cache,
+                    scroll_candidates,
+                );
+            }
+            return;
+        }
+        let style = cache.style_flags(document, node_id);
+        if style.hidden {
+            return;
+        }
+        let tag = element.name.local.as_ref();
+        let rect = node_rect(document, node, screen, is_fixed, cache);
+        if let Some(score) = scroll_candidate_score(document, node, rect) {
+            scroll_candidates.push(ScrollCandidate { id: node_id, score });
+        }
+        let viewport_width = f32::from(screen.cols) * CHAR_WIDTH_PX as f32;
+        let viewport_height = f32::from(screen.rows.saturating_sub(1)) * LINE_HEIGHT_PX as f32;
+        let outside_viewport = rect.x + rect.width <= 0.0
+            || rect.y + rect.height <= 0.0
+            || rect.x >= viewport_width
+            || rect.y >= viewport_height;
+        if outside_viewport && style.clips_overflow && !matches!(tag, "html" | "body") {
+            return;
+        }
+        let old_clip = screen.clip;
+        if !matches!(tag, "html" | "body") && style.clips_overflow {
+            if let Some(bounds) = visible_cell_rect(rect, screen) {
+                screen.clip = screen.clip.intersect(bounds);
+            }
+        }
+        if !outside_viewport
+            && !matches!(
+                tag,
+                "html" | "head" | "body" | "script" | "style" | "meta" | "title"
+            )
+        {
+            draw_box(document, node_id, rect, screen);
+            if tag == "img" {
+                draw_image(node, rect, screen);
+            } else {
+                let is_inline_span =
+                    matches!(style.display, DisplayMode::Inline | DisplayMode::InlineFlow);
+                if !is_inline_span || tag == "button" {
+                    if tag == "button" {
+                        if let Some(text) = inline_text(document, node) {
+                            draw_text_in_box(document, node_id, rect, &text, screen);
+                        }
+                    } else if !draw_inline_layout(document, node_id, rect, screen)
+                        && let Some(text) = inline_text(document, node)
+                    {
+                        draw_text_in_box(document, node_id, rect, &text, screen);
+                    }
+                }
+            }
+        }
+        let children = node.children.iter().copied().collect::<Vec<_>>();
+        for child in children {
+            draw_subtree(
+                document,
+                child,
+                screen,
+                skip_fixed,
+                is_fixed,
+                cache,
+                scroll_candidates,
+            );
+        }
+        screen.clip = old_clip;
+        return;
+    }
+    let children = node.children.iter().copied().collect::<Vec<_>>();
+    for child in children {
+        draw_subtree(
+            document,
+            child,
+            screen,
+            skip_fixed,
+            fixed_ancestor,
+            cache,
+            scroll_candidates,
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ScrollCandidate {
+    id: NodeId,
+    score: f32,
+}
+
+fn scroll_candidate_score(document: &BaseDocument, node: &Node, rect: BoxRect) -> Option<f32> {
+    if node.id == document.root_node().id
+        || node
+            .element_data()
+            .is_some_and(|element| element.name.local.to_string() == "body")
+        || node.try_layout_data().is_none()
+        || !node.is_scroll_container()
+        || !matches!(
+            document
+                .resolved_style_value(node.id, "overflow-y")
+                .as_str(),
+            "auto" | "scroll"
+        )
+        || node.scroll_height() <= node.client_height() + 1.0
+    {
+        return None;
+    }
+
+    let scale = document.viewport().scale() as f32;
+    let viewport_width = document.viewport().window_size.0 as f32 / scale;
+    let viewport_height = document.viewport().window_size.1 as f32 / scale;
+    let left = rect.x;
+    let top = rect.y;
+    let visible_width = (left + node.client_width()).min(viewport_width) - left.max(0.0);
+    let visible_height = (top + node.client_height()).min(viewport_height) - top.max(0.0);
+    let visible_area = visible_width.max(0.0) * visible_height.max(0.0);
+    if visible_area <= 1.0 {
+        return Some(0.0);
+    }
+
+    let element = node.element_data()?;
+    let name = element.name.local.to_string();
+    let attrs = format!(
+        "{} {}",
+        node.attr(blitz_dom::local_name!("id")).unwrap_or_default(),
+        node.attr(blitz_dom::local_name!("class"))
+            .unwrap_or_default()
+    )
+    .to_ascii_lowercase();
+    let primary_content = matches!(name.as_str(), "main" | "article")
+        || ["mw-content-text", "document", "article", "content"]
+            .iter()
+            .any(|marker| attrs.contains(marker));
+    let viewport_area = viewport_width * viewport_height;
+    if !primary_content && visible_area < viewport_area * 0.7 {
+        return Some(0.0);
+    }
+    Some(visible_area * if primary_content { 4.0 } else { 1.0 })
+}
+
+fn choose_scroll_target(document: &BaseDocument, candidates: &[ScrollCandidate]) -> Option<NodeId> {
+    let ids = candidates
+        .iter()
+        .map(|candidate| candidate.id)
+        .collect::<HashSet<_>>();
+    let mut ancestor = document.get_focussed_node_id();
+    while let Some(id) = ancestor {
+        if ids.contains(&id) || is_reader_scroll_container(document, id) {
+            return Some(id);
+        }
+        ancestor = document.get_node(id).and_then(|node| node.parent);
+    }
+
+    candidates
+        .iter()
+        .filter(|candidate| candidate.score > 1.0)
+        .max_by(|left, right| left.score.total_cmp(&right.score))
+        .map(|candidate| candidate.id)
+}
+
+fn is_reader_scroll_container(document: &BaseDocument, id: NodeId) -> bool {
+    let Some(node) = document.get_node(id) else {
+        return false;
+    };
+    if id == document.root_node().id
+        || node
+            .element_data()
+            .is_some_and(|element| element.name.local.to_string() == "body")
+    {
+        return false;
+    }
+    let mut ancestor = Some(id);
+    while let Some(ancestor_id) = ancestor {
+        let Some(ancestor_node) = document.get_node(ancestor_id) else {
+            return false;
+        };
+        if document.resolved_style_value(ancestor_id, "display") == "none"
+            || matches!(
+                document
+                    .resolved_style_value(ancestor_id, "visibility")
+                    .as_str(),
+                "hidden" | "collapse"
+            )
+            || document
+                .resolved_style_value(ancestor_id, "opacity")
+                .parse::<f32>()
+                .is_ok_and(|opacity| opacity <= 0.0)
+        {
+            return false;
+        }
+        ancestor = ancestor_node.parent;
+    }
+    node.try_layout_data().is_some()
+        && node.is_scroll_container()
+        && matches!(
+            document.resolved_style_value(id, "overflow-y").as_str(),
+            "auto" | "scroll"
+        )
+        && node.scroll_height() > node.client_height() + 1.0
+}
+
+fn has_explicit_pixel_limit(document: &BaseDocument, node_id: NodeId, property: &str) -> bool {
+    let value = document.resolved_style_value(node_id, property);
+    value
+        .strip_suffix("px")
+        .and_then(|pixels| pixels.trim().parse::<f32>().ok())
+        .is_some_and(|pixels| pixels >= 0.0)
+}
+
+fn node_rect(
+    document: &BaseDocument,
+    node: &Node,
+    screen: &Screen,
+    is_fixed: bool,
+    cache: &mut RenderCache,
+) -> BoxRect {
+    let (x, y) = cache.layout_position(document, node.id).unwrap_or_default();
+    let scroll = document.viewport_scroll();
+    let size = node.final_layout().size;
+    let page_scroll_y = if is_fixed { 0.0 } else { screen.page_scroll_y };
+    BoxRect {
+        x: x - scroll.x as f32,
+        y: y - page_scroll_y as f32,
+        width: size.width,
+        height: size.height,
+    }
+}
+
+fn inline_text(document: &BaseDocument, node: &Node) -> Option<String> {
+    let mut result = String::new();
+    let mut saw_text = false;
+    for child_id in &node.children {
+        let child = document.get_node(*child_id)?;
+        if let Some(text) = child.text_data() {
+            result.push_str(&text.content);
+            saw_text = true;
+        } else if child.element_data().is_some() {
+            let display = document.resolved_style_value(child.id, "display");
+            if display == "inline" || display == "inline flow" {
+                result.push_str(&inline_text(document, child).unwrap_or_default());
+                saw_text = true;
+            }
+        }
+    }
+    saw_text.then(|| result.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+fn draw_box(document: &BaseDocument, node_id: NodeId, rect: BoxRect, screen: &mut Screen) {
+    let background = parse_color(&document.resolved_style_value(node_id, "background-color"));
+    let (x, y, width, height) = pixel_rect(rect, screen);
+    if let Some(background) = background {
+        for row in y..y.saturating_add(height) {
+            for col in x..x.saturating_add(width) {
+                if let Some(cell) = get_cell_mut(screen, col, row) {
+                    cell.background = background;
+                }
+            }
+        }
+    }
+
+    if width == 0 || height == 0 {
+        return;
+    }
+    let default_border_color = Color::Rgb {
+        r: 53,
+        g: 73,
+        b: 103,
+    };
+    let border_enabled = |edge: &str| {
+        pixel_value(&document.resolved_style_value(node_id, &format!("border-{edge}-width"))) > 0.0
+    };
+    let top_enabled = border_enabled("top");
+    let right_enabled = border_enabled("right");
+    let bottom_enabled = border_enabled("bottom");
+    let left_enabled = border_enabled("left");
+    if !(top_enabled || right_enabled || bottom_enabled || left_enabled) {
+        return;
+    }
+    let border_color = |edge: &str, enabled: bool| {
+        if enabled {
+            parse_color(&document.resolved_style_value(node_id, &format!("border-{edge}-color")))
+                .unwrap_or(default_border_color)
+        } else {
+            default_border_color
+        }
+    };
+    let top_color = border_color("top", top_enabled);
+    let right_color = border_color("right", right_enabled);
+    let bottom_color = border_color("bottom", bottom_enabled);
+    let left_color = border_color("left", left_enabled);
+
+    let right = x + width - 1;
+    let bottom = y + height - 1;
+    for col in x..x.saturating_add(width) {
+        if top_enabled {
+            set_symbol(
+                screen,
+                col,
+                y,
+                '─',
+                top_color,
+                background.unwrap_or_else(|| cell_background(screen, col, y)),
+            );
+        }
+        if bottom_enabled {
+            set_symbol(
+                screen,
+                col,
+                bottom,
+                '─',
+                bottom_color,
+                background.unwrap_or_else(|| cell_background(screen, col, bottom)),
+            );
+        }
+    }
+    for row in y..y.saturating_add(height) {
+        if left_enabled {
+            set_symbol(
+                screen,
+                x,
+                row,
+                '│',
+                left_color,
+                background.unwrap_or_else(|| cell_background(screen, x, row)),
+            );
+        }
+        if right_enabled {
+            set_symbol(
+                screen,
+                right,
+                row,
+                '│',
+                right_color,
+                background.unwrap_or_else(|| cell_background(screen, right, row)),
+            );
+        }
+    }
+    let corners = [
+        (
+            x,
+            y,
+            (top_enabled && left_enabled).then_some(('┌', top_color)),
+        ),
+        (
+            right,
+            y,
+            (top_enabled && right_enabled).then_some(('┐', top_color)),
+        ),
+        (
+            x,
+            bottom,
+            (bottom_enabled && left_enabled).then_some(('└', bottom_color)),
+        ),
+        (
+            right,
+            bottom,
+            (bottom_enabled && right_enabled).then_some(('┘', bottom_color)),
+        ),
+    ];
+    for (col, row, corner) in corners {
+        if let Some((symbol, color)) = corner {
+            set_symbol(
+                screen,
+                col,
+                row,
+                symbol,
+                color,
+                background.unwrap_or_else(|| cell_background(screen, col, row)),
+            );
+        }
+    }
+}
+
+fn draw_text_in_box(
+    document: &BaseDocument,
+    node_id: NodeId,
+    rect: BoxRect,
+    text: &str,
+    screen: &mut Screen,
+) {
+    let node = document.get_node(node_id).unwrap();
+    let layout = node.final_layout();
+    // A CSS baseline close to a cell boundary should move into the next cell so it
+    // cannot share the top row or left edge with the box's border glyphs.
+    let x = ((rect.x + layout.border.left + layout.padding.left) / CHAR_WIDTH_PX as f32).ceil();
+    let text_y_px = rect.y + layout.border.top + layout.padding.top;
+    let is_button = node
+        .element_data()
+        .is_some_and(|element| element.name.local.to_string() == "button");
+    let y = if is_button {
+        (text_y_px / LINE_HEIGHT_PX as f32).floor()
+    } else {
+        (text_y_px / LINE_HEIGHT_PX as f32).ceil()
+    };
+    if x < 0.0 || x >= f32::from(screen.cols) {
+        return;
+    }
+    let runs = inline_runs(document, node_id);
+    draw_text_runs(
+        document,
+        node_id,
+        rect,
+        &runs,
+        text,
+        (x, y as isize),
+        screen,
+    );
+}
+
+fn draw_inline_layout(
+    document: &BaseDocument,
+    node_id: NodeId,
+    rect: BoxRect,
+    screen: &mut Screen,
+) -> bool {
+    let Some(node) = document.get_node(node_id) else {
+        return false;
+    };
+    let Some(inline) = node
+        .element_data()
+        .and_then(|element| element.inline_layout_data.as_ref())
+    else {
+        return false;
+    };
+    if layout_position(document, node_id).is_none() {
+        return true;
+    }
+    let layout = node.final_layout();
+    let scale = inline.layout.scale().max(0.001);
+    let origin_x = layout.border.left + layout.padding.left;
+    let origin_y = layout.border.top + layout.padding.top + inline.block_offset;
+    let focused = document.get_focussed_node_id();
+    let mut previous_line: Option<InlineFlowCursor> = None;
+
+    for line in inline.layout.lines() {
+        let metrics = line.metrics();
+        let css_base_row = ((rect.y + origin_y + metrics.block_min_coord / scale)
+            / LINE_HEIGHT_PX as f32)
+            .ceil() as isize;
+        let line_min = ((rect.x + origin_x + metrics.inline_min_coord / scale)
+            / CHAR_WIDTH_PX as f32)
+            .ceil() as isize;
+        let rect_max = ((rect.x + rect.width) / CHAR_WIDTH_PX as f32).ceil() as isize;
+        let line_max = (((rect.x + origin_x + metrics.inline_max_coord / scale)
+            / CHAR_WIDTH_PX as f32)
+            .ceil() as isize)
+            .min(rect_max)
+            .min(screen.cols as isize);
+        let items = line.items().collect::<Vec<_>>();
+        let first_glyph_offset = items.iter().find_map(|item| match item {
+            PositionedLayoutItem::GlyphRun(glyph_run) => Some(glyph_run.offset()),
+            _ => None,
+        });
+        let natural_col = first_glyph_offset.map_or(line_min, |offset| {
+            ((rect.x + origin_x + offset / scale) / CHAR_WIDTH_PX as f32).ceil() as isize
+        });
+        let left_aligned = first_glyph_offset.is_some_and(|offset| offset.abs() <= 0.5);
+        let continue_soft_line = left_aligned
+            && previous_line.is_some_and(|previous| {
+                previous.left_aligned
+                    && previous.line_min == line_min
+                    && previous.line_max == line_max
+                    && matches!(
+                        previous.break_reason,
+                        BreakReason::Regular | BreakReason::Emergency
+                    )
+            });
+        let (mut row, mut col) = if let Some(previous) = previous_line {
+            if continue_soft_line {
+                (previous.row, previous.col)
+            } else {
+                (previous.row + 1, natural_col)
+            }
+        } else {
+            (css_base_row, natural_col)
+        };
+        // Parley positions each style run separately; some run iterators return
+        // the whole line while others return only their source range. Combine
+        // their clusters by source range, then lay them out using terminal cell
+        // widths and the line's available CSS bounds.
+        let mut seen_clusters = HashSet::new();
+        let mut clusters = Vec::new();
+        for item in items {
+            let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                continue;
+            };
+            for cluster in glyph_run.run().visual_clusters() {
+                let range = cluster.text_range();
+                let Some(text) = inline.text.get(range.clone()) else {
+                    continue;
+                };
+                if !seen_clusters.insert(range) {
+                    continue;
+                }
+                let brush_node = cluster.style().brush.id;
+                let color = parse_color(&document.resolved_style_value(brush_node, "color"))
+                    .unwrap_or(Color::Rgb {
+                        r: 220,
+                        g: 230,
+                        b: 243,
+                    });
+                let background =
+                    parse_color(&document.resolved_style_value(brush_node, "background-color"));
+                let link = nearest_link_ancestor(document, brush_node);
+                clusters.push((
+                    text.to_owned(),
+                    color,
+                    background,
+                    link,
+                    terminal_cluster_width(text, cluster.advance(), scale),
+                ));
+            }
+        }
+        if clusters.is_empty() {
+            previous_line = Some(InlineFlowCursor {
+                row,
+                col,
+                line_min,
+                line_max,
+                break_reason: line.break_reason(),
+                left_aligned,
+            });
+            continue;
+        }
+        let mut index = 0;
+        while index < clusters.len() {
+            let is_space = clusters[index].0.chars().all(char::is_whitespace);
+            if is_space {
+                let (text, color, background, link, width) = &clusters[index];
+                if col < line_max {
+                    draw_inline_run_text(
+                        screen,
+                        text,
+                        col,
+                        row,
+                        *color,
+                        *background,
+                        *link,
+                        focused,
+                        rect,
+                    );
+                    col += *width;
+                }
+                index += 1;
+                continue;
+            }
+
+            let mut word_end = index + 1;
+            let mut word_width = clusters[index].4;
+            while word_end < clusters.len()
+                && !clusters[word_end].0.chars().all(char::is_whitespace)
+            {
+                word_width += clusters[word_end].4;
+                word_end += 1;
+            }
+            if col > line_min && col + word_width > line_max {
+                row += 1;
+                col = line_min;
+            }
+            let word_overflows_line = word_width > line_max.saturating_sub(line_min);
+            let word_rect = if word_overflows_line {
+                let last_cell = (col + word_width).min(screen.cols as isize);
+                let required_width = last_cell as f32 * CHAR_WIDTH_PX as f32 - rect.x;
+                BoxRect {
+                    width: rect.width.max(required_width),
+                    ..rect
+                }
+            } else {
+                rect
+            };
+            for (text, color, background, link, width) in &clusters[index..word_end] {
+                if *width > 0 && col + *width > line_max && col > line_min && !word_overflows_line {
+                    row += 1;
+                    col = line_min;
+                }
+                if row < screen.rows.saturating_sub(1) as isize {
+                    draw_inline_run_text(
+                        screen,
+                        text,
+                        col,
+                        row,
+                        *color,
+                        *background,
+                        *link,
+                        focused,
+                        word_rect,
+                    );
+                }
+                col += *width;
+            }
+            index = word_end;
+        }
+        previous_line = Some(InlineFlowCursor {
+            row,
+            col,
+            line_min,
+            line_max,
+            break_reason: line.break_reason(),
+            left_aligned,
+        });
+    }
+    true
+}
+
+fn terminal_cluster_width(text: &str, advance: f32, scale: f32) -> isize {
+    if text.contains('\u{fffc}') {
+        return (advance / scale / CHAR_WIDTH_PX as f32).round().max(1.0) as isize;
+    }
+    text.chars()
+        .map(|character| UnicodeWidthChar::width(character).unwrap_or(0) as isize)
+        .sum()
+}
+
+fn nearest_link_ancestor(document: &BaseDocument, node_id: NodeId) -> Option<NodeId> {
+    let mut current = Some(node_id);
+    while let Some(id) = current {
+        let node = document.get_node(id)?;
+        if node.element_data().is_some_and(|element| element.is_link()) {
+            return Some(id);
+        }
+        current = node.parent;
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_inline_run_text(
+    screen: &mut Screen,
+    text: &str,
+    mut col: isize,
+    row: isize,
+    foreground: Color,
+    background: Option<Color>,
+    link: Option<NodeId>,
+    focused: Option<NodeId>,
+    rect: BoxRect,
+) {
+    let min_col = (rect.x / CHAR_WIDTH_PX as f32).floor() as isize;
+    let max_col = ((rect.x + rect.width) / CHAR_WIDTH_PX as f32).ceil() as isize;
+    for character in text.chars() {
+        if character == '\u{fffc}' || character.is_control() {
+            continue;
+        }
+        let width = UnicodeWidthChar::width(character).unwrap_or(0);
+        if width == 0 {
+            if col > min_col {
+                let target = (col - 1).clamp(0, i16::MAX as isize) as u16;
+                if let Some(cell) = get_cell_mut(screen, target, row.max(0) as u16) {
+                    cell.symbol = character;
+                }
+            }
+            continue;
+        }
+        if col >= min_col && col < max_col {
+            write_styled_text_cell(
+                screen,
+                col.clamp(0, i16::MAX as isize) as u16,
+                row.max(0).clamp(0, i16::MAX as isize) as u16,
+                character,
+                foreground,
+                background,
+                link,
+                focused,
+            );
+            if width == 2 && col + 1 < max_col {
+                let next = (col + 1).clamp(0, i16::MAX as isize) as u16;
+                if let Some(cell) = get_cell_mut(screen, next, row.max(0) as u16) {
+                    cell.continuation = true;
+                    cell.link = link;
+                }
+            }
+        }
+        col += width as isize;
+    }
+}
+
+#[derive(Clone)]
+struct TextRun {
+    text: String,
+    color: Color,
+    background: Option<Color>,
+    link: Option<NodeId>,
+    line_break: bool,
+}
+
+fn inline_runs(document: &BaseDocument, node_id: NodeId) -> Vec<TextRun> {
+    let mut runs = Vec::new();
+    if let Some(node) = document.get_node(node_id) {
+        let inherited_link = node
+            .element_data()
+            .filter(|element| element.is_link())
+            .map(|_| node_id);
+        for child_id in node.children.iter().copied() {
+            collect_inline_runs(document, child_id, inherited_link, &mut runs);
+        }
+    }
+    runs
+}
+
+fn collect_inline_runs(
+    document: &BaseDocument,
+    node_id: NodeId,
+    inherited_link: Option<NodeId>,
+    runs: &mut Vec<TextRun>,
+) {
+    let Some(node) = document.get_node(node_id) else {
+        return;
+    };
+    if let Some(text) = node.text_data() {
+        let color = parse_color(
+            &node
+                .parent
+                .and_then(|parent| document.get_node(parent))
+                .map(|parent| document.resolved_style_value(parent.id, "color"))
+                .unwrap_or_default(),
+        )
+        .unwrap_or(Color::Rgb {
+            r: 220,
+            g: 230,
+            b: 243,
+        });
+        let background = node
+            .parent
+            .and_then(|parent| document.get_node(parent))
+            .and_then(|parent| {
+                parse_color(&document.resolved_style_value(parent.id, "background-color"))
+            });
+        runs.push(TextRun {
+            text: text.content.clone(),
+            color,
+            background,
+            link: inherited_link,
+            line_break: false,
+        });
+        return;
+    }
+
+    let Some(element) = node.element_data() else {
+        return;
+    };
+    let display = document.resolved_style_value(node_id, "display");
+    if element.name.local.to_string() == "br" {
+        runs.push(TextRun {
+            text: "\n".to_string(),
+            color: parse_color(&document.resolved_style_value(node_id, "color")).unwrap_or(
+                Color::Rgb {
+                    r: 220,
+                    g: 230,
+                    b: 243,
+                },
+            ),
+            background: parse_color(&document.resolved_style_value(node_id, "background-color")),
+            link: inherited_link,
+            line_break: true,
+        });
+        return;
+    }
+    if display != "inline" && display != "inline flow" {
+        return;
+    }
+    let link = if element.is_link() {
+        Some(node_id)
+    } else {
+        inherited_link
+    };
+    let color =
+        parse_color(&document.resolved_style_value(node_id, "color")).unwrap_or(Color::Rgb {
+            r: 220,
+            g: 230,
+            b: 243,
+        });
+    let background = parse_color(&document.resolved_style_value(node_id, "background-color"));
+    let children = node.children.iter().copied().collect::<Vec<_>>();
+    for child_id in children {
+        let before = runs.len();
+        collect_inline_runs(document, child_id, link, runs);
+        for run in &mut runs[before..] {
+            if run.color
+                == (Color::Rgb {
+                    r: 220,
+                    g: 230,
+                    b: 243,
+                })
+            {
+                run.color = color;
+            }
+            if run.background.is_none() {
+                run.background = background;
+            }
+        }
+    }
+}
+
+fn draw_text_runs(
+    document: &BaseDocument,
+    node_id: NodeId,
+    rect: BoxRect,
+    runs: &[TextRun],
+    fallback: &str,
+    (mut col, mut row): (f32, isize),
+    screen: &mut Screen,
+) {
+    let layout = document.get_node(node_id).unwrap().final_layout();
+    let width = (layout.content_box_width() / CHAR_WIDTH_PX as f32)
+        .floor()
+        .max(1.0) as usize;
+    let left = col as usize;
+    let right = left.saturating_add(width);
+    let focused = document.get_focussed_node_id();
+    let runs = if runs.is_empty() {
+        vec![TextRun {
+            text: fallback.to_string(),
+            color: parse_color(&document.resolved_style_value(node_id, "color")).unwrap_or(
+                Color::Rgb {
+                    r: 220,
+                    g: 230,
+                    b: 243,
+                },
+            ),
+            background: parse_color(&document.resolved_style_value(node_id, "background-color")),
+            link: None,
+            line_break: false,
+        }]
+    } else {
+        runs.to_vec()
+    };
+    #[derive(Clone, Copy)]
+    struct Glyph {
+        character: char,
+        foreground: Color,
+        background: Option<Color>,
+        link: Option<NodeId>,
+        line_break: bool,
+    }
+    let mut glyphs = Vec::new();
+    let mut pending_space = false;
+    for run in runs {
+        if run.line_break {
+            glyphs.push(Glyph {
+                character: '\0',
+                foreground: run.color,
+                background: run.background,
+                link: run.link,
+                line_break: true,
+            });
+            pending_space = false;
+            continue;
+        }
+        for character in run.text.chars() {
+            if character.is_whitespace() {
+                pending_space = true;
+                continue;
+            }
+            if pending_space
+                && glyphs
+                    .last()
+                    .is_some_and(|previous: &Glyph| !previous.line_break)
+            {
+                glyphs.push(Glyph {
+                    character: ' ',
+                    foreground: run.color,
+                    background: run.background,
+                    link: run.link,
+                    line_break: false,
+                });
+            }
+            glyphs.push(Glyph {
+                character,
+                foreground: run.color,
+                background: run.background,
+                link: run.link,
+                line_break: false,
+            });
+            pending_space = false;
+        }
+    }
+    let mut index = 0;
+    let mut overflowing_word = false;
+    while index < glyphs.len() {
+        let glyph = glyphs[index];
+        if glyph.line_break {
+            row += 1;
+            col = left as f32;
+            overflowing_word = false;
+            index += 1;
+            continue;
+        }
+        if glyph.character == ' ' {
+            let next_word_width = glyphs[index + 1..]
+                .iter()
+                .take_while(|next| !next.line_break && next.character != ' ')
+                .map(|next| UnicodeWidthChar::width(next.character).unwrap_or(0))
+                .sum::<usize>();
+            if col > left as f32 && col as usize + 1 + next_word_width > right {
+                row += 1;
+                col = left as f32;
+            } else if col > left as f32 {
+                write_styled_text_cell(
+                    screen,
+                    col as u16,
+                    row as u16,
+                    ' ',
+                    glyph.foreground,
+                    glyph.background,
+                    glyph.link,
+                    focused,
+                );
+                col += 1.0;
+            }
+            overflowing_word = false;
+            index += 1;
+            continue;
+        }
+        let at_word_start =
+            index == 0 || glyphs[index - 1].line_break || glyphs[index - 1].character == ' ';
+        if at_word_start {
+            let word_width = glyphs[index..]
+                .iter()
+                .take_while(|next| !next.line_break && next.character != ' ')
+                .map(|next| UnicodeWidthChar::width(next.character).unwrap_or(0))
+                .sum::<usize>();
+            if col > left as f32 && col as usize + word_width > right {
+                row += 1;
+                col = left as f32;
+            }
+            overflowing_word = word_width > width;
+        }
+        let char_width = UnicodeWidthChar::width(glyph.character).unwrap_or(0);
+        if char_width == 0 {
+            if col > left as f32 {
+                let target = (col as usize).saturating_sub(1) as u16;
+                if let Some(cell) = get_cell_mut(screen, target, row as u16) {
+                    cell.symbol = glyph.character;
+                }
+            }
+            index += 1;
+            continue;
+        }
+        if col as usize + char_width > right && col > left as f32 && !overflowing_word {
+            row += 1;
+            col = left as f32;
+        }
+        write_styled_text_cell(
+            screen,
+            col as u16,
+            row as u16,
+            glyph.character,
+            glyph.foreground,
+            glyph.background,
+            glyph.link,
+            focused,
+        );
+        if char_width == 2 {
+            if let Some(cell) = get_cell_mut(screen, (col as u16).saturating_add(1), row as u16) {
+                cell.continuation = true;
+                cell.link = glyph.link;
+            }
+        }
+        col += char_width as f32;
+        let ends_word = index + 1 == glyphs.len()
+            || glyphs[index + 1].line_break
+            || glyphs[index + 1].character == ' ';
+        index += 1;
+        if ends_word {
+            overflowing_word = false;
+        }
+    }
+    let _ = rect;
+}
+
+fn write_styled_text_cell(
+    screen: &mut Screen,
+    col: u16,
+    row: u16,
+    symbol: char,
+    foreground: Color,
+    background: Option<Color>,
+    link: Option<NodeId>,
+    focused: Option<NodeId>,
+) {
+    let is_focused = link.is_some() && link == focused;
+    let foreground = if is_focused {
+        Color::Rgb {
+            r: 255,
+            g: 255,
+            b: 255,
+        }
+    } else {
+        foreground
+    };
+    let background = if is_focused {
+        Some(Color::Rgb {
+            r: 49,
+            g: 72,
+            b: 105,
+        })
+    } else {
+        background
+    };
+    write_text_cell(screen, col, row, symbol, foreground, background);
+    if let Some(cell) = get_cell_mut(screen, col, row) {
+        cell.link = link;
+    }
+}
+
+fn draw_image(node: &Node, rect: BoxRect, screen: &mut Screen) {
+    if let Some(raster) = node
+        .element_data()
+        .and_then(|element| element.raster_image_data())
+    {
+        draw_raster_image(rect, raster, screen);
+        return;
+    }
+    let alt = node
+        .element_data()
+        .and_then(|element| element.attr(blitz_dom::local_name!("alt")))
+        .filter(|alt| !alt.trim().is_empty())
+        .map(|alt| format!("[image: {alt}]"))
+        .unwrap_or_else(|| "[image unavailable]".to_string());
+    let width = (rect.width / CHAR_WIDTH_PX as f32).ceil().max(1.0) as usize;
+    let x = (rect.x / CHAR_WIDTH_PX as f32).ceil();
+    let y = (rect.y / LINE_HEIGHT_PX as f32).ceil() as isize;
+    let mut col = x as usize;
+    let mut row = y;
+    for word in alt.split_whitespace() {
+        let word_width = UnicodeWidthStr::width(word);
+        if col > x as usize && col + word_width > x as usize + width {
+            row += 1;
+            col = x as usize;
+        }
+        for ch in word.chars() {
+            let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if char_width > 0 {
+                write_text_cell(screen, col as u16, row as u16, ch, Color::White, None);
+                col += char_width;
+            }
+        }
+        if col > x as usize {
+            write_text_cell(screen, col as u16, row as u16, ' ', Color::White, None);
+            col += 1;
+        }
+    }
+}
+
+fn draw_raster_image(rect: BoxRect, image: &RasterImageData, screen: &mut Screen) {
+    if image.width == 0 || image.height == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
+    }
+    let bytes = image.data.data();
+    if bytes.len() < image.width as usize * image.height as usize * 4 {
+        return;
+    }
+    let (x, y, width, height) = pixel_rect(rect, screen);
+    for row in y..y.saturating_add(height) {
+        let source_y_top = (((f32::from(row) + 0.25) * LINE_HEIGHT_PX as f32 - rect.y)
+            / rect.height
+            * image.height as f32)
+            .floor()
+            .clamp(0.0, (image.height - 1) as f32) as u32;
+        let source_y_bottom = (((f32::from(row) + 0.75) * LINE_HEIGHT_PX as f32 - rect.y)
+            / rect.height
+            * image.height as f32)
+            .floor()
+            .clamp(0.0, (image.height - 1) as f32) as u32;
+        for col in x..x.saturating_add(width) {
+            let source_x = (((f32::from(col) + 0.5) * CHAR_WIDTH_PX as f32 - rect.x) / rect.width
+                * image.width as f32)
+                .floor()
+                .clamp(0.0, (image.width - 1) as f32) as u32;
+            let foreground = sample_image_color(image, bytes, source_x, source_y_top);
+            let background = sample_image_color(image, bytes, source_x, source_y_bottom);
+            if let Some(cell) = get_cell_mut(screen, col, row) {
+                cell.symbol = '▀';
+                cell.foreground = foreground;
+                cell.background = background;
+                cell.continuation = false;
+                cell.link = None;
+            }
+        }
+    }
+}
+
+fn sample_image_color(image: &RasterImageData, bytes: &[u8], x: u32, y: u32) -> Color {
+    let index = ((y as usize * image.width as usize) + x as usize) * 4;
+    Color::Rgb {
+        r: bytes[index],
+        g: bytes[index + 1],
+        b: bytes[index + 2],
+    }
+}
+
+fn draw_status(screen: &mut Screen) {
+    if screen.rows == 0 {
+        return;
+    }
+    let row = screen.rows - 1;
+    let dimensions = format!("{}×{}", screen.cols, screen.rows);
+    let action = if screen.status == dimensions {
+        ""
+    } else {
+        screen.status.as_str()
+    };
+    let controls = if screen.cols < 100 {
+        "Tab/Enter · wheel/PgUp/Dn · b/f · r · click · q/Esc"
+    } else {
+        "Tab focus · Enter open · wheel/PgUp/PgDn · b/f history · r reload · click · q/Esc"
+    };
+    let status = if action.is_empty() {
+        format!("{dimensions} · {controls}")
+    } else {
+        let available = usize::from(screen.cols)
+            .saturating_sub(UnicodeWidthStr::width(dimensions.as_str()))
+            .saturating_sub(UnicodeWidthStr::width(controls))
+            .saturating_sub(6);
+        let action = truncate_cells(action, available);
+        format!("{dimensions} · {action} · {controls}")
+    };
+    let mut col = 0usize;
+    for ch in status.chars() {
+        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if col + width > usize::from(screen.cols) {
+            break;
+        }
+        let index = usize::from(row) * usize::from(screen.cols) + col;
+        if let Some(cell) = screen.cells.get_mut(index) {
+            cell.symbol = ch;
+            cell.foreground = Color::Rgb {
+                r: 144,
+                g: 162,
+                b: 188,
+            };
+            cell.background = Color::Rgb {
+                r: 17,
+                g: 26,
+                b: 43,
+            };
+        }
+        col += width;
+    }
+}
+
+fn truncate_cells(text: &str, max_width: usize) -> String {
+    if UnicodeWidthStr::width(text) <= max_width {
+        return text.to_string();
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    let mut result = String::new();
+    let mut width = 0;
+    for character in text.chars() {
+        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
+        if width + character_width > max_width.saturating_sub(1) {
+            break;
+        }
+        result.push(character);
+        width += character_width;
+    }
+    result.push('…');
+    result
+}
+
+pub fn draw<W: Write>(writer: &mut W, screen: &Screen) -> io::Result<()> {
+    for row in 0..screen.rows {
+        queue!(writer, MoveTo(0, row))?;
+        let mut col = 0usize;
+        let mut style = None;
+        let mut run = String::new();
+        while col < usize::from(screen.cols) {
+            let cell = screen.cells[usize::from(row) * usize::from(screen.cols) + col];
+            let next_style = (cell.foreground, cell.background);
+            if style.is_some_and(|previous| previous != next_style) {
+                queue!(writer, Print(&run))?;
+                run.clear();
+            }
+            if style != Some(next_style) {
+                queue!(
+                    writer,
+                    SetForegroundColor(next_style.0),
+                    SetBackgroundColor(next_style.1)
+                )?;
+                style = Some(next_style);
+            }
+            if !cell.continuation {
+                run.push(cell.symbol);
+            }
+            col += 1;
+        }
+        queue!(writer, Print(&run))?;
+    }
+    queue!(writer, ResetColor)
+}
+
+fn pixel_rect(rect: BoxRect, screen: &Screen) -> (u16, u16, u16, u16) {
+    let left = (rect.x / CHAR_WIDTH_PX as f32).floor() as i32;
+    let top = (rect.y / LINE_HEIGHT_PX as f32).floor() as i32;
+    let right = ((rect.x + rect.width) / CHAR_WIDTH_PX as f32).ceil() as i32;
+    let bottom = ((rect.y + rect.height) / LINE_HEIGHT_PX as f32).ceil() as i32;
+    let left = left.clamp(0, i32::from(screen.cols));
+    let top = top.clamp(0, i32::from(screen.rows.saturating_sub(1)));
+    let right = right.clamp(0, i32::from(screen.cols));
+    let bottom = bottom.clamp(0, i32::from(screen.rows.saturating_sub(1)));
+    if right <= left || bottom <= top {
+        return (left as u16, top as u16, 0, 0);
+    }
+    (
+        left as u16,
+        top as u16,
+        (right - left) as u16,
+        (bottom - top) as u16,
+    )
+}
+
+fn visible_cell_rect(rect: BoxRect, screen: &Screen) -> Option<CellRect> {
+    let (x, y, width, height) = pixel_rect(rect, screen);
+    (width > 0 && height > 0).then_some(CellRect {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+fn set_symbol(
+    screen: &mut Screen,
+    col: u16,
+    row: u16,
+    symbol: char,
+    foreground: Color,
+    background: Color,
+) {
+    if let Some(cell) = get_cell_mut(screen, col, row) {
+        cell.symbol = symbol;
+        cell.foreground = foreground;
+        cell.background = background;
+    }
+}
+
+fn write_text_cell(
+    screen: &mut Screen,
+    col: u16,
+    row: u16,
+    symbol: char,
+    foreground: Color,
+    background: Option<Color>,
+) {
+    if let Some(cell) = get_cell_mut(screen, col, row) {
+        cell.symbol = symbol;
+        cell.foreground = foreground;
+        if let Some(background) = background {
+            cell.background = background;
+        }
+        cell.continuation = false;
+        cell.link = None;
+    }
+}
+
+fn get_cell_mut(screen: &mut Screen, col: u16, row: u16) -> Option<&mut Cell> {
+    if col >= screen.cols || row >= screen.rows.saturating_sub(1) || !screen.clip.contains(col, row)
+    {
+        return None;
+    }
+    let index = usize::from(row) * usize::from(screen.cols) + usize::from(col);
+    screen.cells.get_mut(index)
+}
+
+fn cell_background(screen: &Screen, col: u16, row: u16) -> Color {
+    let index = usize::from(row) * usize::from(screen.cols) + usize::from(col);
+    screen
+        .cells
+        .get(index)
+        .map(|cell| cell.background)
+        .unwrap_or(Color::Rgb {
+            r: 10,
+            g: 16,
+            b: 32,
+        })
+}
+
+fn parse_color(value: &str) -> Option<Color> {
+    let value = value.trim().to_ascii_lowercase();
+    if value == "transparent" || value.contains("0, 0, 0, 0") {
+        return None;
+    }
+    if let Some(hex) = value.strip_prefix('#') {
+        let (r, g, b) = match hex.len() {
+            3 => (
+                u8::from_str_radix(&hex[0..1].repeat(2), 16).ok()?,
+                u8::from_str_radix(&hex[1..2].repeat(2), 16).ok()?,
+                u8::from_str_radix(&hex[2..3].repeat(2), 16).ok()?,
+            ),
+            6 => (
+                u8::from_str_radix(&hex[0..2], 16).ok()?,
+                u8::from_str_radix(&hex[2..4], 16).ok()?,
+                u8::from_str_radix(&hex[4..6], 16).ok()?,
+            ),
+            _ => return None,
+        };
+        return Some(Color::Rgb { r, g, b });
+    }
+    if let Some(contents) = value
+        .strip_prefix("rgb(")
+        .and_then(|value| value.strip_suffix(')'))
+    {
+        let channels = contents
+            .split(',')
+            .take(3)
+            .map(|part| part.trim().parse::<u8>().ok())
+            .collect::<Option<Vec<_>>>()?;
+        return Some(Color::Rgb {
+            r: channels[0],
+            g: channels[1],
+            b: channels[2],
+        });
+    }
+    match value.as_str() {
+        "white" => Some(Color::White),
+        "black" => Some(Color::Black),
+        _ => None,
+    }
+}
+
+fn pixel_value(value: &str) -> f32 {
+    value.trim_end_matches("px").trim().parse().unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+    use std::{
+        fs,
+        io::Cursor,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+    struct FixtureDir(PathBuf);
+
+    impl FixtureDir {
+        fn new() -> Self {
+            let id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("blitz-renderer-test-{}-{id}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for FixtureDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn inline_links_keep_their_visible_cells_as_click_targets() {
+        let html = r#"<!doctype html><html><head><style>body { margin: 0; } main { padding: 0; }</style></head><body><main><p>Before <a href="next.html">linked</a>, after.</p></main></body></html>"#;
+        let mut document = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_terminal(80, 25)),
+                ..DocumentConfig::default()
+            },
+        );
+        document.resolve(0.0);
+        let link = document.query_selector("a").unwrap().unwrap();
+        let screen = render_document(&document, 80, 25, "80×25");
+        let target = (0..24).find_map(|row| {
+            let text = screen.row_text(row);
+            text.find("linked").map(|column| (column as u16, row))
+        });
+        let (column, row) = target.expect("link label is rendered");
+        assert_eq!(screen.link_at(column, row), Some(link));
+        assert_eq!(screen.link_at(column + 2, row), Some(link));
+    }
+
+    #[test]
+    fn mixed_inline_article_sentence_keeps_text_and_link_cells() {
+        let html = r#"<!doctype html><html><head><style>body{margin:0}</style></head><body><main><p>The <a id="country" href="country.html">Philippines</a>, <sup><a href="note.html">[g]</a></sup> officially the <a href="republic.html"><span>Republic of the Philippines</span></a> is an <em>archipelagic</em> country in Southeast Asia.</p></main></body></html>"#;
+        let mut document = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_terminal(80, 25)),
+                ..DocumentConfig::default()
+            },
+        );
+        document.resolve(0.0);
+        let country_link = document.query_selector("#country").unwrap().unwrap();
+        let screen = render_document(&document, 80, 25, "80×25");
+        let rendered = (0..24)
+            .map(|row| screen.row_text(row))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let normalized = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            normalized.contains(
+                "The Philippines, [g] officially the Republic of the Philippines is an archipelagic country in Southeast Asia."
+            ),
+            "article sentence lost words or inline spacing: {normalized:?}"
+        );
+        for word in [
+            "Philippines",
+            "officially",
+            "Republic of the Philippines",
+            "archipelagic country in Southeast Asia",
+        ] {
+            assert!(rendered.contains(word), "missing {word:?} in {rendered:?}");
+        }
+        let (column, row) = (0..24)
+            .find_map(|row| {
+                screen
+                    .row_text(row)
+                    .find("Philippines")
+                    .map(|column| (column as u16, row))
+            })
+            .unwrap();
+        assert_eq!(screen.link_at(column, row), Some(country_link));
+    }
+
+    #[test]
+    fn inline_tab_labels_stay_whole_across_terminal_sizes() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0}
+            nav{display:flex;align-items:stretch}
+            nav a{display:inline-flex;align-items:center;margin-right:16px;height:32px;line-height:20px;font:16px/20px monospace}
+            #active{width:42px}
+            #tools{width:25px}
+        </style></head><body><nav><a id="active" href="article">Article</a><a id="tools" href="tools">Tools</a></nav></body></html>"#;
+        for (cols, rows) in [(74, 12), (95, 24), (147, 33), (200, 33), (240, 48)] {
+            let mut document = HtmlDocument::from_html(
+                html,
+                DocumentConfig {
+                    viewport: Some(crate::viewport_for_terminal(cols, rows)),
+                    ..DocumentConfig::default()
+                },
+            );
+            document.resolve(0.0);
+            let screen = render_document(&document, cols, rows, format!("{cols}×{rows}"));
+            let frame = (0..rows)
+                .map(|row| format!("{row:02} {}", screen.row_text(row)))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                (0..rows.saturating_sub(1)).any(|row| screen.row_text(row).contains("Article")),
+                "the active tab label must stay on one line at {cols}×{rows}:\n{frame}"
+            );
+            assert!(
+                (0..rows.saturating_sub(1)).any(|row| screen.row_text(row).contains("Tools")),
+                "the adjacent tab label must stay on one line at {cols}×{rows}:\n{frame}"
+            );
+            let active = document.query_selector("#active").unwrap().unwrap();
+            let tools = document.query_selector("#tools").unwrap().unwrap();
+            let active_row = (0..rows.saturating_sub(1))
+                .find(|row| screen.row_text(*row).contains("Article"))
+                .unwrap();
+            let tools_row = (0..rows.saturating_sub(1))
+                .find(|row| screen.row_text(*row).contains("Tools"))
+                .unwrap();
+            assert_eq!(
+                active_row, tools_row,
+                "adjacent tabs share one row:\n{frame}"
+            );
+            let active_cols = (0..cols)
+                .filter(|col| screen.link_at(*col, active_row) == Some(active))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                active_cols.len(),
+                "Article".len(),
+                "Article link cells:\n{frame}"
+            );
+            let tools_cols = (0..cols)
+                .filter(|col| screen.link_at(*col, tools_row) == Some(tools))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                tools_cols.len(),
+                "Tools".len(),
+                "Tools link cells:\n{frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn clipped_boxes_do_not_leak_overflowing_inline_words() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0}
+            #clip{width:16px;height:20px;overflow:hidden;font:16px/20px monospace}
+        </style></head><body><div id="clip">MainPage</div></body></html>"#;
+        let mut document = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_terminal(40, 8)),
+                ..DocumentConfig::default()
+            },
+        );
+        document.resolve(0.0);
+        let screen = render_document(&document, 40, 8, "40×8");
+        assert_eq!(
+            screen.row_text(0),
+            "Ma",
+            "overflow:hidden clips the box's own text to its two visible cells"
+        );
+    }
+
+    #[test]
+    fn bottom_only_border_does_not_create_a_box_outline() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0}
+            #tab{width:56px;height:32px;border-bottom:2px solid #a2a9b1}
+        </style></head><body><div id="tab"></div></body></html>"#;
+        let mut document = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_terminal(40, 8)),
+                ..DocumentConfig::default()
+            },
+        );
+        document.resolve(0.0);
+        let rect = crate::element_rect(&document, "#tab").unwrap();
+        let screen = render_document(&document, 40, 8, "40×8");
+        let (x, y, width, height) = pixel_rect(rect, &screen);
+        assert!(width >= 7 && height >= 2);
+        let top_row = (0..width)
+            .map(|col| {
+                screen.cells[usize::from(y) * usize::from(screen.cols) + usize::from(x + col)]
+                    .symbol
+            })
+            .collect::<String>();
+        let bottom_row = (0..width)
+            .map(|col| {
+                screen.cells
+                    [usize::from(y + height - 1) * usize::from(screen.cols) + usize::from(x + col)]
+                .symbol
+            })
+            .collect::<String>();
+        assert_eq!(
+            top_row, "       ",
+            "a bottom-only tab border has no top edge"
+        );
+        assert_eq!(bottom_row, "───────", "the underline spans the tab width");
+        assert_eq!(
+            screen.cells[usize::from(y + height - 1) * usize::from(screen.cols) + usize::from(x)]
+                .foreground,
+            Color::Rgb {
+                r: 162,
+                g: 169,
+                b: 177,
+            },
+            "the underline keeps its CSS border color"
+        );
+    }
+
+    #[test]
+    fn wrapped_inline_paragraph_does_not_add_blank_terminal_rows() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0}
+            main{font:16px/20px monospace;width:100%}
+            p{margin:0}
+        </style></head><body><main><p id="article">A page has several words that make the normal wrapping clear across the measured row boundary without any visual gaps between lines.</p></main></body></html>"#;
+        let mut document = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_terminal(40, 10)),
+                ..DocumentConfig::default()
+            },
+        );
+        document.resolve(0.0);
+        let screen = render_document(&document, 40, 10, "40×10");
+        let rows = (0..9)
+            .filter(|row| !screen.row_text(*row).is_empty())
+            .collect::<Vec<_>>();
+        let frame = (0..10)
+            .map(|row| format!("{row:02} {}", screen.row_text(row)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rows.len() >= 3, "the paragraph should wrap: {frame}");
+        assert_eq!(
+            (*rows.last().unwrap() - *rows.first().unwrap() + 1) as usize,
+            rows.len(),
+            "wrapped paragraph lines should occupy consecutive terminal rows:\n{frame}"
+        );
+    }
+
+    #[test]
+    fn soft_css_lines_continue_in_remaining_terminal_cells() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0}
+            #article{font:16px/20px monospace;width:320px;margin:0}
+        </style></head><body><p id="article">alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu</p></body></html>"#;
+        let mut document = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_terminal(40, 8)),
+                ..DocumentConfig::default()
+            },
+        );
+        document.resolve(0.0);
+        let screen = render_document(&document, 40, 8, "40×8");
+        let frame = (0..8)
+            .map(|row| format!("{row:02} {}", screen.row_text(row)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            screen.row_text(0).contains("zeta eta"),
+            "same-bounds soft CSS lines continue while the terminal row has room:\n{frame}"
+        );
+    }
+
+    #[test]
+    fn explicit_inline_break_starts_a_new_terminal_row() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0}
+            #article{font:16px/20px monospace;width:320px;margin:0}
+        </style></head><body><p id="article">alpha<br>beta</p></body></html>"#;
+        let mut document = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_terminal(40, 8)),
+                ..DocumentConfig::default()
+            },
+        );
+        document.resolve(0.0);
+        let screen = render_document(&document, 40, 8, "40×8");
+        let frame = (0..8)
+            .map(|row| format!("{row:02} {}", screen.row_text(row)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.row_text(0).contains("alpha"), "first line:\n{frame}");
+        assert!(
+            screen.row_text(1).contains("beta"),
+            "explicit line break:\n{frame}"
+        );
+        assert!(
+            !screen.row_text(0).contains("beta"),
+            "an explicit CSS break is not merged into the preceding row:\n{frame}"
+        );
+    }
+
+    #[test]
+    fn transparent_table_borders_keep_the_painted_box_background() {
+        for (parent, expected) in [
+            (
+                "<div style='background:#f8f9fa;padding:4px;width:320px;height:100px'>",
+                Color::Rgb {
+                    r: 248,
+                    g: 249,
+                    b: 250,
+                },
+            ),
+            (
+                "<div style='background:#111a2b;padding:4px;width:320px;height:100px'>",
+                Color::Rgb {
+                    r: 17,
+                    g: 26,
+                    b: 43,
+                },
+            ),
+            (
+                "",
+                Color::Rgb {
+                    r: 10,
+                    g: 16,
+                    b: 32,
+                },
+            ),
+        ] {
+            let html = format!(
+                "<!doctype html><html><head><style>html,body{{margin:0}}table{{width:240px;border:2px double #333;border-collapse:collapse}}td{{padding:4px;border:1px solid #333;background:transparent}}</style></head><body>{parent}<table id='target'><tbody><tr><td>cell</td></tr></tbody></table>{}</body></html>",
+                if parent.is_empty() { "" } else { "</div>" }
+            );
+            let mut document = HtmlDocument::from_html(
+                &html,
+                DocumentConfig {
+                    viewport: Some(crate::viewport_for_terminal(40, 10)),
+                    ..DocumentConfig::default()
+                },
+            );
+            document.resolve(0.0);
+            let rect = crate::element_rect(&document, "#target").unwrap();
+            let screen = render_document(&document, 40, 10, "40×10");
+            let (x, y, _, _) = pixel_rect(rect, &screen);
+            let border = screen.cells[usize::from(y) * usize::from(screen.cols) + usize::from(x)];
+            assert_eq!(
+                border.background, expected,
+                "transparent table border should retain its existing painted underlay"
+            );
+        }
+    }
+
+    #[test]
+    fn max_height_panel_clips_overflowing_sidebar_text() {
+        let html = r#"<!doctype html><html><head><style>
+            body{margin:0}
+            main{position:absolute;left:0;top:40px}
+            aside{position:absolute;left:0;top:0;width:160px;max-height:40px}
+            aside p{margin:0;height:20px}
+        </style></head><body>
+            <main>Article remains readable</main>
+            <aside><p>Contents first</p><p>Contents second</p><p>Contents third</p></aside>
+        </body></html>"#;
+        let mut document = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_terminal(40, 8)),
+                ..DocumentConfig::default()
+            },
+        );
+        document.resolve(0.0);
+        let screen = render_document(&document, 40, 8, "40×8");
+        assert!(screen.row_text(2).contains("Article remains readable"));
+        assert!(!screen.row_text(2).contains("Contents third"));
+    }
+
+    #[test]
+    fn block_link_text_remains_clickable_after_wrapping() {
+        let html = r#"<!doctype html><html><head><style>body{margin:0} a{display:block;width:100px}</style></head><body><a href="installing.html"><span>Installation guide</span></a></body></html>"#;
+        let mut document = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_terminal(74, 12)),
+                ..DocumentConfig::default()
+            },
+        );
+        document.resolve(0.0);
+        let link = document.query_selector("a").unwrap().unwrap();
+        let screen = render_document(&document, 74, 12, "74×12");
+        let target = (0..11).find_map(|row| {
+            let text = screen.row_text(row);
+            text.find("Installation").map(|column| (column as u16, row))
+        });
+        let (column, row) = target.expect("block link text is rendered");
+        assert_eq!(screen.link_at(column, row), Some(link));
+    }
+
+    #[test]
+    fn saved_raster_images_render_as_terminal_color_cells() {
+        let fixture = FixtureDir::new();
+        let mut png = Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([220, 20, 60, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        fs::write(fixture.0.join("photo.png"), png.into_inner()).unwrap();
+        let page = fixture.0.join("index.html");
+        fs::write(
+            &page,
+            r#"<!doctype html><html><head><style>body { margin: 0; } img { width: 16px; height: 20px; }</style></head><body><p><img src="photo.png" alt="A red square"></p></body></html>"#,
+        )
+        .unwrap();
+
+        let document = crate::reader::load_page(&page, 80, 25).unwrap();
+        let screen = render_document(&document, 80, 25, "80×25");
+        assert!(
+            (0..24).any(|row| screen.row_text(row).contains('▀')),
+            "loaded image should occupy visible color cells"
+        );
+    }
+}

@@ -1,0 +1,6 @@
+# Rust build artifacts
+/target/
+
+# Downloaded page captures used for offline QA
+/tests/fixtures/rtd/
+/tests/fixtures/wikipedia/

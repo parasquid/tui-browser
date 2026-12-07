@@ -1,0 +1,66 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Blitz terminal page</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; min-height: 100%; background: #0a1020; color: #dce6f3; font-family: monospace; line-height: 20px; }
+    body { padding: 12px; }
+    .shell { max-width: 1200px; margin: 0 auto; }
+    .topbar { padding: 10px 14px 20px; background: #121c30; border: 1px solid #293650; margin-bottom: 14px; }
+    .eyebrow { color: #77d7c8; font-size: 12px; margin: 0 0 4px 0; }
+    h1 { color: #f4f7fb; font-size: 20px; line-height: 20px; margin: 0; }
+    .subtitle { color: #a8b6ca; margin: 6px 0 0 0; }
+    .columns { display: flex; align-items: flex-start; gap: 16px; }
+    .article { flex: 1 1 0; min-width: 0; padding: 16px; background: #111a2b; border: 1px solid #293650; }
+    .sidebar { flex: 0 0 300px; padding: 14px; background: #142239; border: 1px solid #354967; }
+    h2 { color: #f4f7fb; font-size: 16px; line-height: 20px; margin: 0 0 10px 0; }
+    p { line-height: 20px; margin: 0 0 12px 0; }
+    .muted { color: #a8b6ca; }
+    .callout { color: #9de4d8; background: #102b32; padding: 10px 12px 20px; border: 1px solid #24535a; margin: 10px 0 14px 0; }
+    button { min-width: 96px; color: #07151c; background: #77d7c8; border: 1px solid #9ce8dc; padding: 10px 8px; font: inherit; line-height: 20px; cursor: pointer; }
+    button:focus { background: #f7ca70; border-color: #fff0bf; }
+    .fact { color: #c2d0e2; margin: 0 0 8px 0; }
+    .label { color: #77d7c8; }
+    .footer-note { color: #8293aa; margin-top: 14px; font-size: 12px; }
+    @media (max-width: 760px) {
+      .columns { display: block; }
+      .sidebar { width: 100%; margin-top: 16px; }
+    }
+  </style>
+  <script>
+    let activationCount = 0;
+    globalThis.runDemo = () => {
+      activationCount += 1;
+      document.querySelector("#message").textContent =
+        `Run ${activationCount}: JavaScript changed this paragraph with querySelector and textContent. Blitz reflowed it; CSS positions the sidebar for this viewport width.`;
+    };
+  </script>
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <p class="eyebrow">BLITZ + DENO_CORE + CROSSTERM</p>
+      <h1>HTML in a terminal</h1>
+      <p class="subtitle">A live responsive document rendered into character cells.</p>
+    </header>
+    <div class="columns">
+      <main class="article" id="article">
+        <h2>One document, two widths</h2>
+        <p class="muted">Blitz parses this HTML, applies the CSS and computes its boxes. The terminal maps them into monospace cells.</p>
+        <p id="message" class="callout">Click the button to run page JavaScript: querySelector finds this paragraph, then textContent changes it.</p>
+        <button id="run" onclick="runDemo()">Run JS</button>
+        <p class="footer-note">Resize to stack the sidebar at narrow widths.</p>
+      </main>
+      <aside class="sidebar" id="sidebar">
+        <h2>Layout inspector</h2>
+        <p class="fact"><span class="label">HTML</span> Parsed by blitz-html</p>
+        <p class="fact"><span class="label">CSS</span> Styled and laid out by Blitz</p>
+        <p class="fact"><span class="label">JS</span> Executed by deno_core / V8</p>
+        <p class="muted">Wide: beside; narrow: below.</p>
+      </aside>
+    </div>
+  </div>
+</body>
+</html>
