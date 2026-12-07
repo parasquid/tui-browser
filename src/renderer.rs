@@ -1,6 +1,7 @@
 use crate::{BoxRect, CHAR_WIDTH_PX, LINE_HEIGHT_PX, element_rect, layout_position};
 use blitz_dom::node::{ImageData, RasterImageData, SvgImageData};
 use blitz_dom::{BaseDocument, Node, NodeId};
+use blitz_traits::shell::ColorScheme;
 use crossterm::style::Color;
 use crossterm::{
     cursor::MoveTo,
@@ -667,6 +668,14 @@ pub fn render_document_at_scroll_with_cache(
         scrollbar: None,
     };
     let root_id = document.root_node().id;
+    let canvas_background = page_canvas_background(document);
+    for row in 0..screen.rows.saturating_sub(1) {
+        for col in 0..screen.content_cols {
+            if let Some(cell) = get_cell_mut(&mut screen, col, row) {
+                cell.background = canvas_background;
+            }
+        }
+    }
     let mut scroll_candidates = Vec::new();
     draw_subtree(
         document,
@@ -694,6 +703,54 @@ pub fn render_document_at_scroll_with_cache(
         element_rect(document, "button").and_then(|rect| visible_cell_rect(rect, &screen));
     draw_status(&mut screen);
     screen
+}
+
+fn page_canvas_background(document: &BaseDocument) -> Color {
+    let root_id = document.query_selector("html").ok().flatten();
+    let root_background =
+        root_id.and_then(|id| parse_color(&document.resolved_style_value(id, "background-color")));
+    if let Some(background) = root_background {
+        return background;
+    }
+
+    let body_background = document
+        .query_selector("body")
+        .ok()
+        .flatten()
+        .and_then(|id| parse_color(&document.resolved_style_value(id, "background-color")));
+    if let Some(background) = body_background {
+        return background;
+    }
+
+    let color_scheme = root_id
+        .map(|id| document.resolved_style_value(id, "color-scheme"))
+        .unwrap_or_default();
+    let supports_light = color_scheme
+        .split_whitespace()
+        .any(|value| value == "light");
+    let supports_dark = color_scheme.split_whitespace().any(|value| value == "dark");
+    // A normal root scheme does not opt the page into dark UA colors. Use the
+    // default light canvas in that case, even if the terminal viewport is dark.
+    let scheme = match (supports_light, supports_dark) {
+        (false, false) => ColorScheme::Light,
+        (true, false) => ColorScheme::Light,
+        (false, true) => ColorScheme::Dark,
+        _ => document.viewport().color_scheme,
+    };
+
+    // Match Blitz's Servo device system Canvas colors for the effective scheme.
+    match scheme {
+        ColorScheme::Light => Color::Rgb {
+            r: 255,
+            g: 255,
+            b: 255,
+        },
+        ColorScheme::Dark => Color::Rgb {
+            r: 30,
+            g: 30,
+            b: 30,
+        },
+    }
 }
 
 fn fixed_position_roots(document: &BaseDocument) -> Vec<NodeId> {
@@ -823,6 +880,13 @@ fn draw_subtree(
             if let Some(bounds) = visible_cell_rect(rect, screen) {
                 screen.clip = screen.clip.intersect(bounds);
             }
+        }
+        if tag == "body"
+            && !outside_viewport
+            && let Some(background) =
+                parse_color(&document.resolved_style_value(node_id, "background-color"))
+        {
+            paint_box_background(screen, rect, background);
         }
         if !outside_viewport
             && !matches!(
@@ -1157,13 +1221,7 @@ fn draw_box(
         (((rect.y + rect.height) / LINE_HEIGHT_PX as f32).ceil() as i32).saturating_sub(1);
     let (x, y, width, height) = pixel_rect(rect, screen);
     if let Some(background) = background {
-        for row in y..y.saturating_add(height) {
-            for col in x..x.saturating_add(width) {
-                if let Some(cell) = get_cell_mut(screen, col, row) {
-                    cell.background = background;
-                }
-            }
-        }
+        paint_box_background(screen, rect, background);
     }
 
     if width == 0 || height == 0 {
@@ -1311,6 +1369,17 @@ fn draw_box(
                 background.unwrap_or_else(|| cell_background(screen, col, row)),
                 border_clip,
             );
+        }
+    }
+}
+
+fn paint_box_background(screen: &mut Screen, rect: BoxRect, background: Color) {
+    let (x, y, width, height) = pixel_rect(rect, screen);
+    for row in y..y.saturating_add(height) {
+        for col in x..x.saturating_add(width) {
+            if let Some(cell) = get_cell_mut(screen, col, row) {
+                cell.background = background;
+            }
         }
     }
 }
@@ -3219,6 +3288,7 @@ mod tests {
     use super::*;
     use blitz_dom::DocumentConfig;
     use blitz_html::HtmlDocument;
+    use blitz_traits::shell::{ColorScheme, Viewport};
     use std::{
         fs,
         io::Cursor,
@@ -3796,6 +3866,237 @@ mod tests {
 
     fn has_raster_color(cell: &Cell, color: Color) -> bool {
         cell.symbol == '▀' && (cell.foreground == color || cell.background == color)
+    }
+
+    fn canvas_test_document(html: &str, color_scheme: ColorScheme) -> HtmlDocument {
+        let mut document = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(Viewport::new(320, 180, 1.0, color_scheme)),
+                ..DocumentConfig::default()
+            },
+        );
+        document.resolve(0.0);
+        document
+    }
+
+    #[test]
+    fn page_canvas_uses_light_ua_canvas_for_normal_scheme_with_dark_reader_viewport() {
+        let document = canvas_test_document(
+            "<!doctype html><html><body><p>BLACK</p></body></html>",
+            ColorScheme::Dark,
+        );
+        let screen = render_document(&document, 40, 10, "page");
+
+        let black_text = screen
+            .cells
+            .iter()
+            .find(|cell| cell.symbol == 'B')
+            .unwrap_or_else(|| panic!("page text is not painted:\n{}", visible_frame(&screen)));
+        assert_eq!(
+            black_text.background,
+            Color::Rgb {
+                r: 255,
+                g: 255,
+                b: 255
+            },
+            "transparent root and body backgrounds should reveal the light UA canvas"
+        );
+        assert_eq!(black_text.foreground, Color::Rgb { r: 0, g: 0, b: 0 });
+        let status = &screen.cells[9 * usize::from(screen.cols)];
+        assert_eq!(
+            status.background,
+            Color::Rgb {
+                r: 17,
+                g: 26,
+                b: 43
+            },
+            "page canvas must not change the status row"
+        );
+    }
+
+    #[test]
+    fn page_canvas_propagates_body_background_below_a_short_body() {
+        let document = canvas_test_document(
+            "<!doctype html><html><body style='background-color:#123456'>short</body></html>",
+            ColorScheme::Light,
+        );
+        let screen = render_document(&document, 40, 10, "page");
+
+        assert_eq!(
+            screen.cells[7 * usize::from(screen.cols)].background,
+            Color::Rgb {
+                r: 0x12,
+                g: 0x34,
+                b: 0x56
+            },
+            "the propagated body canvas should continue below the body's short box"
+        );
+    }
+
+    #[test]
+    fn transparent_canvas_uses_explicit_root_color_scheme() {
+        let dark_document = canvas_test_document(
+            "<!doctype html><html style='color-scheme:dark'><body>dark</body></html>",
+            ColorScheme::Light,
+        );
+        let dark_screen = render_document(&dark_document, 40, 10, "dark");
+        assert_eq!(
+            dark_screen.cells[0].background,
+            Color::Rgb {
+                r: 30,
+                g: 30,
+                b: 30
+            }
+        );
+
+        let listed_scheme_document = canvas_test_document(
+            "<!doctype html><html style='color-scheme:light dark'><body>either</body></html>",
+            ColorScheme::Dark,
+        );
+        let listed_scheme_screen = render_document(&listed_scheme_document, 40, 10, "either");
+        assert_eq!(
+            listed_scheme_screen.cells[0].background,
+            Color::Rgb {
+                r: 30,
+                g: 30,
+                b: 30
+            },
+            "a root that supports both schemes should follow the viewport preference"
+        );
+
+        let light_document = canvas_test_document(
+            "<!doctype html><html style='color-scheme:light'><body>light</body></html>",
+            ColorScheme::Dark,
+        );
+        let light_screen = render_document(&light_document, 40, 10, "light");
+        assert_eq!(
+            light_screen.cells[0].background,
+            Color::Rgb {
+                r: 255,
+                g: 255,
+                b: 255
+            },
+            "an explicit root color-scheme should select its supported UA Canvas palette"
+        );
+    }
+
+    #[test]
+    fn long_body_canvas_preserves_white_background_under_transparent_image() {
+        let fixture = FixtureDir::new();
+        let mut png = Cursor::new(Vec::new());
+        image::RgbaImage::from_fn(80, 40, |x, _| {
+            if x < 40 {
+                image::Rgba([0, 0, 0, 0])
+            } else {
+                image::Rgba([0, 0x6d, 0xa2, 255])
+            }
+        })
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+        fs::write(fixture.0.join("trail.png"), png.into_inner()).unwrap();
+        let page = fixture.0.join("index.html");
+        fs::write(
+            &page,
+            r##"<!doctype html><html><head><style>
+                body{background:white;color:#222;margin:0;font:16px/20px monospace}
+                p{margin:0}
+                img{display:block;width:80px;height:40px}
+                section{height:1100px}
+            </style></head><body>
+                <p>Trail register</p>
+                <a href="north.html"><img src="trail.png" alt="North trail"></a>
+                <section>Trail conditions</section>
+                <p>Last stop</p>
+            </body></html>"##,
+        )
+        .unwrap();
+        let document = crate::reader::load_page(&page, 40, 10).unwrap();
+        let screen = render_document(&document, 40, 10, "page");
+        let image_id = document.query_selector("img").unwrap().unwrap();
+        let image = document
+            .get_node(image_id)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .raster_image_data();
+        assert!(image.is_some(), "the local raster image should be loaded");
+
+        let title = screen
+            .cells
+            .iter()
+            .find(|cell| cell.symbol == 'T')
+            .expect("long body title is painted");
+        assert_eq!(
+            title.foreground,
+            Color::Rgb {
+                r: 34,
+                g: 34,
+                b: 34
+            }
+        );
+        assert_eq!(
+            title.background,
+            Color::Rgb {
+                r: 255,
+                g: 255,
+                b: 255
+            }
+        );
+        assert_eq!(
+            screen.cells[usize::from(screen.cols)].background,
+            Color::Rgb {
+                r: 255,
+                g: 255,
+                b: 255
+            },
+            "the transparent half of the image should retain the propagated white body backdrop"
+        );
+        assert!(
+            screen.cells[usize::from(screen.cols) + 7].background
+                != (Color::Rgb {
+                    r: 255,
+                    g: 255,
+                    b: 255
+                })
+                || screen.cells[usize::from(screen.cols) + 7].foreground
+                    != (Color::Rgb {
+                        r: 255,
+                        g: 255,
+                        b: 255
+                    })
+                || screen.cells[usize::from(screen.cols) + 7].symbol != ' ',
+            "the image's painted blue half should remain visible: {:?}",
+            screen.cells[usize::from(screen.cols) + 7]
+        );
+    }
+
+    #[test]
+    fn page_root_background_is_canvas_while_body_background_stays_box_painted() {
+        let document = canvas_test_document(
+            "<!doctype html><html style='background-color:#112233'><body style='margin:0;height:20px;background-color:#445566'>short</body></html>",
+            ColorScheme::Light,
+        );
+        let screen = render_document(&document, 40, 10, "page");
+
+        assert_eq!(
+            screen.cells[5 * usize::from(screen.cols)].background,
+            Color::Rgb {
+                r: 0x11,
+                g: 0x22,
+                b: 0x33
+            },
+            "an opaque root background should remain the canvas outside the body box"
+        );
+        assert_eq!(
+            screen.cells[0].background,
+            Color::Rgb {
+                r: 0x44,
+                g: 0x55,
+                b: 0x66
+            },
+            "the body's own background should still paint its box"
+        );
     }
 
     fn raster_caption_screen(
