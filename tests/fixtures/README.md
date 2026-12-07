@@ -6,6 +6,7 @@
 | [Sphinx theme documentation](rtd/sphinx-rtd-theme.readthedocs.io/en/stable/index.html) | A responsive sidebar and a footer with a Next link to the local [Installation page](rtd/sphinx-rtd-theme.readthedocs.io/en/stable/installing.html). |
 | [React task list](todomvc-react/index.html) | An original app with editing, completion filters, and tasks that persist across reloads. Chromium runs the app. The terminal reader currently displays its static shell. |
 | [Local chat](chat/index.html) | Two clients exchange messages over WebSocket. A scrollable message list and a Leave chat link exercise delivery and disconnect. Chromium runs the chat; the terminal reader currently displays its initial connection state. |
+| [Progressive article](progressive-loading/server.mjs) | A loopback server holds the HTML tail, stylesheet, or image independently. The Chromium test records when the page first paints and whether its early link works. |
 
 ## Opening a saved page
 
@@ -37,6 +38,16 @@ npm run serve
 ```
 
 The server listens on loopback and prints its URL. Opening that URL in two browser windows connects both clients. The Chromium acceptance test runs with `npm test` and also accepts `CHROME_BIN`.
+
+## Checking progressive loading
+
+The fixture uses the Playwright installation from the React task list. From the repository root, the following command checks a 127×39 reader’s document viewport.
+
+```sh
+PROGRESSIVE_VIEWPORT_WIDTH=1008 PROGRESSIVE_VIEWPORT_HEIGHT=760 node --test tests/fixtures/progressive-loading/test/progressive-loading.test.mjs
+```
+
+The test starts and closes its own loopback server. It prints the path to its timing observations and captures.
 
 ## Sources
 
