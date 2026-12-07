@@ -59,7 +59,15 @@ function resolveChromiumExecutable(chromium) {
 }
 
 const chromium = loadChromium();
-const viewport = { width: 1016, height: 760 };
+function viewportDimension(name, fallback) {
+  const value = Number(process.env[name] ?? fallback);
+  if (!Number.isSafeInteger(value) || value < 1) throw new Error(`${name} must be a positive integer`);
+  return value;
+}
+const viewport = {
+  width: viewportDimension('PROGRESSIVE_VIEWPORT_WIDTH', 1016),
+  height: viewportDimension('PROGRESSIVE_VIEWPORT_HEIGHT', 760),
+};
 const evidenceDir = path.resolve(process.env.PROGRESSIVE_EVIDENCE_DIR ?? path.join(os.tmpdir(), 'tui-browser-paintordering-evidence'));
 const evidence = {
   viewport,
@@ -274,6 +282,14 @@ test('fixture server starts on loopback and exposes a health response', async ()
   const response = await fetch(`${fixture.url}/health`);
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { ok: true });
+});
+
+test('uses the requested comparable viewport dimensions', () => {
+  const expected = {
+    width: Number(process.env.PROGRESSIVE_VIEWPORT_WIDTH ?? 1016),
+    height: Number(process.env.PROGRESSIVE_VIEWPORT_HEIGHT ?? 760),
+  };
+  assert.deepEqual(viewport, expected);
 });
 
 test('matching head stylesheet holds first paint while early DOM nodes exist', async () => {
