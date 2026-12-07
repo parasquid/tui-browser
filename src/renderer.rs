@@ -182,6 +182,85 @@ struct RenderStyleFlags {
     clips_overflow: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+struct SubtreePaintBounds {
+    rect: Option<BoxRect>,
+    uncertain: bool,
+}
+
+impl SubtreePaintBounds {
+    fn from_rect(rect: BoxRect) -> Self {
+        if ![rect.x, rect.y, rect.width, rect.height]
+            .into_iter()
+            .all(f32::is_finite)
+        {
+            return Self {
+                rect: None,
+                uncertain: true,
+            };
+        }
+        let right = rect.x + rect.width;
+        let bottom = rect.y + rect.height;
+        if !right.is_finite() || !bottom.is_finite() {
+            return Self {
+                rect: None,
+                uncertain: true,
+            };
+        }
+        Self {
+            rect: Some(BoxRect {
+                x: rect.x.min(right),
+                y: rect.y.min(bottom),
+                width: (right - rect.x).abs(),
+                height: (bottom - rect.y).abs(),
+            }),
+            uncertain: false,
+        }
+    }
+
+    fn include(&mut self, other: Self) {
+        self.uncertain |= other.uncertain;
+        let Some(other) = other.rect else {
+            return;
+        };
+        let Some(current) = self.rect else {
+            self.rect = Some(other);
+            return;
+        };
+        let left = current.x.min(other.x);
+        let top = current.y.min(other.y);
+        let right = (current.x + current.width).max(other.x + other.width);
+        let bottom = (current.y + current.height).max(other.y + other.height);
+        if ![left, top, right, bottom].into_iter().all(f32::is_finite) {
+            self.rect = None;
+            self.uncertain = true;
+            return;
+        }
+        self.rect = Some(BoxRect {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        });
+    }
+
+    fn is_outside_viewport(self, document: &BaseDocument, screen: &Screen) -> bool {
+        if self.uncertain {
+            return false;
+        }
+        let Some(rect) = self.rect else {
+            return true;
+        };
+        let scroll = document.viewport_scroll();
+        let x = rect.x - scroll.x as f32;
+        let y = rect.y - screen.page_scroll_y as f32;
+        x + rect.width <= 0.0
+            || y + rect.height <= 0.0
+            || x >= f32::from(screen.cols) * CHAR_WIDTH_PX as f32
+            || y >= f32::from(screen.rows.saturating_sub(1)) * LINE_HEIGHT_PX as f32
+    }
+}
+
 #[derive(Clone, Copy)]
 struct InlineFlowCursor {
     row: isize,
@@ -208,6 +287,11 @@ pub struct RenderCache {
     svg_images: HashMap<NodeId, CachedSvgRaster>,
     svg_image_lru: VecDeque<NodeId>,
     svg_image_pixels: usize,
+    subtree_paint_bounds: HashMap<NodeId, SubtreePaintBounds>,
+    #[cfg(test)]
+    test_traversal_visits: usize,
+    #[cfg(test)]
+    test_force_unculled_traversal: bool,
 }
 
 const MAX_SVG_SURFACE_DIMENSION: u32 = 4096;
@@ -275,6 +359,11 @@ impl Default for RenderCache {
             svg_images: HashMap::new(),
             svg_image_lru: VecDeque::new(),
             svg_image_pixels: 0,
+            subtree_paint_bounds: HashMap::new(),
+            #[cfg(test)]
+            test_traversal_visits: 0,
+            #[cfg(test)]
+            test_force_unculled_traversal: false,
         }
     }
 }
@@ -300,11 +389,13 @@ impl RenderCache {
         self.svg_images.clear();
         self.svg_image_lru.clear();
         self.svg_image_pixels = 0;
+        self.subtree_paint_bounds.clear();
         self.key = Some(key);
     }
 
     pub fn invalidate_positions(&mut self) {
         self.positions.clear();
+        self.subtree_paint_bounds.clear();
     }
 
     pub fn note_scroll(&mut self, document: &BaseDocument) {
@@ -539,6 +630,10 @@ pub fn render_document_at_scroll_with_cache(
     cache: &mut RenderCache,
 ) -> Screen {
     cache.prepare(document);
+    #[cfg(test)]
+    {
+        cache.test_traversal_visits = 0;
+    }
     let scale = document.viewport().scale() as f64;
     let content_cols =
         ((f64::from(document.viewport().window_size.0) / scale / f64::from(CHAR_WIDTH_PX)).floor()
@@ -624,19 +719,35 @@ fn draw_subtree(
     fixed_ancestor: bool,
     cache: &mut RenderCache,
     scroll_candidates: &mut Vec<ScrollCandidate>,
-) {
+) -> SubtreePaintBounds {
+    #[cfg(test)]
+    {
+        cache.test_traversal_visits += 1;
+    }
     let Some(node) = document.get_node(node_id) else {
-        return;
+        return SubtreePaintBounds::default();
     };
+    let is_fixed = fixed_ancestor || cache.is_fixed_root(node_id);
+    if skip_fixed && is_fixed {
+        return SubtreePaintBounds::default();
+    }
+    #[cfg(test)]
+    let force_unculled = cache.test_force_unculled_traversal;
+    #[cfg(not(test))]
+    let force_unculled = false;
+    if skip_fixed
+        && !force_unculled
+        && let Some(bounds) = cache.subtree_paint_bounds.get(&node_id).copied()
+        && bounds.is_outside_viewport(document, screen)
+    {
+        return bounds;
+    }
     if let Some(element) = node.element_data() {
-        let is_fixed = fixed_ancestor || cache.is_fixed_root(node_id);
-        if skip_fixed && is_fixed {
-            return;
-        }
         if node.try_layout_data().is_none() {
+            let mut bounds = SubtreePaintBounds::default();
             let children = node.children.iter().copied().collect::<Vec<_>>();
             for child in children {
-                draw_subtree(
+                bounds.include(draw_subtree(
                     document,
                     child,
                     screen,
@@ -644,15 +755,31 @@ fn draw_subtree(
                     is_fixed,
                     cache,
                     scroll_candidates,
-                );
+                ));
             }
-            return;
+            cache.subtree_paint_bounds.insert(node_id, bounds);
+            return bounds;
         }
         let style = cache.style_flags(document, node_id);
         if style.hidden {
-            return;
+            let bounds = SubtreePaintBounds::default();
+            cache.subtree_paint_bounds.insert(node_id, bounds);
+            return bounds;
         }
         let tag = element.name.local.as_ref();
+        let raster_image = element.raster_image_data();
+        let is_inline_span = matches!(style.display, DisplayMode::Inline | DisplayMode::InlineFlow);
+        let renderable_tag = !matches!(
+            tag,
+            "html" | "head" | "body" | "script" | "style" | "meta" | "title"
+        );
+        let uses_fallback_text = if renderable_tag && tag == "button" {
+            inline_text(document, node).is_some()
+        } else if renderable_tag && !is_inline_span && element.inline_layout_data.is_none() {
+            inline_text(document, node).is_some()
+        } else {
+            false
+        };
         let rect = node_rect(document, node, screen, is_fixed, cache);
         if let Some(score) = scroll_candidate_score(document, node, rect) {
             scroll_candidates.push(ScrollCandidate { id: node_id, score });
@@ -663,11 +790,26 @@ fn draw_subtree(
             || rect.y + rect.height <= 0.0
             || rect.x >= viewport_width
             || rect.y >= viewport_height;
+        let paint_rect = if tag == "img" {
+            raster_destination_rect(rect)
+        } else {
+            rect
+        };
+        let mut bounds = SubtreePaintBounds::from_rect(document_space_rect(document, node, cache));
+        if paint_rect != rect {
+            bounds.include(SubtreePaintBounds::from_rect(BoxRect {
+                x: paint_rect.x + document.viewport_scroll().x as f32,
+                y: paint_rect.y + screen.page_scroll_y as f32,
+                ..paint_rect
+            }));
+        }
         if outside_viewport && style.clips_overflow && !matches!(tag, "html" | "body") {
-            return;
+            cache.subtree_paint_bounds.insert(node_id, bounds);
+            return bounds;
         }
         let old_clip = screen.clip;
-        if !matches!(tag, "html" | "body") && style.clips_overflow {
+        let clips_children = !matches!(tag, "html" | "body") && style.clips_overflow;
+        if clips_children {
             if let Some(bounds) = visible_cell_rect(rect, screen) {
                 screen.clip = screen.clip.intersect(bounds);
             }
@@ -680,26 +822,18 @@ fn draw_subtree(
         {
             let border_clip =
                 collapsed_table_border_clip(document, node_id, screen, is_fixed, cache);
-            let raster_image = element.raster_image_data().cloned().or_else(|| {
-                if tag != "img" {
-                    return None;
-                }
-                let Some(ImageData::Svg(svg)) = element.image_data() else {
-                    return None;
-                };
-                let source = element
-                    .attr(blitz_dom::local_name!("src"))
-                    .unwrap_or_default();
-                cache.svg_raster(node_id, source, svg, rect)
-            });
-            let paint_rect = if tag == "img" {
-                raster_destination_rect(rect)
-            } else {
-                rect
-            };
             draw_box(document, node_id, paint_rect, screen, border_clip);
             if tag == "img" {
-                draw_image(node, rect, paint_rect, raster_image.as_ref(), screen);
+                let paint_raster = raster_image.cloned().or_else(|| {
+                    let Some(ImageData::Svg(svg)) = element.image_data() else {
+                        return None;
+                    };
+                    let source = element
+                        .attr(blitz_dom::local_name!("src"))
+                        .unwrap_or_default();
+                    cache.svg_raster(node_id, source, svg, rect)
+                });
+                draw_image(node, rect, paint_rect, paint_raster.as_ref(), screen);
                 let image_link = nearest_link_ancestor(document, node_id);
                 set_link_in_rect(screen, paint_rect, image_link);
             } else {
@@ -718,9 +852,13 @@ fn draw_subtree(
                 }
             }
         }
+        if (tag == "img" && raster_image.is_none()) || uses_fallback_text {
+            bounds.uncertain = true;
+        }
         let children = node.children.iter().copied().collect::<Vec<_>>();
+        let mut children_bounds = SubtreePaintBounds::default();
         for child in children {
-            draw_subtree(
+            children_bounds.include(draw_subtree(
                 document,
                 child,
                 screen,
@@ -728,14 +866,19 @@ fn draw_subtree(
                 is_fixed,
                 cache,
                 scroll_candidates,
-            );
+            ));
+        }
+        if !clips_children {
+            bounds.include(children_bounds);
         }
         screen.clip = old_clip;
-        return;
+        cache.subtree_paint_bounds.insert(node_id, bounds);
+        return bounds;
     }
+    let mut bounds = SubtreePaintBounds::default();
     let children = node.children.iter().copied().collect::<Vec<_>>();
     for child in children {
-        draw_subtree(
+        bounds.include(draw_subtree(
             document,
             child,
             screen,
@@ -743,7 +886,20 @@ fn draw_subtree(
             fixed_ancestor,
             cache,
             scroll_candidates,
-        );
+        ));
+    }
+    cache.subtree_paint_bounds.insert(node_id, bounds);
+    bounds
+}
+
+fn document_space_rect(document: &BaseDocument, node: &Node, cache: &mut RenderCache) -> BoxRect {
+    let (x, y) = cache.layout_position(document, node.id).unwrap_or_default();
+    let size = node.final_layout().size;
+    BoxRect {
+        x,
+        y,
+        width: size.width,
+        height: size.height,
     }
 }
 
@@ -2666,6 +2822,7 @@ mod tests {
         path::PathBuf,
         sync::Arc,
         sync::atomic::{AtomicU64, Ordering},
+        time::Instant,
     };
 
     static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
@@ -2774,6 +2931,455 @@ mod tests {
             .iter()
             .filter(|cell| cell.link == Some(link))
             .count()
+    }
+
+    fn assert_same_cell_frame(actual: &Screen, expected: &Screen) {
+        assert_eq!(actual.cols, expected.cols);
+        assert_eq!(actual.rows, expected.rows);
+        assert_eq!(actual.content_cols, expected.content_cols);
+        assert_eq!(actual.scroll_target, expected.scroll_target);
+        assert_eq!(actual.button, expected.button);
+        assert_eq!(actual.cells.len(), expected.cells.len());
+        for (index, (actual, expected)) in actual.cells.iter().zip(&expected.cells).enumerate() {
+            assert_eq!(actual.symbol, expected.symbol, "cell {index} symbol");
+            assert_eq!(
+                actual.foreground, expected.foreground,
+                "cell {index} foreground"
+            );
+            assert_eq!(
+                actual.background, expected.background,
+                "cell {index} background"
+            );
+            assert_eq!(
+                actual.border_directions, expected.border_directions,
+                "cell {index} border"
+            );
+            assert_eq!(
+                actual.continuation, expected.continuation,
+                "cell {index} continuation"
+            );
+            assert_eq!(actual.link, expected.link, "cell {index} link");
+        }
+    }
+
+    fn long_culling_fixture() -> String {
+        let rows = (0..240)
+            .map(|index| format!("<p><a href=\"#row-{index}\">Row {index} content</a></p>"))
+            .collect::<String>();
+        let nested = (0..12)
+            .map(|index| format!("<p><a href=\"#nested-{index}\">Nested {index}</a></p>"))
+            .collect::<String>();
+        let (before_nested, after_nested) =
+            rows.split_at(rows.find("<p><a href=\"#row-25\">").unwrap());
+        format!(
+            r##"<!doctype html><html><head><style>
+                html,body{{margin:0}}
+                p{{height:20px;margin:0;font:16px/20px monospace}}
+                #escape-parent,#clip-parent{{position:relative;width:288px;height:4px}}
+                #escape-parent{{overflow:visible}}
+                #clip-parent{{overflow:hidden}}
+                #escape-link,#clip-link{{position:absolute;left:120px;top:160px}}
+                #fixed{{position:fixed;left:0;top:40px}}
+                #nested{{height:150px;overflow-y:auto}}
+            </style></head><body>
+                <div id="escape-parent"><a id="escape-link" href="#escape">ESCAPED</a></div>
+                <div id="clip-parent"><a id="clip-link" href="#clip">CLIPPED</a></div>
+                <a id="fixed" href="#fixed">FIXED</a>
+                {before_nested}
+                <div id="nested">{nested}</div>
+                {after_nested}
+            </body></html>"##
+        )
+    }
+
+    #[test]
+    fn cached_subtree_culling_matches_full_traversal_across_scroll_states() {
+        let html = long_culling_fixture();
+        let mut document = HtmlDocument::from_html(
+            &html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_terminal(36, 10)),
+                ..DocumentConfig::default()
+            },
+        );
+        document.resolve(0.0);
+        let escape_link = document.query_selector("#escape-link").unwrap().unwrap();
+        let clip_link = document.query_selector("#clip-link").unwrap().unwrap();
+        let fixed_link = document.query_selector("#fixed").unwrap().unwrap();
+        let nested = document.query_selector("#nested").unwrap().unwrap();
+        let nested_link = document.query_selector("#nested a").unwrap().unwrap();
+
+        let mut cached_cache = RenderCache::default();
+        let mut warmed_visits = None;
+        for offset in [0.0, 160.0, 500.0, 900.0, 1_600.0] {
+            let cached = render_document_at_scroll_with_cache(
+                &document,
+                36,
+                10,
+                "culling",
+                offset,
+                &mut cached_cache,
+            );
+            let cached_visits = cached_cache.test_traversal_visits;
+            let mut full_cache = RenderCache::default();
+            full_cache.test_force_unculled_traversal = true;
+            let full = render_document_at_scroll_with_cache(
+                &document,
+                36,
+                10,
+                "culling",
+                offset,
+                &mut full_cache,
+            );
+            assert_same_cell_frame(&cached, &full);
+            if offset == 160.0 {
+                assert!(cached.row_text(0).contains("ESCAPED"));
+                assert_eq!(cached.link_at(15, 0), Some(escape_link));
+                assert!(!(0..9).any(|row| cached.row_text(row).contains("CLIPPED")));
+                assert!(cached.row_text(2).contains("FIXED"));
+                assert_eq!(cached.link_at(0, 2), Some(fixed_link));
+                assert!(
+                    !(0..9)
+                        .any(|row| (0..36).any(|col| cached.link_at(col, row) == Some(clip_link)))
+                );
+            }
+            if offset == 500.0 {
+                assert_eq!(cached.scroll_target(), Some(nested));
+                let nested_row = (0..9)
+                    .find(|row| cached.row_text(*row).contains("Nested 0"))
+                    .expect("nested scroller text is visible");
+                assert_eq!(cached.link_at(0, nested_row), Some(nested_link));
+            }
+            eprintln!(
+                "offset={offset:.0}px visits: cached={} uncullled={}",
+                cached_visits, full_cache.test_traversal_visits
+            );
+            if offset == 160.0 {
+                warmed_visits = Some((cached_visits, full_cache.test_traversal_visits));
+            }
+        }
+
+        let (cached_visits, full_visits) = warmed_visits.unwrap();
+        assert!(
+            cached_visits < full_visits,
+            "expected warmed culling to reduce node visits: cached={cached_visits}, full={full_visits}"
+        );
+
+        document.scroll_node_by(nested, 0.0, 40.0);
+        cached_cache.invalidate_positions();
+        cached_cache.note_scroll(&document);
+        let cached_after_nested_scroll = render_document_at_scroll_with_cache(
+            &document,
+            36,
+            10,
+            "culling",
+            500.0,
+            &mut cached_cache,
+        );
+        let invalidated_visits = cached_cache.test_traversal_visits;
+        let mut full_cache = RenderCache::default();
+        full_cache.test_force_unculled_traversal = true;
+        let full_after_nested_scroll = render_document_at_scroll_with_cache(
+            &document,
+            36,
+            10,
+            "culling",
+            500.0,
+            &mut full_cache,
+        );
+        assert_same_cell_frame(&cached_after_nested_scroll, &full_after_nested_scroll);
+        eprintln!(
+            "nested scroll rebuild visits: cached={} uncullled={}",
+            invalidated_visits, full_cache.test_traversal_visits
+        );
+        let cached_after_nested_scroll = render_document_at_scroll_with_cache(
+            &document,
+            36,
+            10,
+            "culling",
+            520.0,
+            &mut cached_cache,
+        );
+        let mut full_cache = RenderCache::default();
+        full_cache.test_force_unculled_traversal = true;
+        let full_after_nested_scroll = render_document_at_scroll_with_cache(
+            &document,
+            36,
+            10,
+            "culling",
+            520.0,
+            &mut full_cache,
+        );
+        assert_same_cell_frame(&cached_after_nested_scroll, &full_after_nested_scroll);
+        assert!(
+            cached_cache.test_traversal_visits < full_cache.test_traversal_visits,
+            "nested-scroll cache rebuild should restore culling on the next warm frame"
+        );
+        eprintln!(
+            "nested scroll warmed visits: cached={} uncullled={}",
+            cached_cache.test_traversal_visits, full_cache.test_traversal_visits
+        );
+
+        for scale in [1.0, 2.0] {
+            let cols = 40;
+            let rows = 10;
+            let viewport = if scale == 1.0 {
+                crate::viewport_for_terminal(cols, rows)
+            } else {
+                blitz_traits::shell::Viewport::new(
+                    u32::from(cols) * CHAR_WIDTH_PX,
+                    u32::from(rows.saturating_sub(1)) * LINE_HEIGHT_PX,
+                    scale,
+                    blitz_traits::shell::ColorScheme::Dark,
+                )
+            };
+            document.set_viewport(viewport);
+            document.resolve(0.0);
+
+            let cold_after_viewport_change = render_document_at_scroll_with_cache(
+                &document,
+                cols,
+                rows,
+                "culling",
+                500.0,
+                &mut cached_cache,
+            );
+            let cold_visits = cached_cache.test_traversal_visits;
+            let mut full_cache = RenderCache::default();
+            full_cache.test_force_unculled_traversal = true;
+            let full_after_viewport_change = render_document_at_scroll_with_cache(
+                &document,
+                cols,
+                rows,
+                "culling",
+                500.0,
+                &mut full_cache,
+            );
+            assert_same_cell_frame(&cold_after_viewport_change, &full_after_viewport_change);
+            assert_eq!(
+                cold_visits, full_cache.test_traversal_visits,
+                "viewport and scale changes must rebuild cached bounds"
+            );
+            eprintln!(
+                "viewport scale={scale} rebuild visits: cached={cold_visits} uncullled={}",
+                full_cache.test_traversal_visits
+            );
+
+            let warm_after_viewport_change = render_document_at_scroll_with_cache(
+                &document,
+                cols,
+                rows,
+                "culling",
+                540.0,
+                &mut cached_cache,
+            );
+            let warm_visits = cached_cache.test_traversal_visits;
+            let mut full_cache = RenderCache::default();
+            full_cache.test_force_unculled_traversal = true;
+            let full_after_viewport_change = render_document_at_scroll_with_cache(
+                &document,
+                cols,
+                rows,
+                "culling",
+                540.0,
+                &mut full_cache,
+            );
+            assert_same_cell_frame(&warm_after_viewport_change, &full_after_viewport_change);
+            assert!(
+                warm_visits < full_cache.test_traversal_visits,
+                "culling should resume after a viewport/scale rebuild"
+            );
+        }
+
+        let nested = document.query_selector("#nested").unwrap().unwrap();
+        document.set_style_property(nested, "height", "80px");
+        document.resolve(0.0);
+        let after_geometry_change = render_document_at_scroll_with_cache(
+            &document,
+            40,
+            10,
+            "culling",
+            500.0,
+            &mut cached_cache,
+        );
+        let geometry_visits = cached_cache.test_traversal_visits;
+        let mut full_cache = RenderCache::default();
+        full_cache.test_force_unculled_traversal = true;
+        let full_after_geometry_change = render_document_at_scroll_with_cache(
+            &document,
+            40,
+            10,
+            "culling",
+            500.0,
+            &mut full_cache,
+        );
+        assert_same_cell_frame(&after_geometry_change, &full_after_geometry_change);
+        assert_eq!(
+            geometry_visits, full_cache.test_traversal_visits,
+            "geometry changes must rebuild cached subtree bounds"
+        );
+
+        let replacement_html = long_culling_fixture();
+        let mut replacement = HtmlDocument::from_html(
+            &replacement_html,
+            DocumentConfig {
+                viewport: Some(document.get_viewport()),
+                ..DocumentConfig::default()
+            },
+        );
+        replacement.resolve(0.0);
+        let after_document_change = render_document_at_scroll_with_cache(
+            &replacement,
+            40,
+            10,
+            "culling",
+            500.0,
+            &mut cached_cache,
+        );
+        let document_visits = cached_cache.test_traversal_visits;
+        let mut full_cache = RenderCache::default();
+        full_cache.test_force_unculled_traversal = true;
+        let full_after_document_change = render_document_at_scroll_with_cache(
+            &replacement,
+            40,
+            10,
+            "culling",
+            500.0,
+            &mut full_cache,
+        );
+        assert_same_cell_frame(&after_document_change, &full_after_document_change);
+        assert_eq!(
+            document_visits, full_cache.test_traversal_visits,
+            "document replacement must rebuild cached subtree bounds"
+        );
+    }
+
+    fn benchmark_saved_document(label: &str, relative_path: &str, cols: u16, rows: u16) {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative_path);
+        let mut document = crate::reader::load_page(&path, cols, rows).unwrap();
+        let node_count = document.tree().iter().count();
+        let root_id = document.root_element().id;
+        let root_height = document
+            .get_node(root_id)
+            .map(|root| root.scroll_height())
+            .unwrap_or_default();
+        let body_height = document
+            .query_selector("body")
+            .ok()
+            .flatten()
+            .and_then(|body_id| document.get_node(body_id))
+            .map(|body| body.scroll_height())
+            .unwrap_or_default();
+        let document_height = f64::from(root_height.max(body_height));
+        let viewport_height =
+            f64::from(document.viewport().window_size.1) / document.viewport().scale() as f64;
+        let scroll_range = (document_height - viewport_height).max(0.0);
+
+        let mut cache = RenderCache::default();
+        let cold_started = Instant::now();
+        let _cold =
+            render_document_at_scroll_with_cache(&document, cols, rows, label, 0.0, &mut cache);
+        let cold_elapsed = cold_started.elapsed();
+        let cold_visits = cache.test_traversal_visits;
+
+        let mut full_cold_cache = RenderCache::default();
+        full_cold_cache.test_force_unculled_traversal = true;
+        let full_cold_started = Instant::now();
+        let full_cold = render_document_at_scroll_with_cache(
+            &document,
+            cols,
+            rows,
+            label,
+            0.0,
+            &mut full_cold_cache,
+        );
+        let full_cold_elapsed = full_cold_started.elapsed();
+        assert_same_cell_frame(&_cold, &full_cold);
+
+        let page_down_offset = (scroll_range * 0.55).max(0.0);
+        let warm_started = Instant::now();
+        let warm = render_document_at_scroll_with_cache(
+            &document,
+            cols,
+            rows,
+            label,
+            page_down_offset,
+            &mut cache,
+        );
+        let warm_elapsed = warm_started.elapsed();
+        let warm_visits = cache.test_traversal_visits;
+
+        let mut full_cache = RenderCache::default();
+        full_cache.test_force_unculled_traversal = true;
+        let full_started = Instant::now();
+        let full = render_document_at_scroll_with_cache(
+            &document,
+            cols,
+            rows,
+            label,
+            page_down_offset,
+            &mut full_cache,
+        );
+        let full_elapsed = full_started.elapsed();
+        assert_same_cell_frame(&warm, &full);
+        assert!(
+            warm_visits < full_cache.test_traversal_visits,
+            "saved {label} document should cull offscreen descendants"
+        );
+
+        let resize_cols = cols.saturating_add(20);
+        let resize_rows = rows.saturating_add(6);
+        let resize_layout_started = Instant::now();
+        document.set_viewport(crate::viewport_for_reader_terminal(
+            resize_cols,
+            resize_rows,
+        ));
+        document.resolve(0.0);
+        let resize_layout_elapsed = resize_layout_started.elapsed();
+        let resize_started = Instant::now();
+        let resized = render_document_at_scroll_with_cache(
+            &document,
+            resize_cols,
+            resize_rows,
+            label,
+            0.0,
+            &mut cache,
+        );
+        let resize_elapsed = resize_started.elapsed();
+        let resize_visits = cache.test_traversal_visits;
+        let mut full_resize_cache = RenderCache::default();
+        full_resize_cache.test_force_unculled_traversal = true;
+        let full_resized = render_document_at_scroll_with_cache(
+            &document,
+            resize_cols,
+            resize_rows,
+            label,
+            0.0,
+            &mut full_resize_cache,
+        );
+        assert_same_cell_frame(&resized, &full_resized);
+        assert_eq!(resize_visits, full_resize_cache.test_traversal_visits);
+
+        eprintln!(
+            "{label}: nodes={node_count}; page-down={page_down_offset:.0}px; visits cold={cold_visits}, full-cold={}; warm={warm_visits}, full={}; time cold={cold_elapsed:?}, full-cold={full_cold_elapsed:?}, warm={warm_elapsed:?}, full={full_elapsed:?}; resize layout={resize_layout_elapsed:?}, resize render/rebuild={resize_elapsed:?}, visits={resize_visits}",
+            full_cold_cache.test_traversal_visits, full_cache.test_traversal_visits,
+        );
+    }
+
+    #[test]
+    fn saved_documents_measure_cold_warm_resize_rendering_with_full_frame_parity() {
+        benchmark_saved_document(
+            "Philippines",
+            "tests/fixtures/wikipedia/en.wikipedia.org/wiki/Philippines.html",
+            127,
+            39,
+        );
+        benchmark_saved_document(
+            "Read the Docs",
+            "tests/fixtures/rtd/sphinx-rtd-theme.readthedocs.io/en/stable/index.html",
+            80,
+            25,
+        );
     }
 
     fn linked_row(screen: &Screen, link: NodeId) -> Option<u16> {
