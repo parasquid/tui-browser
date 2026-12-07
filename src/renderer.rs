@@ -93,12 +93,75 @@ impl CellRect {
 pub struct Screen {
     cols: u16,
     rows: u16,
+    content_cols: u16,
     cells: Vec<Cell>,
     button: Option<CellRect>,
     scroll_target: Option<NodeId>,
     status: String,
     clip: CellRect,
     page_scroll_y: f64,
+    scrollbar: Option<ScrollbarGeometry>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollbarGeometry {
+    pub column: u16,
+    pub track_height: u16,
+    pub thumb_top: u16,
+    pub thumb_height: u16,
+    pub range: f64,
+    pub viewport_height: f64,
+}
+
+impl ScrollbarGeometry {
+    pub fn new(
+        column: u16,
+        track_height: u16,
+        viewport_height: f64,
+        range: f64,
+        scroll_y: f64,
+    ) -> Option<Self> {
+        if track_height == 0 || viewport_height <= 0.0 || range <= 0.0 {
+            return None;
+        }
+        let thumb_height = ((f64::from(track_height) * viewport_height / (viewport_height + range))
+            .round() as u16)
+            .clamp(1, track_height);
+        let thumb_travel = track_height.saturating_sub(thumb_height);
+        let thumb_top =
+            (f64::from(thumb_travel) * (scroll_y / range).clamp(0.0, 1.0)).round() as u16;
+        Some(Self {
+            column,
+            track_height,
+            thumb_top,
+            thumb_height,
+            range,
+            viewport_height,
+        })
+    }
+
+    pub fn thumb_contains(self, row: u16) -> bool {
+        row >= self.thumb_top && row < self.thumb_top.saturating_add(self.thumb_height)
+    }
+
+    pub fn track_click_scroll(self, row: u16, scroll_y: f64) -> f64 {
+        if row < self.thumb_top {
+            (scroll_y - self.viewport_height).clamp(0.0, self.range)
+        } else if row >= self.thumb_top.saturating_add(self.thumb_height) {
+            (scroll_y + self.viewport_height).clamp(0.0, self.range)
+        } else {
+            scroll_y.clamp(0.0, self.range)
+        }
+    }
+
+    pub fn drag_scroll(self, row: u16, pointer_offset: u16) -> f64 {
+        let thumb_travel = self.track_height.saturating_sub(self.thumb_height);
+        if thumb_travel == 0 {
+            return 0.0;
+        }
+        let thumb_top = row.saturating_sub(pointer_offset).min(thumb_travel);
+        self.range * f64::from(thumb_top) / f64::from(thumb_travel)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,7 +318,10 @@ impl RenderCache {
         let location = node.final_layout().location;
         let mut x = location.x;
         let mut y = location.y;
-        if let Some(parent_id) = node.layout_parent.get() {
+        // Out-of-flow boxes are laid out relative to their containing block,
+        // which can differ from their DOM/layout parent. Following
+        // `layout_parent` here double-adds static ancestors for absolute boxes.
+        if let Some(parent_id) = node.containing_block() {
             let parent_position = self.layout_position(document, parent_id)?;
             let parent = document.get_node(parent_id)?;
             if parent.try_layout_data().is_some() {
@@ -285,12 +351,56 @@ impl Screen {
     }
 
     pub fn link_at(&self, col: u16, row: u16) -> Option<NodeId> {
-        if col >= self.cols || row >= self.rows.saturating_sub(1) {
+        if col >= self.content_cols || row >= self.rows.saturating_sub(1) {
             return None;
         }
         self.cells
             .get(usize::from(row) * usize::from(self.cols) + usize::from(col))
             .and_then(|cell| cell.link)
+    }
+
+    pub fn configure_scrollbar(&mut self, range: f64, viewport_height: f64) {
+        self.scrollbar = ScrollbarGeometry::new(
+            self.content_cols,
+            self.rows.saturating_sub(1),
+            viewport_height,
+            range,
+            self.page_scroll_y,
+        )
+        .filter(|_| self.content_cols < self.cols);
+        let Some(geometry) = self.scrollbar else {
+            return;
+        };
+        for row in 0..geometry.track_height {
+            set_bar_cell(
+                self,
+                geometry.column,
+                row,
+                '│',
+                Color::Rgb {
+                    r: 67,
+                    g: 82,
+                    b: 102,
+                },
+            );
+        }
+        for row in geometry.thumb_top..geometry.thumb_top + geometry.thumb_height {
+            set_bar_cell(
+                self,
+                geometry.column,
+                row,
+                '█',
+                Color::Rgb {
+                    r: 119,
+                    g: 215,
+                    b: 200,
+                },
+            );
+        }
+    }
+
+    pub fn scrollbar_geometry(&self) -> Option<ScrollbarGeometry> {
+        self.scrollbar
     }
 
     pub fn row_text(&self, row: u16) -> String {
@@ -334,9 +444,15 @@ pub fn render_document_at_scroll_with_cache(
     cache: &mut RenderCache,
 ) -> Screen {
     cache.prepare(document);
+    let scale = document.viewport().scale() as f64;
+    let content_cols =
+        ((f64::from(document.viewport().window_size.0) / scale / f64::from(CHAR_WIDTH_PX)).floor()
+            as u16)
+            .min(cols);
     let mut screen = Screen {
         cols,
         rows,
+        content_cols,
         cells: vec![Cell::default(); usize::from(cols) * usize::from(rows)],
         button: None,
         scroll_target: None,
@@ -345,9 +461,10 @@ pub fn render_document_at_scroll_with_cache(
         clip: CellRect {
             x: 0,
             y: 0,
-            width: cols,
+            width: content_cols,
             height: rows.saturating_sub(1),
         },
+        scrollbar: None,
     };
     let root_id = document.root_node().id;
     let mut scroll_candidates = Vec::new();
@@ -2000,9 +2117,9 @@ fn pixel_rect(rect: BoxRect, screen: &Screen) -> (u16, u16, u16, u16) {
     let top = (rect.y / LINE_HEIGHT_PX as f32).floor() as i32;
     let right = ((rect.x + rect.width) / CHAR_WIDTH_PX as f32).ceil() as i32;
     let bottom = ((rect.y + rect.height) / LINE_HEIGHT_PX as f32).ceil() as i32;
-    let left = left.clamp(0, i32::from(screen.cols));
+    let left = left.clamp(0, i32::from(screen.content_cols));
     let top = top.clamp(0, i32::from(screen.rows.saturating_sub(1)));
-    let right = right.clamp(0, i32::from(screen.cols));
+    let right = right.clamp(0, i32::from(screen.content_cols));
     let bottom = bottom.clamp(0, i32::from(screen.rows.saturating_sub(1)));
     if right <= left || bottom <= top {
         return (left as u16, top as u16, 0, 0);
@@ -2038,6 +2155,25 @@ fn set_symbol(
         cell.border_directions = border_directions(symbol).unwrap_or(0);
         cell.foreground = foreground;
         cell.background = background;
+    }
+}
+
+fn set_bar_cell(screen: &mut Screen, col: u16, row: u16, symbol: char, foreground: Color) {
+    let index = usize::from(row) * usize::from(screen.cols) + usize::from(col);
+    if col < screen.cols
+        && row < screen.rows.saturating_sub(1)
+        && let Some(cell) = screen.cells.get_mut(index)
+    {
+        cell.symbol = symbol;
+        cell.border_directions = 0;
+        cell.foreground = foreground;
+        cell.background = Color::Rgb {
+            r: 10,
+            g: 16,
+            b: 32,
+        };
+        cell.continuation = false;
+        cell.link = None;
     }
 }
 
@@ -2266,6 +2402,60 @@ mod tests {
 
     static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
+    #[test]
+    fn scrollbar_geometry_clamps_track_clicks_and_preserves_drag_offset() {
+        let geometry = ScrollbarGeometry::new(79, 32, 900.0, 900.0, 450.0).unwrap();
+        assert_eq!(geometry.thumb_height, 16);
+        assert_eq!(geometry.thumb_top, 8);
+        assert_eq!(geometry.track_click_scroll(0, 450.0), 0.0);
+        assert_eq!(geometry.track_click_scroll(31, 450.0), 900.0);
+        assert_eq!(geometry.drag_scroll(31, 3), 900.0);
+        assert_eq!(geometry.drag_scroll(0, 3), 0.0);
+        assert!(ScrollbarGeometry::new(79, 32, 900.0, 0.0, 0.0).is_none());
+    }
+
+    #[test]
+    fn scrollbar_uses_reserved_gutter_and_preserves_right_edge_link_hits() {
+        let html = r##"<!doctype html><html><head><style>
+            html,body{margin:0} body{width:632px}
+            a{display:block;width:8px;margin-left:624px}
+        </style></head><body><a href="#edge">X</a><div style="height:1200px"></div></body></html>"##;
+        let mut document = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_reader_terminal(80, 25)),
+                ..DocumentConfig::default()
+            },
+        );
+        document.resolve(0.0);
+        let link = document.query_selector("a").unwrap().unwrap();
+        let mut screen = render_document_at_scroll(&document, 80, 25, "page", 0.0);
+        screen.configure_scrollbar(1200.0, 480.0);
+        assert_eq!(screen.content_cols, 79);
+        assert_eq!(screen.link_at(78, 0), Some(link));
+        assert_eq!(screen.link_at(79, 0), None);
+        assert_eq!(screen.cells[79].symbol, '█');
+        assert_eq!(screen.scrollbar_geometry().unwrap().track_height, 24);
+        assert!(
+            screen.row_text(24).contains("page"),
+            "status row: {:?}",
+            screen.row_text(24)
+        );
+
+        let mut short = HtmlDocument::from_html(
+            "<html><body>short</body></html>",
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_reader_terminal(80, 25)),
+                ..DocumentConfig::default()
+            },
+        );
+        short.resolve(0.0);
+        let mut screen = render_document_at_scroll(&short, 80, 25, "short", 0.0);
+        screen.configure_scrollbar(0.0, 480.0);
+        assert!(screen.scrollbar_geometry().is_none());
+        assert_eq!(screen.content_cols, 79);
+    }
+
     struct FixtureDir(PathBuf);
 
     impl FixtureDir {
@@ -2288,6 +2478,7 @@ mod tests {
         let mut screen = Screen {
             cols: 1,
             rows: 2,
+            content_cols: 1,
             cells: vec![Cell {
                 background,
                 ..Cell::default()
@@ -2302,6 +2493,7 @@ mod tests {
                 height: 1,
             },
             page_scroll_y: 0.0,
+            scrollbar: None,
         };
         draw_raster_image(
             BoxRect {
@@ -2783,6 +2975,7 @@ mod tests {
         let mut screen = Screen {
             cols: 3,
             rows: 4,
+            content_cols: 3,
             cells: vec![Cell::default(); 12],
             button: None,
             scroll_target: None,
@@ -2794,6 +2987,7 @@ mod tests {
                 height: 3,
             },
             page_scroll_y: 0.0,
+            scrollbar: None,
         };
         let index = usize::from(screen.cols) + 2;
         screen.cells[index].symbol = '│';

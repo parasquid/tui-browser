@@ -98,6 +98,7 @@ fn main() -> anyhow::Result<()> {
     let mut rendered_generation = None;
     let mut last_screen = None;
     let mut page_scroll_y: Option<f64> = history.as_ref().map(|_| 0.0);
+    let mut scrollbar_drag: Option<u16> = None;
     let mut pending_viewport_relayout = false;
     let mut scroll_range_cache = ScrollRangeCache::default();
     let mut render_cache = renderer::RenderCache::default();
@@ -132,7 +133,7 @@ fn main() -> anyhow::Result<()> {
                 *scroll_y = (*scroll_y).clamp(0.0, scroll_range_cache.range());
             }
             let scroll_y = page_scroll_y.unwrap_or_else(|| page.viewport_scroll().y);
-            let screen = renderer::render_document_at_scroll_with_cache(
+            let mut screen = renderer::render_document_at_scroll_with_cache(
                 &page,
                 cols,
                 rows,
@@ -140,6 +141,13 @@ fn main() -> anyhow::Result<()> {
                 scroll_y,
                 &mut render_cache,
             );
+            if page_scroll_y.is_some() {
+                let scale = page.viewport().scale() as f64;
+                screen.configure_scrollbar(
+                    scroll_range_cache.range(),
+                    f64::from(page.viewport().window_size.1) / scale,
+                );
+            }
             drop(page);
             renderer::draw(&mut stdout, &screen)?;
             stdout.flush()?;
@@ -155,11 +163,12 @@ fn main() -> anyhow::Result<()> {
             Event::Resize(new_cols, new_rows) => {
                 cols = new_cols.max(1);
                 rows = new_rows.max(1);
-                resize_for_terminal(
+                resize_for_terminal_mode(
                     &mut document.borrow_mut(),
                     cols,
                     rows,
                     &mut pending_viewport_relayout,
+                    history.is_some(),
                 );
                 status = history
                     .as_ref()
@@ -328,6 +337,59 @@ fn main() -> anyhow::Result<()> {
             }
             Event::Mouse(mouse)
                 if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    && last_screen.as_ref().is_some_and(|screen| {
+                        screen.scrollbar_geometry().is_some_and(|geometry| {
+                            mouse.column == geometry.column && mouse.row < geometry.track_height
+                        })
+                    }) =>
+            {
+                if let Some(geometry) = last_screen
+                    .as_ref()
+                    .and_then(renderer::Screen::scrollbar_geometry)
+                {
+                    if geometry.thumb_contains(mouse.row) {
+                        scrollbar_drag = Some(mouse.row.saturating_sub(geometry.thumb_top));
+                    } else {
+                        scrollbar_drag = None;
+                        set_page_scroll_position(
+                            &document,
+                            geometry.track_click_scroll(mouse.row, page_scroll_y.unwrap_or(0.0)),
+                            &mut page_scroll_y,
+                            &mut scroll_range_cache,
+                            &mut render_cache,
+                        );
+                    }
+                }
+                dirty = true;
+            }
+            Event::Mouse(mouse)
+                if mouse.kind == MouseEventKind::Drag(MouseButton::Left)
+                    && scrollbar_drag.is_some() =>
+            {
+                if let (Some(offset), Some(geometry)) = (
+                    scrollbar_drag,
+                    last_screen
+                        .as_ref()
+                        .and_then(renderer::Screen::scrollbar_geometry),
+                ) {
+                    set_page_scroll_position(
+                        &document,
+                        geometry.drag_scroll(mouse.row, offset),
+                        &mut page_scroll_y,
+                        &mut scroll_range_cache,
+                        &mut render_cache,
+                    );
+                }
+                dirty = true;
+            }
+            Event::Mouse(mouse)
+                if mouse.kind == MouseEventKind::Up(MouseButton::Left)
+                    && scrollbar_drag.is_some() =>
+            {
+                scrollbar_drag = None;
+            }
+            Event::Mouse(mouse)
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left)
                     && last_screen
                         .as_ref()
                         .and_then(|screen| screen.link_at(mouse.column, mouse.row))
@@ -398,13 +460,28 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn resize_for_terminal(
     document: &mut HtmlDocument,
     cols: u16,
     rows: u16,
     pending_viewport_relayout: &mut bool,
 ) {
-    document.set_viewport(blitz_tui_browser::viewport_for_terminal(cols, rows));
+    resize_for_terminal_mode(document, cols, rows, pending_viewport_relayout, false);
+}
+
+fn resize_for_terminal_mode(
+    document: &mut HtmlDocument,
+    cols: u16,
+    rows: u16,
+    pending_viewport_relayout: &mut bool,
+    reserve_reader_gutter: bool,
+) {
+    document.set_viewport(if reserve_reader_gutter {
+        blitz_tui_browser::viewport_for_reader_terminal(cols, rows)
+    } else {
+        blitz_tui_browser::viewport_for_terminal(cols, rows)
+    });
     *pending_viewport_relayout = true;
     resolve_viewport_relayout(document, pending_viewport_relayout);
 }
@@ -746,6 +823,21 @@ fn scroll_reading_by(
     scroll_range_cache.note_scroll(&page);
 }
 
+fn set_page_scroll_position(
+    document: &SharedDocument,
+    target: f64,
+    page_scroll_y: &mut Option<f64>,
+    scroll_range_cache: &mut ScrollRangeCache,
+    render_cache: &mut renderer::RenderCache,
+) {
+    if let Some(scroll_y) = page_scroll_y.as_mut() {
+        *scroll_y = target.clamp(0.0, scroll_range_cache.range());
+        let page = document.borrow();
+        render_cache.note_scroll(&page);
+        scroll_range_cache.note_scroll(&page);
+    }
+}
+
 #[cfg(test)]
 fn page_scroll_range(document: &SharedDocument) -> f64 {
     page_scroll_range_for(&document.borrow())
@@ -755,54 +847,58 @@ fn page_scroll_range_for(document: &HtmlDocument) -> f64 {
     let page = document;
     let scale = page.viewport().scale() as f64;
     let viewport_height = page.viewport().window_size.1 as f64 / scale;
-    let mut bottom = 0.0_f64;
+    let root_id = page.root_element().id;
+    let root_height = page
+        .get_node(root_id)
+        .map(|root| f64::from(root.scroll_height()))
+        .unwrap_or(0.0);
+    let body_id = page.query_selector("body").ok().flatten();
+    let body_height = body_id
+        .and_then(|body_id| page.get_node(body_id))
+        .map(|body| f64::from(body.scroll_height()))
+        .unwrap_or(0.0);
+    let native_height = root_height.max(body_height);
+    let mut document_height = native_height;
+
+    // Taffy retains the full overflow extent for an absolutely positioned
+    // box, but does not always propagate that extent to the document root
+    // (for example, a fixed-height absolute wrapper with a taller article).
+    // Inspect only out-of-flow boxes attached directly to the document's
+    // scrolling roots; their cached subtree extent covers all in-flow content
+    // beneath them. Fixed boxes and nested scroll containers stay out of the
+    // document range.
     for (id, node) in page.tree().iter() {
-        if node.element_data().is_none()
-            || node.try_layout_data().is_none()
-            || has_fixed_ancestor(&page, id)
+        if node.element_data().is_none() || node.try_layout_data().is_none() {
+            continue;
+        }
+        let containing_block = node.containing_block();
+        if containing_block == node.layout_parent.get()
+            || !containing_block.is_some_and(|id| id == root_id || Some(id) == body_id)
         {
             continue;
         }
-        if page.resolved_style_value(id, "display") == "none"
-            || matches!(
-                page.resolved_style_value(id, "visibility").as_str(),
-                "hidden" | "collapse"
-            )
-        {
+        if page.resolved_style_value(id, "position") == "fixed" {
             continue;
         }
-        let inside_nested_scroller = {
-            let mut ancestor = node.parent;
-            let mut found = false;
-            while let Some(parent_id) = ancestor {
-                let Some(parent) = page.get_node(parent_id) else {
-                    break;
-                };
-                let overflow_y = page.resolved_style_value(parent_id, "overflow-y");
-                if matches!(overflow_y.as_str(), "auto" | "scroll")
-                    && parent.try_layout_data().is_some()
-                    && parent.scroll_height() > parent.client_height() + 1.0
-                    && parent_id != page.root_element().id
-                    && !parent
-                        .element_data()
-                        .is_some_and(|element| element.name.local.to_string() == "body")
-                {
-                    found = true;
-                    break;
-                }
-                ancestor = parent.parent;
-            }
-            found
+
+        let overflow_y = page.resolved_style_value(id, "overflow-y");
+        let node_height = if matches!(overflow_y.as_str(), "hidden" | "clip" | "auto" | "scroll") {
+            f64::from(node.final_layout().size.height)
+        } else {
+            f64::from(node.scroll_height())
         };
-        if inside_nested_scroller {
-            continue;
-        }
-        let Some((_, y)) = layout_position(&page, id) else {
+        let Some((_, top)) = layout_position(page, id) else {
             continue;
         };
-        bottom = bottom.max(f64::from(y + node.final_layout().size.height));
+        document_height = document_height.max(f64::from(top) + node_height);
     }
-    (bottom - viewport_height).max(0.0)
+
+    // CSSOM View assigns document scrolling to the root element in standards
+    // mode and to body in quirks mode. Taking the larger available scrolling
+    // area handles both modes and pages that expose only one box. These native
+    // extents account for ordinary flow, while the small out-of-flow pass
+    // above covers document-level positioned overflow omitted by Taffy.
+    (document_height - viewport_height).max(0.0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -832,6 +928,8 @@ impl ScrollRangeKey {
 struct ScrollRangeCache {
     key: Option<ScrollRangeKey>,
     range: f64,
+    #[cfg(test)]
+    rebuild_count: usize,
 }
 
 impl ScrollRangeCache {
@@ -842,6 +940,10 @@ impl ScrollRangeCache {
         }
         self.range = page_scroll_range_for(document);
         self.key = Some(key);
+        #[cfg(test)]
+        {
+            self.rebuild_count += 1;
+        }
     }
 
     fn range(&self) -> f64 {
@@ -853,20 +955,6 @@ impl ScrollRangeCache {
             key.geometry_generation = document.tree().geometry_generation();
         }
     }
-}
-
-fn has_fixed_ancestor(page: &blitz_html::HtmlDocument, id: NodeId) -> bool {
-    let mut current = Some(id);
-    while let Some(node_id) = current {
-        let Some(node) = page.get_node(node_id) else {
-            break;
-        };
-        if page.resolved_style_value(node_id, "position") == "fixed" {
-            return true;
-        }
-        current = node.parent;
-    }
-    false
 }
 
 fn scroll_to_fragment(document: &SharedDocument, fragment: &str) -> bool {
@@ -1071,6 +1159,217 @@ mod reader_scroll_tests {
     }
 
     #[test]
+    fn document_range_uses_cssom_bounds_and_keeps_absolute_content_and_footer_reachable() {
+        let html = r##"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0}
+            #container{position:relative;margin-top:600px}
+            #article{height:1000px;position:relative}
+            #positioned{position:absolute;top:1500px;left:0;height:40px}
+            footer{height:40px;margin:0}
+        </style></head><body>
+            <div id="container"><main id="article"><p>ARTICLE</p></main>
+              <noscript><img id="tracker" src="missing.png" alt="" width="1" height="1" style="border:none;position:absolute"></noscript>
+            </div>
+            <div id="positioned">POSITIONED_END</div><footer>FOOTER_MARKER</footer>
+        </body></html>"##;
+        let mut page = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(blitz_tui_browser::viewport_for_reader_terminal(80, 25)),
+                ..DocumentConfig::default()
+            },
+        );
+        page.resolve(0.0);
+
+        let viewport_height =
+            f64::from(page.viewport().window_size.1) / page.viewport().scale() as f64;
+        let root_height = f64::from(
+            page.get_node(page.root_element().id)
+                .unwrap()
+                .scroll_height(),
+        );
+        let body_id = page.query_selector("body").unwrap().unwrap();
+        let body_height = f64::from(page.get_node(body_id).unwrap().scroll_height());
+        let expected_range = (root_height.max(body_height) - viewport_height).max(0.0);
+        let range = page_scroll_range_for(&page);
+        assert_eq!(range, expected_range);
+        assert!(range > 0.0);
+
+        let tracker_id = page.query_selector("#tracker").unwrap().unwrap();
+        let tracker = page.get_node(tracker_id).unwrap();
+        let raw_y = tracker.final_layout().location.y;
+        let (_, world_y) = layout_position(&page, tracker_id).unwrap();
+        let containing_block_id = tracker.containing_block().unwrap();
+        let (_, containing_block_y) = layout_position(&page, containing_block_id).unwrap();
+        let containing_block = page.get_node(containing_block_id).unwrap();
+        assert_eq!(
+            world_y,
+            raw_y + containing_block_y - containing_block.scroll_offset().y as f32,
+            "the absolute tracker is positioned against its containing block, without adding static ancestors"
+        );
+
+        let screen = renderer::render_document_at_scroll(&page, 80, 25, "page", range);
+        let end_frame = (0..24)
+            .map(|row| screen.row_text(row))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(end_frame.contains("POSITIONED_END"), "{end_frame}");
+        assert!(end_frame.contains("FOOTER_MARKER"), "{end_frame}");
+    }
+
+    #[test]
+    fn document_range_excludes_nested_scroller_overflow() {
+        let html = r##"<!doctype html><html><head><style>
+            html,body{height:100%;margin:0}
+            #pane{height:180px;overflow:auto}
+            #inner{height:4000px}
+            #absolute-pane{position:absolute;top:240px;left:0;height:180px;overflow:auto}
+            #absolute-inner{height:4000px}
+            footer{height:40px}
+        </style></head><body><div id="pane"><div id="inner">INNER</div></div>
+          <div id="absolute-pane"><div id="absolute-inner">ABSOLUTE_INNER</div></div>
+          <footer>FOOTER</footer></body></html>"##;
+        let mut page = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(blitz_tui_browser::viewport_for_reader_terminal(80, 25)),
+                ..DocumentConfig::default()
+            },
+        );
+        page.resolve(0.0);
+        let pane_id = page.query_selector("#pane").unwrap().unwrap();
+        let pane = page.get_node(pane_id).unwrap();
+        assert!(pane.scroll_height() > pane.client_height() + 1.0);
+        let absolute_pane_id = page.query_selector("#absolute-pane").unwrap().unwrap();
+        let absolute_pane = page.get_node(absolute_pane_id).unwrap();
+        assert!(absolute_pane.scroll_height() > absolute_pane.client_height() + 1.0);
+
+        let range = page_scroll_range_for(&page);
+        assert_eq!(range, 0.0);
+        let root_height = page
+            .get_node(page.root_element().id)
+            .unwrap()
+            .scroll_height();
+        assert_eq!(root_height, page.viewport().window_size.1 as f32);
+    }
+
+    #[test]
+    fn range_cache_recomputes_after_resize_and_scale_once() {
+        let content = (0..300)
+            .map(|index| format!("<p>Paragraph {index}</p>"))
+            .collect::<String>();
+        let html = format!(
+            "<!doctype html><html><head><style>html,body{{margin:0}} p{{height:40px;margin:0}}</style></head><body>{content}</body></html>"
+        );
+        let mut page = HtmlDocument::from_html(
+            &html,
+            DocumentConfig {
+                viewport: Some(blitz_tui_browser::viewport_for_reader_terminal(80, 25)),
+                ..DocumentConfig::default()
+            },
+        );
+        page.resolve(0.0);
+        let mut range_cache = ScrollRangeCache::default();
+        range_cache.refresh(&page);
+        let before_resize = range_cache.range();
+        assert_eq!(range_cache.rebuild_count, 1);
+
+        let mut pending = false;
+        resize_for_terminal_mode(&mut page, 80, 20, &mut pending, true);
+        let resize_started = Instant::now();
+        range_cache.refresh(&page);
+        let resize_range_elapsed = resize_started.elapsed();
+        assert!(
+            resize_range_elapsed < Duration::from_millis(100),
+            "range refresh after resize took {resize_range_elapsed:?}"
+        );
+        let after_resize = range_cache.range();
+        assert!(after_resize > before_resize);
+        assert_eq!(range_cache.rebuild_count, 2);
+
+        page.set_viewport(blitz_traits::shell::Viewport::new(
+            632,
+            480,
+            2.0,
+            blitz_traits::shell::ColorScheme::Dark,
+        ));
+        page.resolve(0.0);
+        range_cache.refresh(&page);
+        let scaled_viewport_height =
+            f64::from(page.viewport().window_size.1) / page.viewport().scale() as f64;
+        let html_height = f64::from(
+            page.get_node(page.root_element().id)
+                .unwrap()
+                .scroll_height(),
+        );
+        assert_eq!(
+            range_cache.range(),
+            (html_height - scaled_viewport_height).max(0.0)
+        );
+        assert_eq!(range_cache.rebuild_count, 3);
+        eprintln!("CSSOM range refresh after resize: {resize_range_elapsed:?}");
+    }
+
+    #[test]
+    fn scrollbar_position_updates_do_not_rebuild_document_range() {
+        let content = (0..500)
+            .map(|index| format!("<p>Paragraph {index}</p>"))
+            .collect::<String>();
+        let html = format!("<!doctype html><html><body><main>{content}</main></body></html>");
+        let mut page = HtmlDocument::from_html(
+            &html,
+            DocumentConfig {
+                viewport: Some(blitz_tui_browser::viewport_for_reader_terminal(80, 25)),
+                ..DocumentConfig::default()
+            },
+        );
+        page.resolve(0.0);
+        let document = Rc::new(RefCell::new(page));
+        let mut range_cache = ScrollRangeCache::default();
+        range_cache.refresh(&document.borrow());
+        let initial_rebuilds = range_cache.rebuild_count;
+        let range = range_cache.range();
+        assert!(range > 0.0);
+        let mut scroll_y = Some(0.0);
+        let mut render_cache = renderer::RenderCache::default();
+
+        set_page_scroll_position(
+            &document,
+            range,
+            &mut scroll_y,
+            &mut range_cache,
+            &mut render_cache,
+        );
+        range_cache.refresh(&document.borrow());
+
+        assert_eq!(scroll_y, Some(range));
+        assert_eq!(range_cache.range(), range);
+        assert_eq!(range_cache.rebuild_count, initial_rebuilds);
+    }
+
+    #[test]
+    fn reader_resize_reserves_gutter_while_demo_keeps_full_width() {
+        let mut reader =
+            HtmlDocument::from_html("<html><body>page</body></html>", DocumentConfig::default());
+        reader.resolve(0.0);
+        let mut pending = false;
+        resize_for_terminal_mode(&mut reader, 80, 25, &mut pending, true);
+        assert_eq!(
+            reader.viewport().window_size.0,
+            79 * blitz_tui_browser::CHAR_WIDTH_PX
+        );
+
+        let mut demo =
+            HtmlDocument::from_html("<html><body>demo</body></html>", DocumentConfig::default());
+        demo.resolve(0.0);
+        resize_for_terminal(&mut demo, 80, 25, &mut pending);
+        assert_eq!(
+            demo.viewport().window_size.0,
+            80 * blitz_tui_browser::CHAR_WIDTH_PX
+        );
+    }
+
+    #[test]
     fn focused_nested_reader_scroller_keeps_its_scroll_target_and_link_hits() {
         let items = (0..12)
             .map(|index| {
@@ -1194,7 +1493,8 @@ mod reader_scroll_tests {
         document.resolve(0.0);
         let document = Rc::new(RefCell::new(document));
 
-        assert!(page_scroll_range(&document) > 300.0);
+        let document_range = page_scroll_range(&document);
+        assert_eq!(document_range, 548.0);
         let mut render_cache = renderer::RenderCache::default();
         let screen = renderer::render_document_at_scroll_with_cache(
             &document.borrow(),
@@ -1228,6 +1528,26 @@ mod reader_scroll_tests {
         );
         assert!(screen.row_text(0).contains("Pinned toolbar"));
         assert!((1..10).any(|row| screen.row_text(row).contains("Article paragraph 4")));
+
+        scroll_reading_by(
+            &document,
+            -10_000.0,
+            &mut page_scroll_y,
+            screen.scroll_target(),
+            &mut scroll_range_cache,
+            &mut render_cache,
+        );
+        assert_eq!(page_scroll_y, Some(document_range));
+        let end_screen = renderer::render_document_at_scroll_with_cache(
+            &document.borrow(),
+            74,
+            12,
+            "reader",
+            document_range,
+            &mut render_cache,
+        );
+        assert!(end_screen.row_text(0).contains("Pinned toolbar"));
+        assert!((1..11).any(|row| end_screen.row_text(row).contains("Article paragraph 23")));
     }
 
     #[test]

@@ -14,7 +14,7 @@ use std::{
     thread,
 };
 
-use crate::viewport_for_terminal;
+use crate::viewport_for_reader_terminal;
 
 static RESOURCE_COMPLETION_GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -218,7 +218,7 @@ pub fn load_location_with_final_url(
         Arc::new(HttpNetProvider::new())
     };
     let config = DocumentConfig {
-        viewport: Some(viewport_for_terminal(cols, rows)),
+        viewport: Some(viewport_for_reader_terminal(cols, rows)),
         base_url: Some(html.1.as_str().to_string()),
         net_provider: Some(provider),
         ..DocumentConfig::default()

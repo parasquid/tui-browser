@@ -23,6 +23,13 @@ pub fn viewport_for_terminal(cols: u16, rows: u16) -> Viewport {
     )
 }
 
+/// Reader pages reserve the last terminal column for their document scrollbar.
+/// Keeping this width fixed avoids reflow when the scrollbar moves and keeps
+/// right-edge content outside the scrollbar's hit area.
+pub fn viewport_for_reader_terminal(cols: u16, rows: u16) -> Viewport {
+    viewport_for_terminal(cols.saturating_sub(1).max(1), rows)
+}
+
 pub fn load_document(cols: u16, rows: u16) -> HtmlDocument {
     let config = DocumentConfig {
         viewport: Some(viewport_for_terminal(cols, rows)),
@@ -63,7 +70,7 @@ pub fn layout_position(document: &BaseDocument, node_id: NodeId) -> Option<(f32,
         let node = document.get_node(id)?;
         x += node.final_layout().location.x;
         y += node.final_layout().location.y;
-        current = node.layout_parent.get();
+        current = node.containing_block();
         if let Some(parent_id) = current {
             let parent = document.get_node(parent_id)?;
             if parent.try_layout_data().is_some() {
