@@ -135,7 +135,7 @@ export async function startFixtureServer({ port = 0 } = {}) {
         const image = mode === 'image'
           ? `<img id="held-image" alt="Held local image" src="/gate/image.svg?run=${encodedRun}">`
           : '';
-        const prefix = `<!doctype html><html><head><meta charset="utf-8"><title>Progressive loading ${mode}</title><style>html,body{margin:0;min-height:100%;background:#fff;color:#141e28;font:18px/1.5 Arial,sans-serif}main{padding:28px}#early-link{color:rgb(10,80,200)}</style>${stylesheet}</head><body><main><p id="early-paragraph">This paragraph arrived as a complete node before the streamed tail.</p><a id="early-link" href="/destination?from=early&amp;run=${encodedRun}">Open the early destination</a>${image}`;
+        const prefix = `<!doctype html><html><head><meta charset="utf-8"><title>Progressive loading ${mode}</title><style>html,body{margin:0;min-height:100%;background:#fff;color:#141e28;font:18px/1.5 Arial,sans-serif}main{padding:28px}#early-link{color:rgb(10,80,200)}</style>${stylesheet}</head><body><main><h1 id="early-heading">Progressive loading before the tail</h1><p id="early-paragraph">This paragraph arrived as a complete node before the streamed tail.</p><a id="early-link" href="/destination?from=early&amp;run=${encodedRun}">Open the early destination</a>${image}`;
         response.writeHead(200, {
           'content-type': 'text/html; charset=utf-8',
           'cache-control': 'no-store',

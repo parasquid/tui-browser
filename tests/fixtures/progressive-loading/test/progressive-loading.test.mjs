@@ -103,9 +103,11 @@ const observeInPage = () => {
   }
   const visit = (node) => {
     if (node.nodeType !== Node.ELEMENT_NODE) return;
+    if (node.id === 'early-heading') recordNode('early-heading-parsed');
     if (node.id === 'early-paragraph') recordNode('early-paragraph-parsed');
     if (node.id === 'early-link') recordNode('early-link-parsed');
     if (node.querySelectorAll) {
+      if (node.querySelector('#early-heading')) recordNode('early-heading-parsed');
       if (node.querySelector('#early-paragraph')) recordNode('early-paragraph-parsed');
       if (node.querySelector('#early-link')) recordNode('early-link-parsed');
     }
@@ -164,6 +166,7 @@ async function browserSnapshot(page) {
         responseEndMs: entry.responseEnd,
         durationMs: entry.duration,
       }));
+    const heading = document.querySelector('#early-heading');
     const paragraph = document.querySelector('#early-paragraph');
     const link = document.querySelector('#early-link');
     const image = document.querySelector('#held-image');
@@ -183,6 +186,12 @@ async function browserSnapshot(page) {
       nowMs: performance.now(),
       paintEntries: paints,
       firstContentfulPaintMs: paints.find((entry) => entry.name === 'first-contentful-paint')?.atMs ?? null,
+      earlyHeading: heading ? {
+        connected: heading.isConnected,
+        visibleByLayout: heading.getClientRects().length > 0,
+        rect: getRect(heading),
+        text: heading.textContent,
+      } : null,
       earlyParagraph: paragraph ? {
         connected: paragraph.isConnected,
         visibleByLayout: paragraph.getClientRects().length > 0,
@@ -209,6 +218,7 @@ async function openCase(mode) {
     timeout: 0,
   });
   responsePromise.catch(() => {});
+  await page.waitForSelector('#early-heading', { state: 'attached' });
   await page.waitForSelector('#early-paragraph', { state: 'attached' });
   await page.waitForSelector('#early-link', { state: 'attached' });
   await waitForServer(runId, 'gate-held', 'tail');
@@ -292,10 +302,31 @@ test('uses the requested comparable viewport dimensions', () => {
   assert.deepEqual(viewport, expected);
 });
 
+function assertEarlyContent(snapshot) {
+  assert.equal(snapshot.earlyHeading?.text, 'Progressive loading before the tail');
+  assert.equal(snapshot.earlyHeading?.connected, true);
+  assert.equal(snapshot.earlyParagraph?.connected, true);
+  assert.equal(snapshot.link?.text, 'Open the early destination');
+  assert.deepEqual(
+    snapshot.timeline.filter((event) => ['early-heading-parsed', 'early-paragraph-parsed', 'early-link-parsed'].includes(event.name)).map((event) => event.name),
+    ['early-heading-parsed', 'early-paragraph-parsed', 'early-link-parsed'],
+  );
+}
+
+test('early streamed chunk exposes a complete heading, paragraph, and link', async () => {
+  const session = await openCase('plain');
+  const held = await captureHeld('plain', session);
+  assertEarlyContent(held.dom);
+  assert.equal(held.server.gates.tail.held, true);
+  const final = await finishCase('plain', session);
+  assert.equal(final.dom.earlyHeading.text, 'Progressive loading before the tail');
+});
+
 test('matching head stylesheet holds first paint while early DOM nodes exist', async () => {
   const session = await openCase('matching-css');
   await waitForServer(session.runId, 'gate-held', 'matching-css');
   const held = await captureHeld('matching-css', session);
+  assertEarlyContent(held.dom);
   assert.equal(held.dom.earlyParagraph.connected, true);
   assert.equal(held.dom.link.text, 'Open the early destination');
   assert.equal(held.dom.firstContentfulPaintMs, null);
@@ -324,6 +355,7 @@ test('nonmatching print stylesheet allows first content paint while held', async
   const session = await openCase('print-css');
   await waitForServer(session.runId, 'gate-held', 'print-css');
   const held = await captureHeld('print-css', session);
+  assertEarlyContent(held.dom);
   assert.equal(held.dom.earlyParagraph.connected, true);
   assert.ok(held.dom.firstContentfulPaintMs !== null, 'screen FCP should precede release of a print-only stylesheet');
   assert.equal(held.server.gates.tail.open, false);
@@ -345,6 +377,7 @@ test('held image does not prevent first content paint and loads after its gate o
   const session = await openCase('image');
   await waitForServer(session.runId, 'gate-held', 'image');
   const held = await captureHeld('image', session);
+  assertEarlyContent(held.dom);
   assert.equal(held.dom.earlyParagraph.connected, true);
   assert.ok(held.dom.firstContentfulPaintMs !== null, 'text FCP should precede release of the image');
   assert.equal(held.dom.image.naturalWidth, 0);
@@ -365,6 +398,7 @@ test('held image does not prevent first content paint and loads after its gate o
 test('plain stream reaches a stable final page and preserves its normal link destination', async () => {
   const session = await openCase('plain');
   const held = await captureHeld('plain', session);
+  assertEarlyContent(held.dom);
   assert.ok(held.dom.firstContentfulPaintMs !== null);
   const final = await finishCase('plain', session);
   assert.equal(final.dom.tailPresent, true);
@@ -377,6 +411,7 @@ test('clicking the early normal link reaches its destination on a separate held-
   const session = await openCase('plain');
   await waitForServer(session.runId, 'gate-held', 'tail');
   const held = await captureHeld('plain', session);
+  assertEarlyContent(held.dom);
   assert.ok(held.dom.firstContentfulPaintMs !== null);
   const clickAtMs = await markInPage(session.page, 'early-link-click');
   const target = await session.page.locator('#early-link').getAttribute('href');
