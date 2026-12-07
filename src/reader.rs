@@ -523,7 +523,7 @@ fn mirrored_host_dir(path: &Path) -> Option<(PathBuf, PathBuf, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::element_rect;
+    use crate::{element_rect, renderer};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
@@ -572,6 +572,46 @@ mod tests {
             document.resolved_style_value(id, "color"),
             "rgb(18, 52, 86)"
         );
+    }
+
+    #[test]
+    fn wikipedia_snapshot_renders_article_infobox_and_toc_offline() {
+        let page = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wikipedia/en.wikipedia.org/wiki/Philippines.html");
+        let document = load_page(&page, 147, 33).unwrap();
+
+        assert!(
+            document.stylesheet_generation() > 0,
+            "saved Wikipedia skin styles should load from the local snapshot"
+        );
+        let screen = renderer::render_document_at_scroll(&document, 147, 33, "Philippines", 0.0);
+        let first_screen = (0..32)
+            .map(|row| screen.row_text(row))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            first_screen.contains("The Philippines"),
+            "the article lead should appear on the first screen"
+        );
+        assert!(
+            first_screen.contains("Etymology"),
+            "the article table of contents should appear on the first screen"
+        );
+
+        let infobox_id = document.query_selector(".infobox").unwrap().unwrap();
+        assert_eq!(
+            document.resolved_style_value(infobox_id, "float"),
+            "right",
+            "the local site stylesheet should float the infobox beside the lead"
+        );
+        for selector in [".infobox", "#vector-toc"] {
+            let rect = element_rect(&document, selector)
+                .unwrap_or_else(|| panic!("{selector} should have a visible layout box"));
+            assert!(
+                rect.y < 640.0 && rect.y + rect.height > 0.0,
+                "{selector} should intersect the initial viewport: {rect:?}"
+            );
+        }
     }
 
     #[test]

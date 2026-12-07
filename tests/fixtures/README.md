@@ -2,7 +2,7 @@
 
 | Local page | Contents |
 |---|---|
-| [Philippines](wikipedia/en.wikipedia.org/wiki/Philippines.html) | A Wikipedia article with a lead, infobox, images, and citations. Personal identifiers found during review appear as `[redacted]`. The capture omits the external skin stylesheets. |
+| [Philippines](wikipedia/en.wikipedia.org/wiki/Philippines.html) | A Wikipedia article with a lead, infobox, images, and citations. Local copies of the Vector skin and site stylesheets provide the offline layout. Personal identifiers found during review appear as `[redacted]`. |
 | [Sphinx theme documentation](rtd/sphinx-rtd-theme.readthedocs.io/en/stable/index.html) | A responsive sidebar and a footer with a Next link to the local [Installation page](rtd/sphinx-rtd-theme.readthedocs.io/en/stable/installing.html). |
 | [React task list](todomvc-react/index.html) | An original app with editing, completion filters, and tasks that persist across reloads. Chromium runs the app. The terminal reader currently displays its static shell. |
 
