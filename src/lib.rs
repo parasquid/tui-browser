@@ -1,9 +1,10 @@
 use blitz_dom::NodeId;
-use blitz_dom::{BaseDocument, DocumentConfig};
+use blitz_dom::{BaseDocument, DocumentConfig, UserAgentStylesheet};
 use blitz_html::HtmlDocument;
 use blitz_traits::shell::{ColorScheme, Viewport};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::LazyLock;
 
 pub mod reader;
 pub mod renderer;
@@ -13,6 +14,16 @@ pub const CHAR_WIDTH_PX: u32 = 8;
 pub const LINE_HEIGHT_PX: u32 = 20;
 pub const PAGE_HTML: &str = include_str!("page.html");
 pub type SharedDocument = Rc<RefCell<HtmlDocument>>;
+
+static TUI_USER_AGENT_STYLESHEET: LazyLock<UserAgentStylesheet> =
+    LazyLock::new(|| UserAgentStylesheet::parse(include_str!("tui-user-agent.css")));
+
+pub(crate) fn configure_page_document(mut config: DocumentConfig) -> DocumentConfig {
+    config
+        .ua_stylesheets
+        .push(TUI_USER_AGENT_STYLESHEET.clone());
+    config
+}
 
 pub fn viewport_for_terminal(cols: u16, rows: u16) -> Viewport {
     Viewport::new(
@@ -31,10 +42,10 @@ pub fn viewport_for_reader_terminal(cols: u16, rows: u16) -> Viewport {
 }
 
 pub fn load_document(cols: u16, rows: u16) -> HtmlDocument {
-    let config = DocumentConfig {
+    let config = configure_page_document(DocumentConfig {
         viewport: Some(viewport_for_terminal(cols, rows)),
         ..DocumentConfig::default()
-    };
+    });
     let mut document = HtmlDocument::from_html(PAGE_HTML, config);
     document.resolve(0.0);
     document

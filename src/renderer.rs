@@ -3916,6 +3916,109 @@ mod tests {
     }
 
     #[test]
+    fn dark_supported_root_uses_canvas_text_default_but_preserves_authored_black() {
+        let fixture = FixtureDir::new();
+        let page = fixture.0.join("index.html");
+        fs::write(
+            &page,
+            r##"<!doctype html><html style="color-scheme:dark"><head><style>
+                body{margin:0;font:16px/20px monospace}
+                p{margin:0}
+            </style></head><body>
+                <p>Night log</p>
+                <p style="color:black">Authored black</p>
+            </body></html>"##,
+        )
+        .unwrap();
+
+        let document = crate::reader::load_page(&page, 40, 10).unwrap();
+        let screen = render_document(&document, 40, 10, "page");
+        let night_log = document
+            .query_selector("p")
+            .unwrap()
+            .expect("default-color paragraph exists");
+        let computed_default_color =
+            parse_color(&document.resolved_style_value(night_log, "color"));
+        let default_text = screen
+            .cells
+            .iter()
+            .find(|cell| cell.symbol == 'N')
+            .expect("default root text is painted");
+        let authored_black = screen
+            .cells
+            .iter()
+            .find(|cell| cell.symbol == 'A')
+            .expect("explicitly black text is painted");
+
+        assert_eq!(
+            computed_default_color,
+            Some(Color::Rgb {
+                r: 232,
+                g: 232,
+                b: 232
+            }),
+            "dark-scheme CanvasText currently computes to the engine's #e8e8e8 palette"
+        );
+        assert_eq!(
+            authored_black.foreground,
+            Color::Rgb { r: 0, g: 0, b: 0 },
+            "an authored black color should continue to override the user-agent default"
+        );
+        assert_eq!(
+            default_text.foreground,
+            Color::Rgb {
+                r: 232,
+                g: 232,
+                b: 232
+            },
+            "the inherited default color should resolve to CanvasText for a dark-supported root"
+        );
+        assert_eq!(
+            default_text.background,
+            Color::Rgb {
+                r: 30,
+                g: 30,
+                b: 30
+            },
+            "the dark root canvas should remain unchanged"
+        );
+    }
+
+    #[test]
+    fn default_root_keeps_light_canvas_text_under_dark_terminal_scheme() {
+        let fixture = FixtureDir::new();
+        let page = fixture.0.join("index.html");
+        fs::write(
+            &page,
+            r#"<!doctype html><html><body><p style="margin:0;font:16px/20px monospace">Day log</p></body></html>"#,
+        )
+        .unwrap();
+
+        let document = crate::reader::load_page(&page, 40, 10).unwrap();
+        let screen = render_document(&document, 40, 10, "page");
+        let text = screen
+            .cells
+            .iter()
+            .find(|cell| cell.symbol == 'D')
+            .expect("default root text is painted");
+
+        assert_eq!(
+            text.foreground,
+            Color::Rgb { r: 0, g: 0, b: 0 },
+            "the default light root should use light-scheme CanvasText"
+        );
+        assert_eq!(
+            text.background,
+            Color::Rgb {
+                r: 255,
+                g: 255,
+                b: 255
+            },
+            "the default light root should keep its white canvas"
+        );
+    }
+
+    #[test]
     fn page_canvas_propagates_body_background_below_a_short_body() {
         let document = canvas_test_document(
             "<!doctype html><html><body style='background-color:#123456'>short</body></html>",
@@ -5237,9 +5340,9 @@ mod tests {
             assert_eq!(
                 corner.background,
                 Color::Rgb {
-                    r: 10,
-                    g: 16,
-                    b: 32,
+                    r: 255,
+                    g: 255,
+                    b: 255,
                 },
                 "border color: {border_color}"
             );
@@ -6072,9 +6175,9 @@ mod tests {
             (
                 "",
                 Color::Rgb {
-                    r: 10,
-                    g: 16,
-                    b: 32,
+                    r: 255,
+                    g: 255,
+                    b: 255,
                 },
             ),
         ] {

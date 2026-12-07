@@ -18,7 +18,7 @@ use std::{
 };
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 
-use crate::viewport_for_reader_terminal;
+use crate::{configure_page_document, viewport_for_reader_terminal};
 
 static RESOURCE_COMPLETION_GENERATION: AtomicU64 = AtomicU64::new(0);
 static HTTP_CLIENT: OnceLock<Result<Client, ()>> = OnceLock::new();
@@ -459,12 +459,12 @@ pub fn load_location_with_final_url(
     } else {
         Arc::new(HttpNetProvider::new()?)
     };
-    let config = DocumentConfig {
+    let config = configure_page_document(DocumentConfig {
         viewport: Some(viewport_for_reader_terminal(cols, rows)),
         base_url: Some(html.1.as_str().to_string()),
         net_provider: Some(provider),
         ..DocumentConfig::default()
-    };
+    });
     let mut document = HtmlDocument::from_html(&html.0, config);
     // Resource callbacks are delivered to Blitz's message queue. A few
     // synchronous settle passes let it ingest linked stylesheets, discover
