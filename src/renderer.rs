@@ -1600,19 +1600,21 @@ fn fit_quadrant_colors(quadrants: &[[f64; 3]; 4]) -> (char, Color, Color) {
             *count += 1;
         }
 
-        if foreground_count == 0 {
-            foreground = background;
-        } else {
+        if foreground_count > 0 {
             for channel in &mut foreground {
                 *channel /= foreground_count as f64;
             }
         }
-        if background_count == 0 {
-            background = foreground;
-        } else {
+        if background_count > 0 {
             for channel in &mut background {
                 *channel /= background_count as f64;
             }
+        }
+        if foreground_count == 0 {
+            foreground = background;
+        }
+        if background_count == 0 {
+            background = foreground;
         }
 
         let error = quadrants
