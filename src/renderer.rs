@@ -2134,12 +2134,36 @@ fn draw_image_fallback_text(
             row += 1;
             col = first_col;
         }
-        for ch in word.chars() {
-            let char_width = UnicodeWidthChar::width(ch).unwrap_or(0) as isize;
-            if char_width == 0 || char_width > line_width {
+        for grapheme in word.graphemes(true) {
+            let grapheme_width = UnicodeWidthStr::width(grapheme) as isize;
+            if grapheme_width == 0 {
+                if col > first_col {
+                    if let (Ok(cell_col), Ok(cell_row)) =
+                        (u16::try_from(col - 1), u16::try_from(row))
+                    {
+                        append_grapheme_tail(screen, cell_col, cell_row, grapheme);
+                    }
+                } else if let (Ok(cell_col), Ok(cell_row)) =
+                    (u16::try_from(col), u16::try_from(row))
+                {
+                    write_grapheme_cell(
+                        screen,
+                        cell_col,
+                        cell_row,
+                        grapheme,
+                        Color::White,
+                        None,
+                        false,
+                        false,
+                        None,
+                    );
+                }
                 continue;
             }
-            if col + char_width > last_col {
+            if grapheme_width > line_width {
+                continue;
+            }
+            if col + grapheme_width > last_col {
                 row += 1;
                 col = first_col;
             }
@@ -2147,28 +2171,32 @@ fn draw_image_fallback_text(
                 return;
             }
             let Ok(cell_col) = u16::try_from(col) else {
-                col += char_width;
+                col += grapheme_width;
                 continue;
             };
             let Ok(cell_row) = u16::try_from(row) else {
-                col += char_width;
+                col += grapheme_width;
                 continue;
             };
             if !cell_is_visible(screen, cell_col, cell_row)
-                || (char_width == 2
+                || (grapheme_width == 2
                     && !cell_is_visible(screen, cell_col.saturating_add(1), cell_row))
             {
-                col += char_width;
+                col += grapheme_width;
                 continue;
             }
-            write_text_cell(screen, cell_col, cell_row, ch, Color::White, None);
-            if char_width == 2 {
-                let continuation_col = cell_col.saturating_add(1);
-                if let Some(cell) = get_cell_mut(screen, continuation_col, cell_row) {
-                    cell.continuation = true;
-                }
-            }
-            col += char_width;
+            write_grapheme_cell(
+                screen,
+                cell_col,
+                cell_row,
+                grapheme,
+                Color::White,
+                None,
+                false,
+                false,
+                None,
+            );
+            col += grapheme_width;
         }
         if row >= last_row {
             return;
@@ -3983,6 +4011,23 @@ mod tests {
         draw(&mut output, &screen).unwrap();
         let output = String::from_utf8(output.into_inner()).unwrap();
         assert!(output.contains(GRAPHEME_SAMPLE), "ANSI output: {output:?}");
+    }
+
+    #[test]
+    fn broken_image_fallback_keeps_complete_grapheme_clusters() {
+        let text = "e\u{301}กิ👨‍👩‍👧‍👦X";
+        let mut screen = raster_screen(12, 3);
+
+        draw_image_fallback_text(text, 0, 12, 0, 2, &mut screen);
+
+        assert!(
+            screen.row_text(0).starts_with(text),
+            "row: {:?}",
+            screen.row_text(0)
+        );
+        assert_eq!(screen.cells[2].symbol, '👨');
+        assert!(screen.cells[3].continuation);
+        assert_eq!(screen.cells[4].symbol, 'X');
     }
 
     #[test]
@@ -5959,6 +6004,98 @@ mod tests {
             "new documents clear SVG rasters"
         );
         assert_eq!(cache.svg_image_pixels, 0);
+    }
+
+    #[test]
+    fn cached_culling_preserves_offscreen_svg_and_placeholder_image_paint_and_hits() {
+        let fixture = FixtureDir::new();
+        fs::write(
+            fixture.0.join("partial.svg"),
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2" viewBox="0 0 4 2"><rect width="4" height="2" fill="#dc143c"/></svg>"##,
+        )
+        .unwrap();
+        let page = fixture.0.join("index.html");
+        fs::write(
+            &page,
+            r##"<!doctype html><html><head><style>
+                html,body{margin:0} body{font:16px/20px monospace}
+                #spacer{height:800px} a,img{display:block}
+                #svg{width:32px;height:16px} #missing{width:160px;height:44px}
+            </style></head><body><div id="spacer"></div>
+                <a id="svg-link" href="#svg"><img id="svg" src="partial.svg" alt="SVG"></a>
+                <a id="fallback-link" href="#fallback"><img id="missing" src="missing.png" alt="Fallback text"></a>
+            </body></html>"##,
+        )
+        .unwrap();
+
+        let document = crate::reader::load_page(&page, 20, 8).unwrap();
+        let svg = document.query_selector("#svg").unwrap().unwrap();
+        let missing = document.query_selector("#missing").unwrap().unwrap();
+        let svg_link = document.query_selector("#svg-link").unwrap().unwrap();
+        let fallback_link = document.query_selector("#fallback-link").unwrap().unwrap();
+        let mut cached_cache = RenderCache::default();
+
+        let offscreen = render_document_at_scroll_with_cache(
+            &document,
+            20,
+            8,
+            "image culling",
+            0.0,
+            &mut cached_cache,
+        );
+        assert!(
+            cached_cache.svg_images.is_empty(),
+            "offscreen SVG was rasterized"
+        );
+        assert!(cached_cache.subtree_paint_bounds[&svg].uncertain);
+        assert!(cached_cache.subtree_paint_bounds[&missing].uncertain);
+        assert!(!(0..7).any(|row| {
+            (0..20).any(|col| {
+                offscreen.link_at(col, row) == Some(svg_link)
+                    || offscreen.link_at(col, row) == Some(fallback_link)
+            })
+        }));
+
+        let warm = render_document_at_scroll_with_cache(
+            &document,
+            20,
+            8,
+            "image culling",
+            800.0,
+            &mut cached_cache,
+        );
+        assert!(cached_cache.svg_images.contains_key(&svg));
+        let mut full_cache = RenderCache::default();
+        full_cache.test_force_unculled_traversal = true;
+        let full = render_document_at_scroll_with_cache(
+            &document,
+            20,
+            8,
+            "image culling",
+            800.0,
+            &mut full_cache,
+        );
+        assert_same_cell_frame(&warm, &full);
+        let svg_link_row = linked_row(&warm, svg_link).expect("visible SVG link cells");
+        assert_eq!(warm.link_at(0, svg_link_row), Some(svg_link));
+        assert!(warm.cells.iter().any(|cell| {
+            cell.link == Some(svg_link)
+                && has_raster_color(
+                    cell,
+                    Color::Rgb {
+                        r: 220,
+                        g: 20,
+                        b: 60,
+                    },
+                )
+        }));
+        let fallback_row = linked_row(&warm, fallback_link).expect("visible fallback link cells");
+        assert!(
+            warm.row_text(fallback_row).contains("[image: Fallback"),
+            "fallback row {fallback_row} missing:\n{}",
+            visible_frame(&warm)
+        );
+        assert_eq!(warm.link_at(0, fallback_row), Some(fallback_link));
     }
 
     #[test]
