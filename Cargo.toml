@@ -27,6 +27,7 @@ flate2 = "1"
 blitz-dom = { path = "vendor/blitz-dom" }
 parley = { path = "vendor/parley" }
 parley_engine = { path = "vendor/parley_engine" }
+stylo = { path = "vendor/stylo" }
 
 [profile.dev.package.stylo]
 opt-level = 3

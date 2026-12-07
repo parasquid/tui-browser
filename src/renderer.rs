@@ -4133,6 +4133,160 @@ mod tests {
             },
             "the default light root should keep its white canvas"
         );
+        let root = document
+            .query_selector("html")
+            .unwrap()
+            .expect("document root exists");
+        assert_eq!(
+            document.resolved_style_value(root, "color-scheme"),
+            "normal",
+            "the terminal UA color default should preserve CSSOM's normal initial value"
+        );
+    }
+
+    #[test]
+    fn explicit_normal_system_colors_use_light_on_dark_preference() {
+        let fixture = FixtureDir::new();
+        let page = fixture.0.join("index.html");
+        fs::write(
+            &page,
+            r#"<!doctype html><html style="color-scheme:normal"><head><style>
+                body{margin:0;font:16px/20px monospace}
+                p{margin:0}
+            </style></head><body>
+                <p style="color:CanvasText;background-color:Canvas">Day log</p>
+                <p style="color:black">Authored black</p>
+            </body></html>"#,
+        )
+        .unwrap();
+
+        let document = crate::reader::load_page(&page, 40, 10).unwrap();
+        let screen = render_document(&document, 40, 10, "page");
+        let day_log = document
+            .query_selector("p")
+            .unwrap()
+            .expect("CanvasText paragraph exists");
+        let computed_default_color = parse_color(&document.resolved_style_value(day_log, "color"));
+        let default_text = screen
+            .cells
+            .iter()
+            .find(|cell| cell.symbol == 'D')
+            .expect("default root text is painted");
+        let authored_black = screen
+            .cells
+            .iter()
+            .find(|cell| cell.symbol == 'A')
+            .expect("explicitly black text is painted");
+
+        assert_eq!(
+            computed_default_color,
+            Some(Color::Rgb { r: 0, g: 0, b: 0 }),
+            "normal-scheme CanvasText should remain light even with a dark system preference"
+        );
+        assert_eq!(default_text.foreground, Color::Rgb { r: 0, g: 0, b: 0 });
+        assert_eq!(
+            default_text.background,
+            Color::Rgb {
+                r: 255,
+                g: 255,
+                b: 255
+            }
+        );
+        assert_eq!(authored_black.foreground, Color::Rgb { r: 0, g: 0, b: 0 });
+    }
+
+    #[test]
+    fn nested_normal_system_colors_use_light_on_dark_preference() {
+        let fixture = FixtureDir::new();
+        let page = fixture.0.join("index.html");
+        fs::write(
+            &page,
+            r#"<!doctype html><html style="color-scheme:light"><body>
+                <p id="root" style="color:CanvasText;background-color:Canvas">Root light</p>
+                <p id="nested" style="color-scheme:normal;color:CanvasText;background-color:Canvas">Nested normal</p>
+            </body></html>"#,
+        )
+        .unwrap();
+
+        let document = crate::reader::load_page(&page, 40, 10).unwrap();
+        let nested = document
+            .query_selector("#nested")
+            .unwrap()
+            .expect("nested normal element exists");
+        assert_eq!(
+            document.resolved_style_value(nested, "color-scheme"),
+            "normal"
+        );
+        assert_eq!(
+            parse_color(&document.resolved_style_value(nested, "color")),
+            Some(Color::Rgb { r: 0, g: 0, b: 0 }),
+            "nested normal should use light CanvasText under a dark preference"
+        );
+        assert_eq!(
+            parse_color(&document.resolved_style_value(nested, "background-color")),
+            Some(Color::Rgb {
+                r: 255,
+                g: 255,
+                b: 255
+            })
+        );
+    }
+
+    #[test]
+    fn light_dark_system_colors_still_follow_dark_preference() {
+        let fixture = FixtureDir::new();
+        let page = fixture.0.join("index.html");
+        fs::write(
+            &page,
+            r#"<!doctype html><html style="color-scheme:light dark"><p id="text" style="color:CanvasText;background-color:Canvas">Either log</p></html>"#,
+        )
+        .unwrap();
+
+        let document = crate::reader::load_page(&page, 40, 10).unwrap();
+        let text = document
+            .query_selector("#text")
+            .unwrap()
+            .expect("light dark text exists");
+        assert_eq!(
+            parse_color(&document.resolved_style_value(text, "color")),
+            Some(Color::Rgb {
+                r: 232,
+                g: 232,
+                b: 232
+            })
+        );
+        assert_eq!(
+            parse_color(&document.resolved_style_value(text, "background-color")),
+            Some(Color::Rgb {
+                r: 30,
+                g: 30,
+                b: 30
+            })
+        );
+    }
+
+    #[test]
+    fn normal_scheme_does_not_change_dark_prefers_color_scheme_media() {
+        let fixture = FixtureDir::new();
+        let page = fixture.0.join("index.html");
+        fs::write(
+            &page,
+            r#"<!doctype html><html style="color-scheme:normal"><style>
+                @media(prefers-color-scheme:dark){#media{background-color:#010203}}
+            </style><p id="media">Media log</p></html>"#,
+        )
+        .unwrap();
+
+        let document = crate::reader::load_page(&page, 40, 10).unwrap();
+        let media = document
+            .query_selector("#media")
+            .unwrap()
+            .expect("media query control exists");
+        assert_eq!(
+            parse_color(&document.resolved_style_value(media, "background-color")),
+            Some(Color::Rgb { r: 1, g: 2, b: 3 }),
+            "prefers-color-scheme:dark should remain active independently of system-color mapping"
+        );
     }
 
     #[test]
