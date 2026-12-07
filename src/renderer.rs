@@ -5,7 +5,7 @@ use crossterm::style::Color;
 use crossterm::{
     cursor::MoveTo,
     queue,
-    style::{Print, ResetColor, SetBackgroundColor, SetForegroundColor},
+    style::{Attribute, Print, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor},
 };
 use parley::layout::{BreakReason, PositionedLayoutItem};
 use std::{
@@ -21,6 +21,8 @@ struct Cell {
     grapheme_tail: Option<String>,
     foreground: Color,
     background: Color,
+    bold: bool,
+    italic: bool,
     border_directions: u8,
     continuation: bool,
     link: Option<NodeId>,
@@ -41,6 +43,8 @@ impl Default for Cell {
                 g: 16,
                 b: 32,
             },
+            bold: false,
+            italic: false,
             border_directions: 0,
             continuation: false,
             link: None,
@@ -1441,11 +1445,14 @@ fn draw_inline_layout(
                 let background =
                     parse_color(&document.resolved_style_value(brush_node, "background-color"));
                 let link = nearest_link_ancestor(document, brush_node);
+                let (bold, italic) = resolved_text_emphasis(document, brush_node);
                 clusters.push((
                     text.to_owned(),
                     color,
                     background,
                     link,
+                    bold,
+                    italic,
                     terminal_cluster_width(text, cluster.advance(), scale),
                 ));
             }
@@ -1477,7 +1484,7 @@ fn draw_inline_layout(
             .iter()
             .rev()
             .skip_while(|cluster| cluster.0.chars().all(char::is_whitespace))
-            .map(|cluster| cluster.4)
+            .map(|cluster| cluster.6)
             .sum::<isize>();
         let spans_full_content_width = metrics.inline_min_coord.abs() <= 0.5
             && (metrics.inline_max_coord / scale - layout.content_box_width()).abs() <= 0.5;
@@ -1514,7 +1521,7 @@ fn draw_inline_layout(
         while index < clusters.len() {
             let is_space = clusters[index].0.chars().all(char::is_whitespace);
             if is_space {
-                let (text, color, background, link, width) = &clusters[index];
+                let (text, color, background, link, bold, italic, width) = &clusters[index];
                 if col < line_max {
                     draw_inline_run_text(
                         screen,
@@ -1523,6 +1530,8 @@ fn draw_inline_layout(
                         row,
                         *color,
                         *background,
+                        *bold,
+                        *italic,
                         *link,
                         focused,
                         rect,
@@ -1534,11 +1543,11 @@ fn draw_inline_layout(
             }
 
             let mut word_end = index + 1;
-            let mut word_width = clusters[index].4;
+            let mut word_width = clusters[index].6;
             while word_end < clusters.len()
                 && !clusters[word_end].0.chars().all(char::is_whitespace)
             {
-                word_width += clusters[word_end].4;
+                word_width += clusters[word_end].6;
                 word_end += 1;
             }
             if col > line_min && col + word_width > line_max {
@@ -1556,7 +1565,7 @@ fn draw_inline_layout(
             } else {
                 rect
             };
-            for (text, color, background, link, width) in &clusters[index..word_end] {
+            for (text, color, background, link, bold, italic, width) in &clusters[index..word_end] {
                 if *width > 0 && col + *width > line_max && col > line_min && !word_overflows_line {
                     row += 1;
                     col = line_min;
@@ -1569,6 +1578,8 @@ fn draw_inline_layout(
                         row,
                         *color,
                         *background,
+                        *bold,
+                        *italic,
                         *link,
                         focused,
                         word_rect,
@@ -1599,6 +1610,25 @@ fn terminal_cluster_width(text: &str, advance: f32, scale: f32) -> isize {
         .sum()
 }
 
+fn resolved_text_emphasis(document: &BaseDocument, node_id: NodeId) -> (bool, bool) {
+    let bold = is_bold_font_weight(&document.resolved_style_value(node_id, "font-weight"));
+    let italic = is_italic_font_style(&document.resolved_style_value(node_id, "font-style"));
+    (bold, italic)
+}
+
+fn is_bold_font_weight(value: &str) -> bool {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "bold" | "bolder" => true,
+        "normal" | "lighter" => false,
+        value => value.parse::<f32>().is_ok_and(|weight| weight >= 600.0),
+    }
+}
+
+fn is_italic_font_style(value: &str) -> bool {
+    let value = value.trim().to_ascii_lowercase();
+    value == "italic" || value.starts_with("oblique")
+}
+
 fn nearest_link_ancestor(document: &BaseDocument, node_id: NodeId) -> Option<NodeId> {
     let mut current = Some(node_id);
     while let Some(id) = current {
@@ -1619,6 +1649,8 @@ fn draw_inline_run_text(
     row: isize,
     foreground: Color,
     background: Option<Color>,
+    bold: bool,
+    italic: bool,
     link: Option<NodeId>,
     focused: Option<NodeId>,
     rect: BoxRect,
@@ -1646,6 +1678,8 @@ fn draw_inline_run_text(
                     grapheme,
                     foreground,
                     background,
+                    bold,
+                    italic,
                     link,
                     focused,
                 );
@@ -1660,6 +1694,8 @@ fn draw_inline_run_text(
                 grapheme,
                 foreground,
                 background,
+                bold,
+                italic,
                 link,
                 focused,
             );
@@ -1673,6 +1709,8 @@ struct TextRun {
     text: String,
     color: Color,
     background: Option<Color>,
+    bold: bool,
+    italic: bool,
     link: Option<NodeId>,
     line_break: bool,
 }
@@ -1701,28 +1739,27 @@ fn collect_inline_runs(
         return;
     };
     if let Some(text) = node.text_data() {
-        let color = parse_color(
-            &node
-                .parent
-                .and_then(|parent| document.get_node(parent))
-                .map(|parent| document.resolved_style_value(parent.id, "color"))
-                .unwrap_or_default(),
-        )
-        .unwrap_or(Color::Rgb {
-            r: 220,
-            g: 230,
-            b: 243,
-        });
-        let background = node
-            .parent
-            .and_then(|parent| document.get_node(parent))
-            .and_then(|parent| {
-                parse_color(&document.resolved_style_value(parent.id, "background-color"))
+        let style_node = node.parent;
+        let color = style_node
+            .map(|style_node| document.resolved_style_value(style_node, "color"))
+            .and_then(|value| parse_color(&value))
+            .unwrap_or(Color::Rgb {
+                r: 220,
+                g: 230,
+                b: 243,
             });
+        let background = style_node
+            .map(|style_node| document.resolved_style_value(style_node, "background-color"))
+            .and_then(|value| parse_color(&value));
+        let (bold, italic) = style_node
+            .map(|style_node| resolved_text_emphasis(document, style_node))
+            .unwrap_or((false, false));
         runs.push(TextRun {
             text: text.content.clone(),
             color,
             background,
+            bold,
+            italic,
             link: inherited_link,
             line_break: false,
         });
@@ -1734,6 +1771,7 @@ fn collect_inline_runs(
     };
     let display = document.resolved_style_value(node_id, "display");
     if element.name.local.to_string() == "br" {
+        let (bold, italic) = resolved_text_emphasis(document, node_id);
         runs.push(TextRun {
             text: "\n".to_string(),
             color: parse_color(&document.resolved_style_value(node_id, "color")).unwrap_or(
@@ -1744,6 +1782,8 @@ fn collect_inline_runs(
                 },
             ),
             background: parse_color(&document.resolved_style_value(node_id, "background-color")),
+            bold,
+            italic,
             link: inherited_link,
             line_break: true,
         });
@@ -1802,6 +1842,7 @@ fn draw_text_runs(
     let right = left.saturating_add(width);
     let focused = document.get_focussed_node_id();
     let runs = if runs.is_empty() {
+        let (bold, italic) = resolved_text_emphasis(document, node_id);
         vec![TextRun {
             text: fallback.to_string(),
             color: parse_color(&document.resolved_style_value(node_id, "color")).unwrap_or(
@@ -1812,6 +1853,8 @@ fn draw_text_runs(
                 },
             ),
             background: parse_color(&document.resolved_style_value(node_id, "background-color")),
+            bold,
+            italic,
             link: None,
             line_break: false,
         }]
@@ -1823,6 +1866,8 @@ fn draw_text_runs(
         grapheme: &'a str,
         foreground: Color,
         background: Option<Color>,
+        bold: bool,
+        italic: bool,
         link: Option<NodeId>,
         line_break: bool,
     }
@@ -1834,6 +1879,8 @@ fn draw_text_runs(
                 grapheme: "",
                 foreground: run.color,
                 background: run.background,
+                bold: run.bold,
+                italic: run.italic,
                 link: run.link,
                 line_break: true,
             });
@@ -1854,6 +1901,8 @@ fn draw_text_runs(
                     grapheme: " ",
                     foreground: run.color,
                     background: run.background,
+                    bold: run.bold,
+                    italic: run.italic,
                     link: run.link,
                     line_break: false,
                 });
@@ -1862,6 +1911,8 @@ fn draw_text_runs(
                 grapheme,
                 foreground: run.color,
                 background: run.background,
+                bold: run.bold,
+                italic: run.italic,
                 link: run.link,
                 line_break: false,
             });
@@ -1896,6 +1947,8 @@ fn draw_text_runs(
                     glyph.grapheme,
                     glyph.foreground,
                     glyph.background,
+                    glyph.bold,
+                    glyph.italic,
                     glyph.link,
                     focused,
                 );
@@ -1932,6 +1985,8 @@ fn draw_text_runs(
                     glyph.grapheme,
                     glyph.foreground,
                     glyph.background,
+                    glyph.bold,
+                    glyph.italic,
                     glyph.link,
                     focused,
                 );
@@ -1950,6 +2005,8 @@ fn draw_text_runs(
             glyph.grapheme,
             glyph.foreground,
             glyph.background,
+            glyph.bold,
+            glyph.italic,
             glyph.link,
             focused,
         );
@@ -1972,6 +2029,8 @@ fn write_styled_text_cell(
     grapheme: &str,
     foreground: Color,
     background: Option<Color>,
+    bold: bool,
+    italic: bool,
     link: Option<NodeId>,
     focused: Option<NodeId>,
 ) {
@@ -1994,7 +2053,9 @@ fn write_styled_text_cell(
     } else {
         background
     };
-    write_grapheme_cell(screen, col, row, grapheme, foreground, background, link);
+    write_grapheme_cell(
+        screen, col, row, grapheme, foreground, background, bold, italic, link,
+    );
 }
 
 fn draw_image(
@@ -2202,6 +2263,8 @@ fn draw_raster_image(rect: BoxRect, image: &RasterImageData, screen: &mut Screen
                 cell.border_directions = 0;
                 cell.foreground = foreground;
                 cell.background = background;
+                cell.bold = false;
+                cell.italic = false;
                 cell.continuation = false;
                 cell.link = None;
             }
@@ -2506,6 +2569,8 @@ fn draw_status(screen: &mut Screen) {
                 g: 26,
                 b: 43,
             }),
+            false,
+            false,
             None,
             false,
         );
@@ -2535,14 +2600,15 @@ fn truncate_cells(text: &str, max_width: usize) -> String {
 }
 
 pub fn draw<W: Write>(writer: &mut W, screen: &Screen) -> io::Result<()> {
+    queue!(writer, SetAttribute(Attribute::Reset))?;
+    let mut style = None;
     for row in 0..screen.rows {
         queue!(writer, MoveTo(0, row))?;
         let mut col = 0usize;
-        let mut style = None;
         let mut run = String::new();
         while col < usize::from(screen.cols) {
             let cell = &screen.cells[usize::from(row) * usize::from(screen.cols) + col];
-            let next_style = (cell.foreground, cell.background);
+            let next_style = (cell.foreground, cell.background, cell.bold, cell.italic);
             if style.is_some_and(|previous| previous != next_style) {
                 queue!(writer, Print(&run))?;
                 run.clear();
@@ -2553,6 +2619,35 @@ pub fn draw<W: Write>(writer: &mut W, screen: &Screen) -> io::Result<()> {
                     SetForegroundColor(next_style.0),
                     SetBackgroundColor(next_style.1)
                 )?;
+                if let Some(previous) = style {
+                    if previous.2 != next_style.2 {
+                        queue!(
+                            writer,
+                            SetAttribute(if next_style.2 {
+                                Attribute::Bold
+                            } else {
+                                Attribute::NormalIntensity
+                            })
+                        )?;
+                    }
+                    if previous.3 != next_style.3 {
+                        queue!(
+                            writer,
+                            SetAttribute(if next_style.3 {
+                                Attribute::Italic
+                            } else {
+                                Attribute::NoItalic
+                            })
+                        )?;
+                    }
+                } else {
+                    if next_style.2 {
+                        queue!(writer, SetAttribute(Attribute::Bold))?;
+                    }
+                    if next_style.3 {
+                        queue!(writer, SetAttribute(Attribute::Italic))?;
+                    }
+                }
                 style = Some(next_style);
             }
             if !cell.continuation {
@@ -2565,7 +2660,7 @@ pub fn draw<W: Write>(writer: &mut W, screen: &Screen) -> io::Result<()> {
         }
         queue!(writer, Print(&run))?;
     }
-    queue!(writer, ResetColor)
+    queue!(writer, ResetColor, SetAttribute(Attribute::Reset))
 }
 
 fn pixel_rect(rect: BoxRect, screen: &Screen) -> (u16, u16, u16, u16) {
@@ -2616,6 +2711,8 @@ fn set_symbol(
         cell.border_directions = border_directions(symbol).unwrap_or(0);
         cell.foreground = foreground;
         cell.background = background;
+        cell.bold = false;
+        cell.italic = false;
     }
 }
 
@@ -2638,6 +2735,8 @@ fn set_bar_cell(screen: &mut Screen, col: u16, row: u16, symbol: char, foregroun
             g: 16,
             b: 32,
         };
+        cell.bold = false;
+        cell.italic = false;
         cell.continuation = false;
         cell.link = None;
     }
@@ -2743,6 +2842,8 @@ fn write_text_cell(
         UnicodeWidthChar::width(symbol).unwrap_or(0),
         foreground,
         background,
+        false,
+        false,
         None,
     );
 }
@@ -2754,6 +2855,8 @@ fn write_grapheme_cell(
     grapheme: &str,
     foreground: Color,
     background: Option<Color>,
+    bold: bool,
+    italic: bool,
     link: Option<NodeId>,
 ) {
     let Some(symbol) = grapheme.chars().next() else {
@@ -2772,6 +2875,8 @@ fn write_grapheme_cell(
         UnicodeWidthStr::width(grapheme),
         foreground,
         background,
+        bold,
+        italic,
         link,
     );
 }
@@ -2785,6 +2890,8 @@ fn write_cell(
     width: usize,
     foreground: Color,
     background: Option<Color>,
+    bold: bool,
+    italic: bool,
     link: Option<NodeId>,
 ) {
     if get_cell_mut(screen, col, row).is_none() {
@@ -2799,6 +2906,8 @@ fn write_cell(
         width,
         foreground,
         background,
+        bold,
+        italic,
         link,
         true,
     );
@@ -2813,6 +2922,8 @@ fn write_screen_cell(
     width: usize,
     foreground: Color,
     background: Option<Color>,
+    bold: bool,
+    italic: bool,
     link: Option<NodeId>,
     respect_clip: bool,
 ) {
@@ -2853,6 +2964,8 @@ fn write_screen_cell(
         cell.grapheme_tail = grapheme_tail;
         cell.border_directions = 0;
         cell.foreground = foreground;
+        cell.bold = bold;
+        cell.italic = italic;
         if let Some(background) = background {
             cell.background = background;
         }
@@ -2878,6 +2991,8 @@ fn write_screen_cell(
             cell.grapheme_tail = None;
             cell.border_directions = 0;
             cell.foreground = lead_foreground;
+            cell.bold = bold;
+            cell.italic = italic;
             if let Some(background) = lead_background {
                 cell.background = background;
             }
@@ -2959,6 +3074,8 @@ fn clear_text_cluster_at(screen: &mut Screen, col: u16, row: u16) {
         cell.border_directions = 0;
         cell.continuation = false;
         cell.link = None;
+        cell.bold = false;
+        cell.italic = false;
     }
 }
 
@@ -3818,6 +3935,8 @@ mod tests {
             0,
             Color::White,
             None,
+            false,
+            false,
             None,
             None,
             rect,
@@ -3846,6 +3965,8 @@ mod tests {
             0,
             Color::White,
             None,
+            false,
+            false,
             Some(link),
             None,
             rect,
@@ -3874,6 +3995,8 @@ mod tests {
             text: GRAPHEME_SAMPLE.to_string(),
             color: Color::White,
             background: None,
+            bold: false,
+            italic: false,
             link: None,
             line_break: false,
         }];
@@ -3919,11 +4042,25 @@ mod tests {
             0,
             Color::White,
             None,
+            false,
+            false,
             Some(link),
             None,
             rect,
         );
-        draw_inline_run_text(&mut screen, "x", 0, 0, Color::White, None, None, None, rect);
+        draw_inline_run_text(
+            &mut screen,
+            "x",
+            0,
+            0,
+            Color::White,
+            None,
+            false,
+            false,
+            None,
+            None,
+            rect,
+        );
 
         assert_eq!(screen.row_text(0), "x");
         assert_eq!(
@@ -3956,6 +4093,8 @@ mod tests {
             0,
             Color::White,
             None,
+            false,
+            false,
             Some(link),
             None,
             rect,
@@ -3967,6 +4106,8 @@ mod tests {
             text: text.to_string(),
             color: Color::White,
             background: None,
+            bold: false,
+            italic: false,
             link: None,
             line_break: false,
         }];
@@ -3974,6 +4115,184 @@ mod tests {
         draw_text_runs(&document, paragraph, rect, &runs, "", (0.0, 0), &mut backup);
         assert!(backup.row_text(0).starts_with(text));
         assert_eq!(backup.cells[0].grapheme_tail.as_deref(), Some("a"));
+    }
+
+    fn emphasis_projection_document() -> HtmlDocument {
+        HtmlDocument::from_html(
+            r##"<!doctype html><html><head><style>
+                html,body,p{margin:0;padding:0}
+                p{font:16px/16px monospace}
+                .bold{font-weight:700}
+                .semi{font-weight:600}
+                .medium{font-weight:500}
+                .italic{font-style:italic}
+                .oblique{font-style:oblique}
+                .bold-italic{font-weight:700;font-style:italic}
+                .normal{font-weight:normal;font-style:normal}
+            </style></head><body><p id="text">plain <span class="bold">bold</span> <span class="semi">semi</span> <span class="medium">medium</span> <span class="italic">italic</span> <span class="oblique">oblique</span> <span class="bold-italic"><span class="normal">regular</span></span> <a id="link" href="#">link</a> tail</p></body></html>"##,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_terminal(80, 6)),
+                ..DocumentConfig::default()
+            },
+        )
+    }
+
+    fn ansi_text_attributes(ansi: &str) -> (String, Vec<(bool, bool)>) {
+        let mut bold = false;
+        let mut italic = false;
+        let mut text = String::new();
+        let mut attributes = Vec::new();
+        let mut chars = ansi.chars().peekable();
+        while let Some(character) = chars.next() {
+            if character == '\u{1b}' && chars.next_if_eq(&'[').is_some() {
+                let mut sequence = String::new();
+                while let Some(character) = chars.next() {
+                    if character == 'm' {
+                        let codes = sequence
+                            .split(';')
+                            .map(|code| code.parse::<u16>().unwrap_or_default())
+                            .collect::<Vec<_>>();
+                        let mut index = 0;
+                        while index < codes.len() {
+                            match codes[index] {
+                                0 => {
+                                    bold = false;
+                                    italic = false;
+                                }
+                                1 => bold = true,
+                                3 => italic = true,
+                                22 => bold = false,
+                                23 => italic = false,
+                                38 | 48 if codes.get(index + 1) == Some(&2) => index += 4,
+                                38 | 48 if codes.get(index + 1) == Some(&5) => index += 2,
+                                _ => {}
+                            }
+                            index += 1;
+                        }
+                        break;
+                    }
+                    if character == 'H' || character == 'J' || character == 'K' {
+                        break;
+                    }
+                    sequence.push(character);
+                }
+                continue;
+            }
+            text.push(character);
+            attributes.push((bold, italic));
+        }
+        (text, attributes)
+    }
+
+    fn assert_ansi_run_attributes(
+        ansi: &str,
+        label: &str,
+        expected_bold: bool,
+        expected_italic: bool,
+    ) {
+        let (text, attributes) = ansi_text_attributes(ansi);
+        let byte_start = text
+            .find(label)
+            .unwrap_or_else(|| panic!("missing {label:?} in {text:?}"));
+        let char_start = text[..byte_start].chars().count();
+        let observed = &attributes[char_start..char_start + label.chars().count()];
+        assert_eq!(
+            observed,
+            vec![(expected_bold, expected_italic); label.chars().count()],
+            "SGR state for {label:?} in {ansi:?}"
+        );
+    }
+
+    fn assert_emphasis_labels(ansi: &str) {
+        for (label, bold, italic) in [
+            ("plain", false, false),
+            ("bold", true, false),
+            ("semi", true, false),
+            ("medium", false, false),
+            ("italic", false, true),
+            ("oblique", false, true),
+            ("regular", false, false),
+            ("link", false, false),
+            ("tail", false, false),
+        ] {
+            assert_ansi_run_attributes(ansi, label, bold, italic);
+        }
+        let reset = ansi
+            .rfind("\u{1b}[0m")
+            .expect("the frame ends with an SGR reset");
+        let last_text = ansi.find("tail").expect("the unstyled text is emitted");
+        assert!(reset > last_text, "frame reset follows the text: {ansi:?}");
+    }
+
+    #[test]
+    fn inline_computed_emphasis_survives_to_cells_and_terminal_sgr() {
+        let mut document = emphasis_projection_document();
+        document.resolve(0.0);
+        let screen = render_document(&document, 80, 6, "80×6");
+        let rendered = (0..5)
+            .map(|row| screen.row_text(row))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(rendered.contains("plain bold semi medium italic oblique regular link tail"));
+        let mut output = Cursor::new(Vec::new());
+        draw(&mut output, &screen).unwrap();
+        assert_emphasis_labels(&String::from_utf8(output.into_inner()).unwrap());
+    }
+
+    #[test]
+    fn backup_text_path_preserves_computed_emphasis_and_nested_overrides() {
+        let mut document = emphasis_projection_document();
+        document.resolve(0.0);
+        let paragraph = document.query_selector("#text").unwrap().unwrap();
+        let rect = crate::element_rect(&document, "#text").unwrap();
+        let runs = inline_runs(&document, paragraph);
+        let mut screen = raster_screen(80, 6);
+
+        draw_text_runs(&document, paragraph, rect, &runs, "", (0.0, 0), &mut screen);
+
+        let mut output = Cursor::new(Vec::new());
+        draw(&mut output, &screen).unwrap();
+        assert_emphasis_labels(&String::from_utf8(output.into_inner()).unwrap());
+    }
+
+    #[test]
+    fn chrome_status_and_raster_cells_reset_text_emphasis() {
+        let mut chrome = raster_screen(8, 3);
+        write_styled_text_cell(
+            &mut chrome,
+            0,
+            0,
+            "x",
+            Color::White,
+            None,
+            true,
+            true,
+            None,
+            None,
+        );
+        set_box_border_symbol(&mut chrome, 0, 0, '─', Color::White, Color::Black, None);
+        assert!(!chrome.cells[0].bold && !chrome.cells[0].italic);
+
+        let status_index = usize::from(chrome.rows - 1) * usize::from(chrome.cols);
+        chrome.cells[status_index].bold = true;
+        chrome.cells[status_index].italic = true;
+        draw_status(&mut chrome);
+        assert!(!chrome.cells[status_index].bold && !chrome.cells[status_index].italic);
+
+        let mut raster = raster_screen(1, 2);
+        raster.cells[0].bold = true;
+        raster.cells[0].italic = true;
+        draw_raster_css_rect(
+            BoxRect {
+                x: 0.0,
+                y: 0.0,
+                width: CHAR_WIDTH_PX as f32,
+                height: LINE_HEIGHT_PX as f32,
+            },
+            &quadrant_raster([[255, 0, 0, 255]; 4]),
+            &mut raster,
+        );
+        assert!(!raster.cells[0].bold && !raster.cells[0].italic);
     }
 
     fn draw_raster_css_rect(rect: BoxRect, image: &RasterImageData, screen: &mut Screen) {
