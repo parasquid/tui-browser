@@ -1030,6 +1030,10 @@ fn draw_inline_run_text(
     focused: Option<NodeId>,
     rect: BoxRect,
 ) {
+    if row < 0 || row >= screen.rows.saturating_sub(1) as isize {
+        return;
+    }
+    let row = row as u16;
     let min_col = (rect.x / CHAR_WIDTH_PX as f32).floor() as isize;
     let max_col = ((rect.x + rect.width) / CHAR_WIDTH_PX as f32).ceil() as isize;
     for character in text.chars() {
@@ -1040,7 +1044,7 @@ fn draw_inline_run_text(
         if width == 0 {
             if col > min_col {
                 let target = (col - 1).clamp(0, i16::MAX as isize) as u16;
-                if let Some(cell) = get_cell_mut(screen, target, row.max(0) as u16) {
+                if let Some(cell) = get_cell_mut(screen, target, row) {
                     cell.symbol = character;
                 }
             }
@@ -1050,7 +1054,7 @@ fn draw_inline_run_text(
             write_styled_text_cell(
                 screen,
                 col.clamp(0, i16::MAX as isize) as u16,
-                row.max(0).clamp(0, i16::MAX as isize) as u16,
+                row,
                 character,
                 foreground,
                 background,
@@ -1059,7 +1063,7 @@ fn draw_inline_run_text(
             );
             if width == 2 && col + 1 < max_col {
                 let next = (col + 1).clamp(0, i16::MAX as isize) as u16;
-                if let Some(cell) = get_cell_mut(screen, next, row.max(0) as u16) {
+                if let Some(cell) = get_cell_mut(screen, next, row) {
                     cell.continuation = true;
                     cell.link = link;
                 }
@@ -1771,6 +1775,37 @@ mod tests {
         let (column, row) = target.expect("link label is rendered");
         assert_eq!(screen.link_at(column, row), Some(link));
         assert_eq!(screen.link_at(column + 2, row), Some(link));
+    }
+
+    #[test]
+    fn offscreen_inline_lines_do_not_leave_text_or_links_in_the_viewport() {
+        let html = r##"<!doctype html><html><head><style>
+            html,body{margin:0}
+            #flow{width:160px;margin:0}
+        </style></head><body>
+            <p id="flow"><a id="offscreen" href="#target">OFFSCREEN-TAIL</a><br>short</p>
+            <p id="target">Target</p>
+        </body></html>"##;
+        let mut document = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_terminal(10, 4)),
+                ..DocumentConfig::default()
+            },
+        );
+        document.resolve(0.0);
+
+        let mut cache = RenderCache::default();
+        let _initial =
+            render_document_at_scroll_with_cache(&document, 10, 4, "10×4", 0.0, &mut cache);
+        let cached =
+            render_document_at_scroll_with_cache(&document, 10, 4, "10×4", 20.0, &mut cache);
+        let uncached = render_document_at_scroll(&document, 10, 4, "10×4", 20.0);
+
+        assert_eq!(cached.row_text(0), "short");
+        assert_eq!(uncached.row_text(0), "short");
+        assert_eq!(cached.link_at(6, 0), None);
+        assert_eq!(uncached.link_at(6, 0), None);
     }
 
     #[test]
