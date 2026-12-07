@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Local chat fixture</title>
+    <style>
+      :root {
+        color-scheme: light;
+        font: 16px/1.45 system-ui, sans-serif;
+        color: #1e293b;
+        background: #f1f5f9;
+      }
+      body { margin: 0; padding: 2rem 1rem; }
+      main { width: min(100%, 36rem); margin: 0 auto; }
+      header { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; }
+      h1 { margin: 0 0 0.75rem; font-size: 1.5rem; }
+      #connection-status { margin: 0; color: #475569; }
+      #messages {
+        box-sizing: border-box;
+        height: 12rem;
+        overflow-y: auto;
+        margin: 0 0 1rem;
+        padding: 0.75rem 1rem;
+        border: 1px solid #cbd5e1;
+        border-radius: 0.5rem;
+        background: white;
+      }
+      #messages li + li { margin-top: 0.4rem; }
+      label { display: block; margin-bottom: 0.35rem; font-weight: 600; }
+      .composer { display: flex; gap: 0.5rem; }
+      input { flex: 1; min-width: 0; padding: 0.6rem; font: inherit; }
+      button { padding: 0.6rem 1rem; font: inherit; }
+      :focus-visible { outline: 3px solid #2563eb; outline-offset: 2px; }
+      nav { margin-top: 1rem; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>Local chat</h1>
+        <p id="connection-status" role="status" aria-live="polite">Connecting…</p>
+      </header>
+
+      <ol id="messages" aria-label="Chat messages" aria-live="polite" aria-relevant="additions" tabindex="0"></ol>
+
+      <form id="message-form">
+        <label for="message-input">Message</label>
+        <div class="composer">
+          <input id="message-input" name="message" type="text" maxlength="1000" autocomplete="off" required>
+          <button type="submit">Send</button>
+        </div>
+      </form>
+
+      <nav aria-label="Chat navigation">
+        <a href="/leave">Leave chat</a>
+      </nav>
+    </main>
+
+    <script>
+      const status = document.getElementById('connection-status');
+      const form = document.getElementById('message-form');
+      const input = document.getElementById('message-input');
+      const messages = document.getElementById('messages');
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const socket = new WebSocket(`${protocol}//${window.location.host}/ws`);
+
+      socket.addEventListener('open', () => {
+        status.textContent = 'Connected';
+      });
+      socket.addEventListener('close', () => {
+        status.textContent = 'Connection closed';
+        input.disabled = true;
+      });
+      socket.addEventListener('error', () => {
+        status.textContent = 'Connection error';
+      });
+      socket.addEventListener('message', (event) => {
+        const message = JSON.parse(event.data);
+        const wasAtBottom = messages.scrollHeight - messages.scrollTop - messages.clientHeight <= 2;
+        const item = document.createElement('li');
+        item.textContent = `Client ${message.clientId}: ${message.text}`;
+        messages.append(item);
+        if (wasAtBottom) messages.scrollTop = messages.scrollHeight;
+      });
+
+      form.addEventListener('submit', (event) => {
+        event.preventDefault();
+        const text = input.value.trim();
+        if (!text || socket.readyState !== WebSocket.OPEN) return;
+        socket.send(JSON.stringify({ text }));
+        input.value = '';
+        input.focus();
+      });
+    </script>
+  </body>
+</html>
