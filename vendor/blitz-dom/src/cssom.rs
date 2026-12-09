@@ -337,6 +337,9 @@ impl BaseDocument {
             shell_provider: self.shell_provider.clone(),
             abort_signal: self.abort_signal.clone(),
             import_depth: 0,
+            is_critical: false,
+            media_type: self.media_type.clone(),
+            pending_critical_resources: self.pending_critical_resources.clone(),
         }
     }
 

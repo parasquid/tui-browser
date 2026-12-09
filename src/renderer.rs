@@ -705,6 +705,30 @@ pub fn render_document_at_scroll_with_cache(
     screen
 }
 
+/// Render a blank terminal screen with only the status bar (used while waiting
+/// for initial document headers or render-blocking `<head>` stylesheets).
+pub fn render_status_screen(cols: u16, rows: u16, status: impl Into<String>) -> Screen {
+    let mut screen = Screen {
+        cols,
+        rows,
+        content_cols: cols,
+        cells: vec![Cell::default(); usize::from(cols) * usize::from(rows)],
+        button: None,
+        scroll_target: None,
+        status: status.into(),
+        page_scroll_y: 0.0,
+        clip: CellRect {
+            x: 0,
+            y: 0,
+            width: cols,
+            height: rows.saturating_sub(1),
+        },
+        scrollbar: None,
+    };
+    draw_status(&mut screen);
+    screen
+}
+
 fn page_canvas_background(document: &BaseDocument) -> Color {
     let root_id = document.query_selector("html").ok().flatten();
     let root_background =

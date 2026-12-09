@@ -61,6 +61,19 @@ enum SpecialOp {
     UnloadCustomWidget(NodeId),
 }
 
+#[derive(Default)]
+pub struct DeferredMutations {
+    title_node: Option<NodeId>,
+    style_nodes: HashSet<NodeId>,
+    form_nodes: HashSet<NodeId>,
+    recompute_is_animating: bool,
+    mutations_occurred: bool,
+    #[cfg(feature = "autofocus")]
+    node_to_autofocus: Option<NodeId>,
+    #[cfg(feature = "devtools")]
+    devtools_records: Vec<MutationRecord>,
+}
+
 pub struct DocumentMutator<'doc> {
     /// Document is public as an escape hatch, but users of this API should ideally avoid using it
     /// and prefer exposing additional functionality in DocumentMutator.
@@ -1128,6 +1141,36 @@ impl DocumentMutator<'_> {
 }
 
 impl<'doc> DocumentMutator<'doc> {
+    pub fn take_deferred(&mut self) -> DeferredMutations {
+        DeferredMutations {
+            title_node: self.title_node.take(),
+            style_nodes: mem::take(&mut self.style_nodes),
+            form_nodes: mem::take(&mut self.form_nodes),
+            recompute_is_animating: mem::take(&mut self.recompute_is_animating),
+            mutations_occurred: mem::take(&mut self.mutations_occurred),
+            #[cfg(feature = "autofocus")]
+            node_to_autofocus: self.node_to_autofocus.take(),
+            #[cfg(feature = "devtools")]
+            devtools_records: mem::take(&mut self.devtools_records),
+        }
+    }
+
+    pub fn restore_deferred(&mut self, deferred: DeferredMutations) {
+        if deferred.title_node.is_some() {
+            self.title_node = deferred.title_node;
+        }
+        self.style_nodes.extend(deferred.style_nodes);
+        self.form_nodes.extend(deferred.form_nodes);
+        self.recompute_is_animating |= deferred.recompute_is_animating;
+        self.mutations_occurred |= deferred.mutations_occurred;
+        #[cfg(feature = "autofocus")]
+        if deferred.node_to_autofocus.is_some() {
+            self.node_to_autofocus = deferred.node_to_autofocus;
+        }
+        #[cfg(feature = "devtools")]
+        self.devtools_records.extend(deferred.devtools_records);
+    }
+
     pub fn flush(&mut self) {
         if self.recompute_is_animating {
             self.doc.has_canvas = self.doc.compute_has_canvas();
@@ -1376,6 +1419,12 @@ impl<'doc> DocumentMutator<'doc> {
         let Some(url) = self.doc.url.resolve_relative(href) else {
             return;
         };
+        let media = self
+            .doc
+            .parse_link_media_list(node.attr(local_name!("media")));
+        let is_critical = is_in_head
+            && !self.doc.net_provider.is_noop()
+            && self.doc.media_list_matches_device(&media);
         let handler = ResourceHandler::new(
             self.doc.tx.clone(),
             self.doc.id(),
@@ -1386,12 +1435,18 @@ impl<'doc> DocumentMutator<'doc> {
                 guard: self.doc.guard.clone(),
                 net_provider: self.doc.net_provider.clone(),
                 abort_signal: self.doc.abort_signal.clone(),
+                media,
+                is_critical,
+                media_type: self.doc.media_type.clone(),
+                pending_critical_resources: self.doc.pending_critical_resources.clone(),
             },
         );
 
-        if is_in_head && !self.doc.net_provider.is_noop() {
+        if is_critical {
             self.doc
                 .pending_critical_resources
+                .lock()
+                .unwrap()
                 .insert(handler.request_id());
         }
 

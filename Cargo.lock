@@ -261,6 +261,7 @@ dependencies = [
  "crossterm",
  "deno_core",
  "flate2",
+ "html5ever",
  "httpdate",
  "image",
  "parley",

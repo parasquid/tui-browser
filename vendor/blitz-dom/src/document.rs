@@ -64,12 +64,16 @@ use style::values::computed::ui::CursorKind;
 use style::{
     device::Device,
     media_queries::MediaList,
+    parser::ParserContext,
     selector_parser::SnapshotMap,
-    shared_lock::{SharedRwLock, StylesheetGuards},
-    stylesheets::{AllowImportRules, DocumentStyleSheet, Origin, Stylesheet},
+    shared_lock::{Locked, SharedRwLock, StylesheetGuards},
+    stylesheets::{
+        AllowImportRules, CssRuleType, CustomMediaEvaluator, DocumentStyleSheet, Origin, Stylesheet,
+    },
     stylist::Stylist,
 };
 use style_dom::ElementState;
+use style_traits::ParsingMode;
 use stylo_taffy::CopyStyleGetters;
 use thin_vec::ThinVec;
 use url::Url;
@@ -413,7 +417,7 @@ pub struct BaseDocument {
 
     // Tracks in-flight "critical" resources (e.g. stylesheets linked from the `<head>`),
     // keyed by request id
-    pub(crate) pending_critical_resources: HashSet<usize>,
+    pub(crate) pending_critical_resources: Arc<Mutex<HashSet<usize>>>,
 
     // Service providers
     /// Network provider. Can be used to fetch assets.
@@ -579,7 +583,7 @@ impl BaseDocument {
             image_cache: HashMap::new(),
             pending_images: HashMap::new(),
             pending_style_image_nodes: Vec::new(),
-            pending_critical_resources: HashSet::new(),
+            pending_critical_resources: Arc::new(Mutex::new(HashSet::new())),
             controls_to_form: HashMap::new(),
             net_provider,
             navigation_provider,
@@ -1399,6 +1403,7 @@ impl BaseDocument {
                     if href == href_to_reload
                         && let Some(resolved_href) = self.resolve_url(href)
                     {
+                        let media = self.parse_link_media_list(element.attr(local_name!("media")));
                         self.net_provider.fetch(
                             self.id(),
                             self.build_request(resolved_href.clone()),
@@ -1412,6 +1417,12 @@ impl BaseDocument {
                                     guard: self.guard.clone(),
                                     net_provider: self.net_provider.clone(),
                                     abort_signal: self.abort_signal.clone(),
+                                    media,
+                                    is_critical: false,
+                                    media_type: self.media_type.clone(),
+                                    pending_critical_resources: self
+                                        .pending_critical_resources
+                                        .clone(),
                                 },
                             ),
                         );
@@ -1475,6 +1486,9 @@ impl BaseDocument {
                 shell_provider: self.shell_provider.clone(),
                 abort_signal: self.abort_signal.clone(),
                 import_depth: 0,
+                is_critical: false,
+                media_type: self.media_type.clone(),
+                pending_critical_resources: self.pending_critical_resources.clone(),
             }),
             None,
             QuirksMode::NoQuirks,
@@ -1553,13 +1567,46 @@ impl BaseDocument {
         }
     }
 
+    pub(crate) fn parse_link_media_list(&self, media: Option<&str>) -> ServoArc<Locked<MediaList>> {
+        let Some(raw) = media.map(str::trim).filter(|raw| !raw.is_empty()) else {
+            return ServoArc::new(self.guard.wrap(MediaList::empty()));
+        };
+        let url_data = self.url.url_extra_data();
+        let mut context = ParserContext::new(
+            Origin::Author,
+            &url_data,
+            Some(CssRuleType::Media),
+            ParsingMode::DEFAULT,
+            QuirksMode::NoQuirks,
+            Default::default(),
+            None,
+            None,
+            Default::default(),
+        );
+        let mut parser = cssparser::Parser::new(raw);
+        let media_list = MediaList::parse(&mut context, &mut parser);
+        ServoArc::new(self.guard.wrap(media_list))
+    }
+
+    pub(crate) fn media_list_matches_device(&self, media_list: &ServoArc<Locked<MediaList>>) -> bool {
+        let guard = self.guard.read();
+        media_list.read_with(&guard).evaluate(
+            self.stylist.device(),
+            QuirksMode::NoQuirks,
+            &mut CustomMediaEvaluator::none(),
+        )
+    }
+
     /// Whether the Document has pending requests for "critical" resources (that should block rendering)
     pub fn has_pending_critical_resources(&self) -> bool {
-        !self.pending_critical_resources.is_empty()
+        !self.pending_critical_resources.lock().unwrap().is_empty()
     }
 
     pub fn load_resource(&mut self, res: ResourceLoadResponse) {
-        self.pending_critical_resources.remove(&res.request_id);
+        self.pending_critical_resources
+            .lock()
+            .unwrap()
+            .remove(&res.request_id);
 
         let resource = match res.result {
             Ok(resource) => resource,

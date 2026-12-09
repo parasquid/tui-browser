@@ -9,6 +9,7 @@ anyhow = "1.0"
 blitz-dom = { version = "=0.3.0-beta.6", default-features = false, features = ["system-fonts", "floats", "svg"] }
 blitz-html = "=0.3.0-beta.6"
 blitz-traits = "=0.3.0-beta.6"
+html5ever = "0.40.1"
 crossterm = "0.29"
 deno_core = "0.413.0"
 unicode-width = "0.2"

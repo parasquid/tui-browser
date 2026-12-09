@@ -2,14 +2,15 @@ use blitz_traits::node_id::NodeId;
 use selectors::context::QuirksMode;
 use std::sync::atomic::Ordering as Ao;
 use std::{
+    collections::HashSet,
     io::Cursor,
-    sync::{Arc, atomic::AtomicUsize, mpsc::Sender},
+    sync::{Arc, Mutex, atomic::AtomicUsize, mpsc::Sender},
 };
 use style::{
     font_face::{
         FontFaceSourceFormat, FontFaceSourceFormatKeyword, FontStyleRange, Source, SourceList,
     },
-    media_queries::MediaList,
+    media_queries::{MediaList, MediaType},
     servo_arc::Arc as ServoArc,
     shared_lock::SharedRwLock,
     shared_lock::{Locked, SharedRwLockReadGuard},
@@ -143,6 +144,10 @@ pub struct StylesheetHandler {
     pub guard: SharedRwLock,
     pub net_provider: Arc<dyn NetProvider>,
     pub abort_signal: Option<AbortSignal>,
+    pub media: ServoArc<Locked<MediaList>>,
+    pub is_critical: bool,
+    pub media_type: MediaType,
+    pub pending_critical_resources: Arc<Mutex<HashSet<usize>>>,
 }
 
 impl NetHandler for ResourceHandler<StylesheetHandler> {
@@ -160,7 +165,7 @@ impl NetHandler for ResourceHandler<StylesheetHandler> {
             None,
             None,
             Origin::Author,
-            ServoArc::new(self.data.guard.wrap(MediaList::empty())),
+            self.data.media.clone(),
             self.data.guard.clone(),
             Some(&StylesheetLoader {
                 tx: self.tx.clone(),
@@ -169,6 +174,9 @@ impl NetHandler for ResourceHandler<StylesheetHandler> {
                 shell_provider: self.shell_provider.clone(),
                 abort_signal: self.data.abort_signal.clone(),
                 import_depth: 0,
+                is_critical: self.data.is_critical,
+                media_type: self.data.media_type.clone(),
+                pending_critical_resources: self.data.pending_critical_resources.clone(),
             }),
             None, // error_reporter
             QuirksMode::NoQuirks,
@@ -197,6 +205,9 @@ pub(crate) struct StylesheetLoader {
     /// Depth of `@import` nesting for the stylesheet this loader is parsing
     /// (0 for a top-level stylesheet)
     pub(crate) import_depth: usize,
+    pub(crate) is_critical: bool,
+    pub(crate) media_type: MediaType,
+    pub(crate) pending_critical_resources: Arc<Mutex<HashSet<usize>>>,
 }
 impl ServoStylesheetLoader for StylesheetLoader {
     fn request_stylesheet(
@@ -234,26 +245,43 @@ impl ServoStylesheetLoader for StylesheetLoader {
 
         let url = resolved.expect("checked above");
         let import = ServoArc::new(lock.wrap(import));
+        let child_is_critical = self.is_critical && {
+            let guard = lock.read();
+            let media_list = media.read_with(&guard);
+            media_list.media_queries.is_empty()
+                || media_list
+                    .media_queries
+                    .iter()
+                    .any(|query| query.media_type.matches(self.media_type.clone()))
+        };
+        let handler = ResourceHandler::new(
+            self.tx.clone(),
+            self.doc_id,
+            None, // node_id
+            self.shell_provider.clone(),
+            NestedStylesheetHandler {
+                url: url.clone(),
+                loader: StylesheetLoader {
+                    import_depth: self.import_depth + 1,
+                    is_critical: child_is_critical,
+                    ..self.clone()
+                },
+                lock: lock.clone(),
+                media,
+                import_rule: import.clone(),
+                net_provider: self.net_provider.clone(),
+            },
+        );
+        if child_is_critical {
+            self.pending_critical_resources
+                .lock()
+                .unwrap()
+                .insert(handler.request_id());
+        }
         self.net_provider.fetch(
             self.doc_id,
             stamped_request(url.as_ref().clone(), self.abort_signal.as_ref()),
-            ResourceHandler::boxed(
-                self.tx.clone(),
-                self.doc_id,
-                None, // node_id
-                self.shell_provider.clone(),
-                NestedStylesheetHandler {
-                    url: url.clone(),
-                    loader: StylesheetLoader {
-                        import_depth: self.import_depth + 1,
-                        ..self.clone()
-                    },
-                    lock: lock.clone(),
-                    media,
-                    import_rule: import.clone(),
-                    net_provider: self.net_provider.clone(),
-                },
-            ),
+            Box::new(handler),
         );
 
         import
@@ -270,6 +298,10 @@ struct NestedStylesheetHandler {
 }
 
 impl NetHandler for ResourceHandler<NestedStylesheetHandler> {
+    fn error(self: Box<Self>, url: String, error: String) {
+        self.respond(url, Err(error));
+    }
+
     fn bytes(self: Box<Self>, resolved_url: String, bytes: Bytes) {
         // NOTE(Nico): I don't *think* external stylesheets should have HTML entities escaped
         // let escaped_css = html_escape::decode_html_entities(css);

@@ -1,24 +1,33 @@
 use anyhow::{Context, bail};
-use blitz_dom::{DocumentConfig, StyleThreading};
+use blitz_dom::{DeferredMutations, DocumentConfig, DocumentMutator, NodeId, QualName, StyleThreading};
 use blitz_html::HtmlDocument;
 use blitz_traits::net::{Bytes, Method, NetHandler, NetProvider, Request, Url};
+use html5ever::{
+    ParseOpts,
+    tendril::{ByteTendril, StrTendril, TendrilSink, fmt::Bytes as TendrilBytes, stream::Utf8LossyDecoder},
+    tokenizer::TokenizerOpts,
+    tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeBuilderOpts, TreeSink},
+};
 use reqwest::{
     Client, StatusCode,
     header::{CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER},
     redirect::Policy,
 };
 use std::{
+    borrow::Cow,
+    cell::{Cell, Ref, RefCell},
     fs,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 
-use crate::{configure_page_document, viewport_for_reader_terminal};
+use crate::{SharedDocument, configure_page_document, viewport_for_reader_terminal};
 
 static RESOURCE_COMPLETION_GENERATION: AtomicU64 = AtomicU64::new(0);
 static HTTP_CLIENT: OnceLock<Result<Client, ()>> = OnceLock::new();
@@ -418,6 +427,539 @@ impl BrowserHistory {
         }
         self.current += 1;
         Some(self.current())
+    }
+}
+
+const HTML_STREAM_BATCH_MAX_BYTES: usize = 128 * 1024;
+const HTML_STREAM_BATCH_MAX_DURATION: Duration = Duration::from_millis(12);
+
+fn reader_document_config(
+    location: &PageLocation,
+    cols: u16,
+    rows: u16,
+) -> anyhow::Result<DocumentConfig> {
+    let provider: Arc<dyn NetProvider> = if let Some(root) = &location.resource_root {
+        Arc::new(LocalSnapshotProvider::new(root)?)
+    } else {
+        Arc::new(HttpNetProvider::new()?)
+    };
+    Ok(configure_page_document(DocumentConfig {
+        viewport: Some(viewport_for_reader_terminal(cols, rows)),
+        base_url: Some(location.url.as_str().to_string()),
+        net_provider: Some(provider),
+        style_threading: StyleThreading::Parallel,
+        ..DocumentConfig::default()
+    }))
+}
+
+/// Create an empty reader document configured for incremental HTML parsing.
+pub fn empty_reader_document(
+    location: &PageLocation,
+    cols: u16,
+    rows: u16,
+) -> anyhow::Result<HtmlDocument> {
+    let config = reader_document_config(location, cols, rows)?;
+    let mut document = HtmlDocument::from_html("", config);
+    crate::configure_terminal_text_layout(&mut document);
+    let root_id = document.root_node().id;
+    document.mutate().remove_and_drop_all_children(root_id);
+    Ok(document)
+}
+
+/// Return whether the document has completed an initial style/layout pass with
+/// no pending critical `<head>` stylesheets.
+pub fn document_has_resolved_layout(document: &HtmlDocument) -> bool {
+    !document.has_pending_critical_resources()
+        && document.root_node().first_element_child().is_some()
+        && document.root_element().try_layout_data().is_some()
+}
+
+struct StreamingHtmlSink {
+    document: SharedDocument,
+    deferred: RefCell<DeferredMutations>,
+    errors: RefCell<Vec<Cow<'static, str>>>,
+    quirks_mode: Cell<QuirksMode>,
+}
+
+impl StreamingHtmlSink {
+    fn new(document: SharedDocument) -> Self {
+        Self {
+            document,
+            deferred: RefCell::new(DeferredMutations::default()),
+            errors: RefCell::new(Vec::new()),
+            quirks_mode: Cell::new(QuirksMode::NoQuirks),
+        }
+    }
+
+    fn with_mutator<R>(&self, f: impl FnOnce(&mut DocumentMutator<'_>) -> R) -> R {
+        let mut doc = self.document.borrow_mut();
+        let mut mutator = doc.mutate();
+        let deferred = std::mem::take(&mut *self.deferred.borrow_mut());
+        mutator.restore_deferred(deferred);
+        let result = f(&mut mutator);
+        *self.deferred.borrow_mut() = mutator.take_deferred();
+        result
+    }
+
+    fn flush(&self) {
+        let mut doc = self.document.borrow_mut();
+        let mut mutator = doc.mutate();
+        let deferred = std::mem::take(&mut *self.deferred.borrow_mut());
+        mutator.restore_deferred(deferred);
+    }
+}
+
+fn convert_html5ever_attr(attr: html5ever::Attribute) -> blitz_dom::Attribute {
+    blitz_dom::Attribute {
+        name: attr.name,
+        value: attr.value.to_string(),
+    }
+}
+
+impl TreeSink for StreamingHtmlSink {
+    type Output = ();
+    type Handle = NodeId;
+    type ElemName<'a>
+        = Ref<'a, QualName>
+    where
+        Self: 'a;
+
+    fn finish(self) -> Self::Output {
+        self.flush();
+    }
+
+    fn parse_error(&self, msg: Cow<'static, str>) {
+        self.errors.borrow_mut().push(msg);
+    }
+
+    fn get_document(&self) -> Self::Handle {
+        self.document.borrow().root_node().id
+    }
+
+    fn elem_name<'a>(&'a self, target: &'a Self::Handle) -> Self::ElemName<'a> {
+        Ref::map(self.document.borrow(), |doc| {
+            doc.get_node(*target)
+                .and_then(|node| node.element_data())
+                .map(|element| &element.name)
+                .expect("TreeSink::elem_name called on a non-element node")
+        })
+    }
+
+    fn create_element(
+        &self,
+        name: QualName,
+        attrs: Vec<html5ever::Attribute>,
+        _flags: ElementFlags,
+    ) -> Self::Handle {
+        let attrs = attrs.into_iter().map(convert_html5ever_attr).collect();
+        self.with_mutator(|mutr| mutr.create_element(name, attrs))
+    }
+
+    fn create_comment(&self, text: StrTendril) -> Self::Handle {
+        self.with_mutator(|mutr| mutr.create_comment_node(&text))
+    }
+
+    fn create_pi(&self, _target: StrTendril, _data: StrTendril) -> Self::Handle {
+        self.with_mutator(|mutr| mutr.create_comment_node(""))
+    }
+
+    fn append(&self, parent_id: &Self::Handle, child: NodeOrText<Self::Handle>) {
+        self.with_mutator(|mutr| match child {
+            NodeOrText::AppendNode(id) => mutr.append_children(*parent_id, &[id]),
+            NodeOrText::AppendText(text) => {
+                let last_child_id = mutr.last_child_id(*parent_id);
+                let appended = last_child_id
+                    .is_some_and(|id| mutr.append_text_to_node(id, &text).is_ok());
+                if !appended {
+                    let new_child_id = mutr.create_text_node(&text);
+                    mutr.append_children(*parent_id, &[new_child_id]);
+                }
+            }
+        });
+    }
+
+    fn append_before_sibling(&self, sibling_id: &Self::Handle, new_node: NodeOrText<Self::Handle>) {
+        self.with_mutator(|mutr| match new_node {
+            NodeOrText::AppendNode(id) => mutr.insert_nodes_before(*sibling_id, &[id]),
+            NodeOrText::AppendText(text) => {
+                let previous_sibling_id = mutr.previous_sibling_id(*sibling_id);
+                let appended = previous_sibling_id
+                    .is_some_and(|id| mutr.append_text_to_node(id, &text).is_ok());
+                if !appended {
+                    let new_child_id = mutr.create_text_node(&text);
+                    mutr.insert_nodes_before(*sibling_id, &[new_child_id]);
+                }
+            }
+        });
+    }
+
+    fn append_based_on_parent_node(
+        &self,
+        element: &Self::Handle,
+        prev_element: &Self::Handle,
+        child: NodeOrText<Self::Handle>,
+    ) {
+        let has_parent = self.with_mutator(|mutr| mutr.node_has_parent(*element));
+        if has_parent {
+            self.append_before_sibling(element, child);
+        } else {
+            self.append(prev_element, child);
+        }
+    }
+
+    fn append_doctype_to_document(
+        &self,
+        _name: StrTendril,
+        _public_id: StrTendril,
+        _system_id: StrTendril,
+    ) {
+    }
+
+    fn get_template_contents(&self, target: &Self::Handle) -> Self::Handle {
+        self.with_mutator(|mutr| mutr.template_contents(*target))
+    }
+
+    fn same_node(&self, x: &Self::Handle, y: &Self::Handle) -> bool {
+        x == y
+    }
+
+    fn set_quirks_mode(&self, mode: QuirksMode) {
+        self.quirks_mode.set(mode);
+    }
+
+    fn add_attrs_if_missing(&self, target: &Self::Handle, attrs: Vec<html5ever::Attribute>) {
+        let attrs = attrs.into_iter().map(convert_html5ever_attr).collect();
+        self.with_mutator(|mutr| mutr.add_attrs_if_missing(*target, attrs));
+    }
+
+    fn remove_from_parent(&self, target: &Self::Handle) {
+        self.with_mutator(|mutr| mutr.remove_node(*target));
+    }
+
+    fn reparent_children(&self, old_parent_id: &Self::Handle, new_parent_id: &Self::Handle) {
+        self.with_mutator(|mutr| mutr.reparent_children(*old_parent_id, *new_parent_id));
+    }
+}
+
+struct IncrementalHtmlParser {
+    decoder: Option<Utf8LossyDecoder<html5ever::Parser<StreamingHtmlSink>>>,
+}
+
+impl IncrementalHtmlParser {
+    fn new(document: SharedDocument) -> Self {
+        let opts = ParseOpts {
+            tokenizer: TokenizerOpts::default(),
+            tree_builder: TreeBuilderOpts {
+                exact_errors: false,
+                scripting_enabled: false,
+                iframe_srcdoc: false,
+                drop_doctype: true,
+                quirks_mode: QuirksMode::NoQuirks,
+            },
+        };
+        let parser = html5ever::parse_document(StreamingHtmlSink::new(document), opts).from_utf8();
+        Self {
+            decoder: Some(parser),
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Some(decoder) = self.decoder.as_mut() {
+            let mut tendril = ByteTendril::new();
+            tendril.push_slice(bytes);
+            <Utf8LossyDecoder<_> as TendrilSink<TendrilBytes>>::process(decoder, tendril);
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Some(decoder) = self.decoder.as_ref() {
+            decoder.inner_sink.tokenizer.sink.sink.flush();
+        }
+    }
+
+    fn finish(&mut self) {
+        if let Some(decoder) = self.decoder.take() {
+            <Utf8LossyDecoder<_> as TendrilSink<TendrilBytes>>::finish(decoder);
+        }
+    }
+}
+
+enum DocumentStreamMessage {
+    Head {
+        effective_location: PageLocation,
+        is_xml: bool,
+    },
+    Chunk(Bytes),
+    Finished,
+    Error(HttpRequestError),
+}
+
+fn is_xml_content_type(content_type: Option<&str>) -> bool {
+    let Some(content_type) = content_type else {
+        return false;
+    };
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        mime.as_str(),
+        "application/xhtml+xml" | "application/xml" | "text/xml"
+    )
+}
+
+struct StreamCancellation(watch::Sender<bool>);
+
+impl StreamCancellation {
+    fn cancel(&self) {
+        let _ = self.0.send(true);
+    }
+}
+
+impl Drop for StreamCancellation {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+pub struct PendingHttpNavigation {
+    receiver: mpsc::UnboundedReceiver<DocumentStreamMessage>,
+    cancellation: StreamCancellation,
+}
+
+pub enum NavigationPoll {
+    Ready {
+        document: SharedDocument,
+        effective_location: PageLocation,
+        stream: ActiveHtmlStream,
+    },
+    Error(String),
+}
+
+impl PendingHttpNavigation {
+    pub fn start(location: PageLocation) -> anyhow::Result<Self> {
+        let runtime = shared_http_runtime().map_err(anyhow::Error::new)?;
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let (cancellation, mut cancellation_rx) = watch::channel(false);
+        let base_location = location.clone();
+
+        runtime.spawn(async move {
+            let mut response =
+                match open_http_response_cancellable(&location.url, &mut cancellation_rx).await {
+                    Ok(response) => response,
+                    Err(HttpRequestError::Cancelled) => return,
+                    Err(error) => {
+                        let _ = sender.send(DocumentStreamMessage::Error(error));
+                        return;
+                    }
+                };
+
+            if !(200..300).contains(&response.head.status) {
+                let _ = sender.send(DocumentStreamMessage::Error(
+                    HttpRequestError::HttpStatus(response.head.status),
+                ));
+                return;
+            }
+
+            let mut effective_location = base_location;
+            effective_location.url = response.head.final_url.clone();
+            let is_xml = is_xml_content_type(response.head.content_type.as_deref());
+            if sender
+                .send(DocumentStreamMessage::Head {
+                    effective_location,
+                    is_xml,
+                })
+                .is_err()
+            {
+                return;
+            }
+
+            loop {
+                match next_chunk_cancellable(&mut response, &mut cancellation_rx).await {
+                    Ok(Some(chunk)) => {
+                        if sender.send(DocumentStreamMessage::Chunk(chunk)).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = sender.send(DocumentStreamMessage::Finished);
+                        return;
+                    }
+                    Err(HttpRequestError::Cancelled) => return,
+                    Err(error) => {
+                        let _ = sender.send(DocumentStreamMessage::Error(error));
+                        return;
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            receiver,
+            cancellation: StreamCancellation(cancellation),
+        })
+    }
+
+    pub fn poll(mut self, cols: u16, rows: u16) -> Result<NavigationPoll, Self> {
+        match self.receiver.try_recv() {
+            Ok(DocumentStreamMessage::Head {
+                effective_location,
+                is_xml,
+            }) => {
+                let document = match empty_reader_document(&effective_location, cols, rows) {
+                    Ok(doc) => Rc::new(RefCell::new(doc)),
+                    Err(error) => return Ok(NavigationPoll::Error(error.to_string())),
+                };
+                let parser = (!is_xml).then(|| IncrementalHtmlParser::new(Rc::clone(&document)));
+                let xml_buffer = is_xml.then(Vec::new);
+                let stream = ActiveHtmlStream {
+                    receiver: self.receiver,
+                    cancellation: self.cancellation,
+                    document: Rc::clone(&document),
+                    effective_location: effective_location.clone(),
+                    cols,
+                    rows,
+                    parser,
+                    xml_buffer,
+                    finished: false,
+                };
+                Ok(NavigationPoll::Ready {
+                    document,
+                    effective_location,
+                    stream,
+                })
+            }
+            Ok(DocumentStreamMessage::Error(error)) => {
+                Ok(NavigationPoll::Error(error.to_string()))
+            }
+            Ok(DocumentStreamMessage::Chunk(_)) | Ok(DocumentStreamMessage::Finished) => {
+                Ok(NavigationPoll::Error("HTTP stream missing response head".into()))
+            }
+            Err(mpsc::error::TryRecvError::Empty) => Err(self),
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                Ok(NavigationPoll::Error("HTTP navigation disconnected".into()))
+            }
+        }
+    }
+
+    pub fn cancel(self) {
+        self.cancellation.cancel();
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct StreamPollResult {
+    pub changed: bool,
+    pub finished: bool,
+    pub error: Option<String>,
+}
+
+pub struct ActiveHtmlStream {
+    receiver: mpsc::UnboundedReceiver<DocumentStreamMessage>,
+    cancellation: StreamCancellation,
+    document: SharedDocument,
+    effective_location: PageLocation,
+    cols: u16,
+    rows: u16,
+    parser: Option<IncrementalHtmlParser>,
+    xml_buffer: Option<Vec<u8>>,
+    finished: bool,
+}
+
+impl ActiveHtmlStream {
+    pub fn set_terminal_size(&mut self, cols: u16, rows: u16) {
+        self.cols = cols;
+        self.rows = rows;
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    pub fn cancel(self) {
+        self.cancellation.cancel();
+    }
+
+    pub fn poll_batch(&mut self) -> StreamPollResult {
+        if self.finished {
+            return StreamPollResult::default();
+        }
+        let mut result = StreamPollResult::default();
+        let mut fed_chunks = false;
+        let mut batch_bytes = 0usize;
+        let batch_started = Instant::now();
+
+        loop {
+            match self.receiver.try_recv() {
+                Ok(DocumentStreamMessage::Chunk(chunk)) => {
+                    batch_bytes += chunk.len();
+                    if let Some(parser) = self.parser.as_mut() {
+                        parser.feed(&chunk);
+                        fed_chunks = true;
+                    } else if let Some(xml) = self.xml_buffer.as_mut() {
+                        xml.extend_from_slice(&chunk);
+                    }
+                    if batch_bytes >= HTML_STREAM_BATCH_MAX_BYTES
+                        || batch_started.elapsed() >= HTML_STREAM_BATCH_MAX_DURATION
+                    {
+                        break;
+                    }
+                }
+                Ok(DocumentStreamMessage::Finished) => {
+                    if let Some(parser) = self.parser.as_mut() {
+                        parser.finish();
+                        result.changed = true;
+                    } else if let Some(xml) = self.xml_buffer.take() {
+                        let text = String::from_utf8_lossy(&xml);
+                        if let Ok(config) =
+                            reader_document_config(&self.effective_location, self.cols, self.rows)
+                        {
+                            let mut parsed = HtmlDocument::from_xml(&text, config);
+                            crate::configure_terminal_text_layout(&mut parsed);
+                            *self.document.borrow_mut() = parsed;
+                            result.changed = true;
+                        }
+                    }
+                    self.finished = true;
+                    result.finished = true;
+                    return result;
+                }
+                Ok(DocumentStreamMessage::Error(error)) => {
+                    if let Some(parser) = self.parser.as_mut() {
+                        parser.flush();
+                    }
+                    self.finished = true;
+                    result.changed = fed_chunks;
+                    result.finished = true;
+                    result.error = Some(error.to_string());
+                    return result;
+                }
+                Ok(DocumentStreamMessage::Head { .. }) => {}
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    if let Some(parser) = self.parser.as_mut() {
+                        parser.finish();
+                        result.changed = true;
+                    }
+                    self.finished = true;
+                    result.finished = true;
+                    return result;
+                }
+            }
+        }
+
+        if fed_chunks {
+            if let Some(parser) = self.parser.as_mut() {
+                parser.flush();
+            }
+            result.changed = true;
+        }
+        result
     }
 }
 
@@ -1839,6 +2381,689 @@ mod tests {
             server.count("/queued.png"),
             0,
             "provider drop must discard unstarted requests"
+        );
+    }
+
+    struct Gate {
+        open: AtomicBool,
+    }
+
+    impl Gate {
+        fn closed() -> Arc<Self> {
+            Arc::new(Self {
+                open: AtomicBool::new(false),
+            })
+        }
+
+        fn release(&self) {
+            self.open.store(true, Ordering::Release);
+        }
+
+        fn wait(&self, stopping: &AtomicBool, peer_closed: Option<&AtomicBool>) -> bool {
+            while !self.open.load(Ordering::Acquire) {
+                if stopping.load(Ordering::Acquire) {
+                    return false;
+                }
+                if peer_closed.is_some_and(|closed| closed.load(Ordering::Acquire)) {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            true
+        }
+    }
+
+    struct GatedRoute {
+        content_type: &'static str,
+        prefix: Vec<u8>,
+        tail: Vec<u8>,
+        gate: Option<Arc<Gate>>,
+        hold_before_head: bool,
+        chunked: bool,
+        on_served: Option<Arc<AtomicBool>>,
+        on_peer_closed: Option<Arc<AtomicBool>>,
+    }
+
+    struct GatedServer {
+        address: SocketAddr,
+        stopping: Arc<AtomicBool>,
+        requests: Arc<Mutex<HashMap<String, usize>>>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl GatedServer {
+        fn new(handler: impl Fn(&str) -> Option<GatedRoute> + Send + Sync + 'static) -> Self {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let stopping = Arc::new(AtomicBool::new(false));
+            let requests = Arc::new(Mutex::new(HashMap::new()));
+            let stopping_for_thread = Arc::clone(&stopping);
+            let requests_for_thread = Arc::clone(&requests);
+            let handler = Arc::new(handler);
+            let thread = std::thread::spawn(move || {
+                while !stopping_for_thread.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let stopping = Arc::clone(&stopping_for_thread);
+                            let requests = Arc::clone(&requests_for_thread);
+                            let handler = Arc::clone(&handler);
+                            std::thread::spawn(move || {
+                                serve_gated_connection(stream, stopping, requests, handler.as_ref());
+                            });
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                address,
+                stopping,
+                requests,
+                thread: Some(thread),
+            }
+        }
+
+        fn location(&self, path: &str) -> PageLocation {
+            PageLocation::from_url(
+                Url::parse(&format!("http://{}{}", self.address, path)).unwrap(),
+            )
+            .unwrap()
+        }
+
+        fn count(&self, path: &str) -> usize {
+            self.requests
+                .lock()
+                .unwrap()
+                .get(path)
+                .copied()
+                .unwrap_or_default()
+        }
+    }
+
+    impl Drop for GatedServer {
+        fn drop(&mut self) {
+            self.stopping.store(true, Ordering::Release);
+            let _ = TcpStream::connect(self.address);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn serve_gated_connection(
+        mut stream: TcpStream,
+        stopping: Arc<AtomicBool>,
+        requests: Arc<Mutex<HashMap<String, usize>>>,
+        handler: &(dyn Fn(&str) -> Option<GatedRoute> + Send + Sync),
+    ) {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
+        let Ok(reader_stream) = stream.try_clone() else {
+            return;
+        };
+        let mut reader = BufReader::new(reader_stream);
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line).unwrap_or_default() == 0 {
+            return;
+        }
+        let Some(raw_path) = request_line.split_whitespace().nth(1) else {
+            return;
+        };
+        let path = raw_path.split('?').next().unwrap_or(raw_path).to_string();
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) if line == "\r\n" => break,
+                Ok(_) => {}
+            }
+        }
+        *requests.lock().unwrap().entry(path.clone()).or_default() += 1;
+
+        let Some(route) = handler(&path) else {
+            let _ = write!(
+                stream,
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.flush();
+            return;
+        };
+
+        if route.hold_before_head
+            && let Some(gate) = &route.gate
+            && !gate.wait(&stopping, None)
+        {
+            return;
+        }
+
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nConnection: close\r\n",
+            route.content_type
+        );
+        if route.chunked {
+            let _ = write!(stream, "Transfer-Encoding: chunked\r\n\r\n");
+            if !route.prefix.is_empty() {
+                let _ = write!(stream, "{:X}\r\n", route.prefix.len());
+                let _ = stream.write_all(&route.prefix);
+                let _ = write!(stream, "\r\n");
+            }
+        } else {
+            let total = route.prefix.len() + route.tail.len();
+            let _ = write!(stream, "Content-Length: {total}\r\n\r\n");
+            let _ = stream.write_all(&route.prefix);
+        }
+        let _ = stream.flush();
+        if let Some(flag) = &route.on_served {
+            flag.store(true, Ordering::Release);
+        }
+
+        if !route.hold_before_head
+            && let Some(gate) = &route.gate
+        {
+            while !gate.open.load(Ordering::Acquire) {
+                if stopping.load(Ordering::Acquire) {
+                    return;
+                }
+                let mut probe = [0_u8; 1];
+                match reader.read(&mut probe) {
+                    Ok(0) => {
+                        if let Some(flag) = &route.on_peer_closed {
+                            flag.store(true, Ordering::Release);
+                        }
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => {
+                        if let Some(flag) = &route.on_peer_closed {
+                            flag.store(true, Ordering::Release);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+
+        if route.chunked {
+            if !route.tail.is_empty() {
+                let _ = write!(stream, "{:X}\r\n", route.tail.len());
+                let _ = stream.write_all(&route.tail);
+                let _ = write!(stream, "\r\n");
+            }
+            let _ = write!(stream, "0\r\n\r\n");
+        } else {
+            let _ = stream.write_all(&route.tail);
+        }
+        let _ = stream.flush();
+    }
+
+    fn open_streaming(
+        location: PageLocation,
+        cols: u16,
+        rows: u16,
+    ) -> (SharedDocument, ActiveHtmlStream) {
+        let mut pending = PendingHttpNavigation::start(location).unwrap();
+        let started = Instant::now();
+        loop {
+            match pending.poll(cols, rows) {
+                Ok(NavigationPoll::Ready {
+                    document, stream, ..
+                }) => return (document, stream),
+                Ok(NavigationPoll::Error(err)) => panic!("unexpected navigation error: {err}"),
+                Err(next) => {
+                    assert!(
+                        started.elapsed() < Duration::from_secs(2),
+                        "timed out waiting for response head"
+                    );
+                    pending = next;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    fn pump_stream_until(
+        document: &SharedDocument,
+        stream: &mut ActiveHtmlStream,
+        timeout: Duration,
+        mut predicate: impl FnMut(&HtmlDocument, &ActiveHtmlStream) -> bool,
+    ) -> bool {
+        let started = Instant::now();
+        while started.elapsed() < timeout {
+            let batch = stream.poll_batch();
+            if batch.changed {
+                document.borrow_mut().resolve(0.0);
+            } else {
+                let mut doc = document.borrow_mut();
+                doc.handle_messages();
+                if !doc.has_pending_critical_resources() && doc.root_node().first_element_child().is_some() {
+                    doc.resolve(0.0);
+                }
+            }
+            if predicate(&document.borrow(), stream) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    #[test]
+    fn progressive_plain_stream_paints_and_activates_early_link_before_tail() {
+        let tail_gate = Gate::closed();
+        let tail_gate_route = Arc::clone(&tail_gate);
+        let peer_closed = Arc::new(AtomicBool::new(false));
+        let peer_closed_route = Arc::clone(&peer_closed);
+
+        let prefix = concat!(
+            "<!doctype html><html><head><meta charset=\"utf-8\">",
+            "<style>html,body{margin:0;background:#fff;color:#141e28}main{padding:20px}</style>",
+            "</head><body><main>",
+            "<h1 id=\"early-heading\">Progressive loading before the tail</h1>",
+            "<p id=\"early-paragraph\">This paragraph arrived before the tail.</p>",
+            "<a id=\"early-link\" href=\"/destination\">Open the early destination</a>"
+        )
+        .as_bytes()
+        .to_vec();
+        let tail = b"<p id=\"tail-paragraph\">The held tail arrived.</p></main></body></html>".to_vec();
+
+        let server = GatedServer::new(move |path| match path {
+            "/case/plain" => Some(GatedRoute {
+                content_type: "text/html; charset=utf-8",
+                prefix: prefix.clone(),
+                tail: tail.clone(),
+                gate: Some(Arc::clone(&tail_gate_route)),
+                hold_before_head: false,
+                chunked: true,
+                on_served: None,
+                on_peer_closed: Some(Arc::clone(&peer_closed_route)),
+            }),
+            _ => None,
+        });
+
+        let (document, mut stream) = open_streaming(server.location("/case/plain"), 127, 39);
+        assert!(
+            pump_stream_until(&document, &mut stream, Duration::from_secs(2), |doc, _| {
+                document_has_resolved_layout(doc)
+            }),
+            "prefix should render before tail arrives"
+        );
+        assert!(!stream.is_finished(), "tail must still be held");
+
+        let link_id = document
+            .borrow()
+            .query_selector("#early-link")
+            .unwrap()
+            .unwrap();
+        let screen = renderer::render_document_at_scroll(&document.borrow(), 127, 39, "plain", 0.0);
+        let text = (0..38)
+            .map(|row| screen.row_text(row))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Progressive loading before the tail"), "{text}");
+        assert!(text.contains("This paragraph arrived before the tail."), "{text}");
+        assert!(text.contains("Open the early destination"), "{text}");
+        assert!(
+            (0..38).any(|row| (0..126).any(|col| screen.link_at(col, row) == Some(link_id))),
+            "early link must have clickable cells before tail arrives:\n{text}"
+        );
+
+        // Keep focus and append tail cleanly.
+        document.borrow_mut().set_focus_to(link_id);
+        tail_gate.release();
+        assert!(
+            pump_stream_until(&document, &mut stream, Duration::from_secs(2), |doc, s| {
+                s.is_finished() && doc.query_selector("#tail-paragraph").unwrap().is_some()
+            }),
+            "tail paragraph should stream into the same document"
+        );
+        assert_eq!(
+            document.borrow().get_focussed_node_id(),
+            Some(link_id),
+            "streaming the tail must preserve existing focus"
+        );
+    }
+
+    #[test]
+    fn progressive_matching_css_and_import_block_first_paint_until_ready() {
+        let matching_gate = Gate::closed();
+        let discovered_gate = Gate::closed();
+        let tail_gate = Gate::closed();
+        let matching_gate_route = Arc::clone(&matching_gate);
+        let discovered_gate_route = Arc::clone(&discovered_gate);
+        let tail_gate_route = Arc::clone(&tail_gate);
+
+        let prefix = concat!(
+            "<!doctype html><html><head><meta charset=\"utf-8\">",
+            "<style>html,body{margin:0;background:#fff;color:#141e28}</style>",
+            "<link rel=\"stylesheet\" href=\"/gate/matching.css\">",
+            "</head><body><main>",
+            "<h1 id=\"early-heading\">Styled progressive heading</h1>",
+            "<p id=\"early-paragraph\">Styled paragraph before tail.</p>"
+        )
+        .as_bytes()
+        .to_vec();
+        let tail = b"<p id=\"tail-paragraph\">Tail after CSS.</p></main></body></html>".to_vec();
+
+        let server = GatedServer::new(move |path| match path {
+            "/case/matching-css" => Some(GatedRoute {
+                content_type: "text/html; charset=utf-8",
+                prefix: prefix.clone(),
+                tail: tail.clone(),
+                gate: Some(Arc::clone(&tail_gate_route)),
+                hold_before_head: false,
+                chunked: true,
+                on_served: None,
+                on_peer_closed: None,
+            }),
+            "/gate/matching.css" => Some(GatedRoute {
+                content_type: "text/css; charset=utf-8",
+                prefix: b"@import url(\"/assets/discovered.css\");\nbody{background:rgb(255,238,238)}\n#early-paragraph{color:rgb(192,0,0)}".to_vec(),
+                tail: Vec::new(),
+                gate: Some(Arc::clone(&matching_gate_route)),
+                hold_before_head: true,
+                chunked: false,
+                on_served: None,
+                on_peer_closed: None,
+            }),
+            "/assets/discovered.css" => Some(GatedRoute {
+                content_type: "text/css; charset=utf-8",
+                prefix: b"#early-paragraph{font-weight:700}".to_vec(),
+                tail: Vec::new(),
+                gate: Some(Arc::clone(&discovered_gate_route)),
+                hold_before_head: true,
+                chunked: false,
+                on_served: None,
+                on_peer_closed: None,
+            }),
+            _ => None,
+        });
+
+        let (document, mut stream) =
+            open_streaming(server.location("/case/matching-css"), 127, 39);
+        assert!(
+            pump_stream_until(&document, &mut stream, Duration::from_secs(2), |doc, _| {
+                doc.query_selector("#early-paragraph").unwrap().is_some()
+            }),
+            "DOM nodes should parse while matching CSS is held"
+        );
+        assert!(
+            document.borrow().has_pending_critical_resources(),
+            "matching head stylesheet must hold critical status"
+        );
+        assert!(
+            !document_has_resolved_layout(&document.borrow()),
+            "first paint/layout must wait for matching head stylesheet"
+        );
+
+        matching_gate.release();
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(2) && server.count("/assets/discovered.css") == 0 {
+            document.borrow_mut().handle_messages();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(server.count("/assets/discovered.css"), 1);
+        document.borrow_mut().resolve(0.0);
+        assert!(
+            document.borrow().has_pending_critical_resources(),
+            "critical @import discovered.css must continue blocking first paint until loaded"
+        );
+        assert!(!document_has_resolved_layout(&document.borrow()));
+
+        discovered_gate.release();
+        assert!(
+            pump_stream_until(&document, &mut stream, Duration::from_secs(2), |doc, _| {
+                document_has_resolved_layout(doc)
+            }),
+            "first layout should run once matching.css and @import discovered.css finish, while tail is held"
+        );
+        assert!(!stream.is_finished(), "tail should still be held");
+        let p_id = document
+            .borrow()
+            .query_selector("#early-paragraph")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            document.borrow().resolved_style_value(p_id, "color"),
+            "rgb(192, 0, 0)"
+        );
+        assert_eq!(
+            document.borrow().resolved_style_value(p_id, "font-weight"),
+            "700"
+        );
+        tail_gate.release();
+    }
+
+    #[test]
+    fn progressive_print_css_and_held_image_do_not_block_first_paint() {
+        let print_gate = Gate::closed();
+        let image_gate = Gate::closed();
+        let tail_gate = Gate::closed();
+        let print_gate_route = Arc::clone(&print_gate);
+        let image_gate_route = Arc::clone(&image_gate);
+        let tail_gate_route = Arc::clone(&tail_gate);
+
+        let prefix = concat!(
+            "<!doctype html><html><head><meta charset=\"utf-8\">",
+            "<style>html,body{margin:0;background:#fff;color:#141e28}</style>",
+            "<link rel=\"stylesheet\" media=\"print\" href=\"/gate/print.css\">",
+            "</head><body><main>",
+            "<p id=\"early-paragraph\">Nonblocking print CSS and held image.</p>",
+            "<img id=\"held-image\" alt=\"Held local image\" src=\"/gate/image.svg\">"
+        )
+        .as_bytes()
+        .to_vec();
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"48\" height=\"32\"><rect width=\"48\" height=\"32\" fill=\"#284d76\"/></svg>".to_vec();
+
+        let server = GatedServer::new(move |path| match path {
+            "/case/nonblocking" => Some(GatedRoute {
+                content_type: "text/html; charset=utf-8",
+                prefix: prefix.clone(),
+                tail: b"</main></body></html>".to_vec(),
+                gate: Some(Arc::clone(&tail_gate_route)),
+                hold_before_head: false,
+                chunked: true,
+                on_served: None,
+                on_peer_closed: None,
+            }),
+            "/gate/print.css" => Some(GatedRoute {
+                content_type: "text/css; charset=utf-8",
+                prefix: b"#early-paragraph{color:rgb(0,140,0)}".to_vec(),
+                tail: Vec::new(),
+                gate: Some(Arc::clone(&print_gate_route)),
+                hold_before_head: true,
+                chunked: false,
+                on_served: None,
+                on_peer_closed: None,
+            }),
+            "/gate/image.svg" => Some(GatedRoute {
+                content_type: "image/svg+xml",
+                prefix: svg.clone(),
+                tail: Vec::new(),
+                gate: Some(Arc::clone(&image_gate_route)),
+                hold_before_head: true,
+                chunked: false,
+                on_served: None,
+                on_peer_closed: None,
+            }),
+            _ => None,
+        });
+
+        let (document, mut stream) =
+            open_streaming(server.location("/case/nonblocking"), 127, 39);
+        assert!(
+            pump_stream_until(&document, &mut stream, Duration::from_secs(2), |doc, _| {
+                document_has_resolved_layout(doc)
+            }),
+            "print-only CSS and held image must not delay first paint"
+        );
+        let p_id = document
+            .borrow()
+            .query_selector("#early-paragraph")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            document.borrow().resolved_style_value(p_id, "color"),
+            "rgb(20, 30, 40)"
+        );
+
+        print_gate.release();
+        image_gate.release();
+        tail_gate.release();
+        assert!(
+            pump_stream_until(&document, &mut stream, Duration::from_secs(2), |doc, s| {
+                s.is_finished() && doc.stylesheet_generation() > 1 && {
+                    let img = doc.query_selector("#held-image").unwrap().unwrap();
+                    doc.get_node(img)
+                        .and_then(|n| n.element_data())
+                        .and_then(|e| e.svg_data())
+                        .is_some()
+                }
+            }),
+            "held print stylesheet and SVG should finish cleanly"
+        );
+        // Print stylesheet must not apply to screen device even after loading.
+        assert_eq!(
+            document.borrow().resolved_style_value(p_id, "color"),
+            "rgb(20, 30, 40)"
+        );
+    }
+
+    #[test]
+    fn dropping_active_html_stream_cancels_held_response_promptly() {
+        let tail_gate = Gate::closed();
+        let tail_gate_route = Arc::clone(&tail_gate);
+        let peer_closed = Arc::new(AtomicBool::new(false));
+        let peer_closed_route = Arc::clone(&peer_closed);
+
+        let server = GatedServer::new(move |path| match path {
+            "/held" => Some(GatedRoute {
+                content_type: "text/html; charset=utf-8",
+                prefix: b"<!doctype html><html><body><p id=\"early\">Early</p>".to_vec(),
+                tail: b"<p>Tail</p></body></html>".to_vec(),
+                gate: Some(Arc::clone(&tail_gate_route)),
+                hold_before_head: false,
+                chunked: true,
+                on_served: None,
+                on_peer_closed: Some(Arc::clone(&peer_closed_route)),
+            }),
+            _ => None,
+        });
+
+        let (document, mut stream) = open_streaming(server.location("/held"), 80, 24);
+        assert!(pump_stream_until(
+            &document,
+            &mut stream,
+            Duration::from_secs(2),
+            |doc, _| doc.query_selector("#early").unwrap().is_some()
+        ));
+
+        drop(stream);
+        assert!(
+            wait_for_flag(&peer_closed, Duration::from_secs(2)),
+            "dropping an active HTML stream must close its server socket before tail release"
+        );
+    }
+
+    #[test]
+    fn streaming_handles_split_utf8_split_style_and_large_immediate_batch() {
+        let large_comment = "x".repeat(1024 * 1024);
+        let html = format!(
+            "<!doctype html><html><head><style>#target{{color:rgb(18,52,86)}}</style></head><body><p id=\"target\">Café — early</p><!-- {large_comment} --><p id=\"tail-sentinel\">FINAL SENTINEL</p></body></html>"
+        );
+        let bytes = html.into_bytes();
+        // Split right through a multi-byte UTF-8 character ("é" or "—") and through <style>.
+        let split_at = bytes
+            .windows(2)
+            .position(|window| window == "é".as_bytes())
+            .map(|index| index + 1)
+            .unwrap();
+        let prefix = bytes[..split_at].to_vec();
+        let tail = bytes[split_at..].to_vec();
+
+        let server = GatedServer::new(move |path| match path {
+            "/large" => Some(GatedRoute {
+                content_type: "text/html; charset=utf-8",
+                prefix: prefix.clone(),
+                tail: tail.clone(),
+                gate: None,
+                hold_before_head: false,
+                chunked: true,
+                on_served: None,
+                on_peer_closed: None,
+            }),
+            _ => None,
+        });
+
+        let started = Instant::now();
+        let (document, mut stream) = open_streaming(server.location("/large"), 80, 24);
+        assert!(
+            pump_stream_until(&document, &mut stream, Duration::from_secs(3), |doc, s| {
+                s.is_finished() && doc.query_selector("#tail-sentinel").unwrap().is_some()
+            }),
+            "1 MiB immediate response should stream and resolve quickly"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "1 MiB response took too long: {:?}",
+            started.elapsed()
+        );
+        let target = document
+            .borrow()
+            .query_selector("#target")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            document.borrow().get_node(target).unwrap().text_content(),
+            "Café — early"
+        );
+        assert_eq!(
+            document.borrow().resolved_style_value(target, "color"),
+            "rgb(18, 52, 86)"
+        );
+    }
+
+    #[test]
+    fn critical_import_404_does_not_block_first_paint_forever() {
+        let server = GatedServer::new(move |path| match path {
+            "/broken-import" => Some(GatedRoute {
+                content_type: "text/html; charset=utf-8",
+                prefix: b"<!doctype html><html><head><link rel=\"stylesheet\" href=\"/parent.css\"></head><body><p id=\"ok\">Readable</p></body></html>".to_vec(),
+                tail: Vec::new(),
+                gate: None,
+                hold_before_head: false,
+                chunked: false,
+                on_served: None,
+                on_peer_closed: None,
+            }),
+            "/parent.css" => Some(GatedRoute {
+                content_type: "text/css; charset=utf-8",
+                prefix: b"@import url(\"/missing.css\");\np{color:rgb(10,20,30)}".to_vec(),
+                tail: Vec::new(),
+                gate: None,
+                hold_before_head: false,
+                chunked: false,
+                on_served: None,
+                on_peer_closed: None,
+            }),
+            _ => None,
+        });
+
+        let (document, mut stream) =
+            open_streaming(server.location("/broken-import"), 80, 24);
+        assert!(
+            pump_stream_until(&document, &mut stream, Duration::from_secs(2), |doc, _| {
+                document_has_resolved_layout(doc)
+            }),
+            "404 on @import inside critical stylesheet must clear pending_critical_resources"
         );
     }
 }

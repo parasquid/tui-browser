@@ -6,8 +6,9 @@ use blitz_tui_browser::element_rect;
 use blitz_tui_browser::{
     SharedDocument, layout_position, load_document,
     reader::{
-        BrowserHistory, LinkTarget, PageLocation, load_location, load_location_with_final_url,
-        resource_completion_generation,
+        ActiveHtmlStream, BrowserHistory, LinkTarget, NavigationPoll, PageLocation,
+        PendingHttpNavigation, document_has_resolved_layout, empty_reader_document, load_location,
+        load_location_with_final_url, resource_completion_generation,
     },
     renderer,
     runtime::PageRuntime,
@@ -60,36 +61,144 @@ impl Drop for TerminalGuard {
     }
 }
 
+enum NavigationKind {
+    Initial,
+    FollowLink,
+    Reload,
+    History { backward: bool },
+}
+
+struct InflightNavigation {
+    pending: PendingHttpNavigation,
+    kind: NavigationKind,
+    restore_scroll: Option<(f64, Vec<(u64, f64)>)>,
+}
+
+struct StreamingState {
+    inflight: Option<InflightNavigation>,
+    active_stream: Option<ActiveHtmlStream>,
+    pending_scroll_restore: Option<(f64, Vec<(u64, f64)>)>,
+    page_has_painted: bool,
+    status_is_transient: bool,
+}
+
+impl StreamingState {
+    fn reset_for_synchronous_document(&mut self) {
+        self.inflight = None;
+        self.active_stream = None;
+        self.pending_scroll_restore = None;
+        self.page_has_painted = true;
+        self.status_is_transient = false;
+    }
+
+    fn start_http_navigation(
+        &mut self,
+        location: PageLocation,
+        kind: NavigationKind,
+        restore_scroll: Option<(f64, Vec<(u64, f64)>)>,
+    ) -> Result<(), String> {
+        self.inflight = None;
+        self.active_stream = None;
+        match PendingHttpNavigation::start(location) {
+            Ok(pending) => {
+                self.inflight = Some(InflightNavigation {
+                    pending,
+                    kind,
+                    restore_scroll,
+                });
+                Ok(())
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+}
+
+fn loading_status_label(location: &PageLocation) -> String {
+    let target = location
+        .url
+        .host_str()
+        .filter(|host| !host.is_empty())
+        .unwrap_or(location.url.as_str());
+    format!("Loading {target}...")
+}
+
 fn main() -> anyhow::Result<()> {
     let mut observed_resource_generation = resource_completion_generation();
     let (cols, rows) = terminal::size().context("read terminal size")?;
     let target = parse_target()?;
-    let (document, mut history, mut runtime, mut status) = if let Some(location) = target {
-        let (opened, effective_location) = load_location_with_final_url(&location, cols, rows)?;
-        let document = Rc::new(RefCell::new(opened));
-        let status = page_label(&document, &effective_location);
-        (
-            document,
-            Some(BrowserHistory::new(effective_location)),
-            None,
-            status,
-        )
-    } else {
-        let document: SharedDocument = Rc::new(RefCell::new(load_document(cols, rows)));
-        let page_script = {
-            let document = document.borrow();
-            let script_id = document
-                .query_selector("script")
-                .map_err(|error| anyhow::anyhow!("find demo script: {error:?}"))?
-                .context("demo page has no script element")?;
-            document
-                .get_node(script_id)
-                .context("read demo script node")?
-                .text_content()
+    let (mut document, mut history, mut runtime, mut status, mut streaming) =
+        if let Some(location) = target {
+            if location.resource_root.is_some() {
+                let (opened, effective_location) =
+                    load_location_with_final_url(&location, cols, rows)?;
+                let document = Rc::new(RefCell::new(opened));
+                let status = page_label(&document, &effective_location);
+                (
+                    document,
+                    Some(BrowserHistory::new(effective_location)),
+                    None,
+                    status,
+                    StreamingState {
+                        inflight: None,
+                        active_stream: None,
+                        pending_scroll_restore: None,
+                        page_has_painted: true,
+                        status_is_transient: false,
+                    },
+                )
+            } else {
+                let placeholder = Rc::new(RefCell::new(empty_reader_document(&location, cols, rows)?));
+                let mut streaming = StreamingState {
+                    inflight: None,
+                    active_stream: None,
+                    pending_scroll_restore: None,
+                    page_has_painted: false,
+                    status_is_transient: true,
+                };
+                let status = match streaming.start_http_navigation(
+                    location.clone(),
+                    NavigationKind::Initial,
+                    None,
+                ) {
+                    Ok(()) => loading_status_label(&location),
+                    Err(error) => format!("Could not open page: {error}"),
+                };
+                (
+                    placeholder,
+                    Some(BrowserHistory::new(location)),
+                    None,
+                    status,
+                    streaming,
+                )
+            }
+        } else {
+            let document: SharedDocument = Rc::new(RefCell::new(load_document(cols, rows)));
+            let page_script = {
+                let document = document.borrow();
+                let script_id = document
+                    .query_selector("script")
+                    .map_err(|error| anyhow::anyhow!("find demo script: {error:?}"))?
+                    .context("demo page has no script element")?;
+                document
+                    .get_node(script_id)
+                    .context("read demo script node")?
+                    .text_content()
+            };
+            let runtime = PageRuntime::new(document.clone(), page_script)?;
+            (
+                document,
+                None,
+                Some(runtime),
+                format!("{cols}×{rows}"),
+                StreamingState {
+                    inflight: None,
+                    active_stream: None,
+                    pending_scroll_restore: None,
+                    page_has_painted: true,
+                    status_is_transient: false,
+                },
+            )
         };
-        let runtime = PageRuntime::new(document.clone(), page_script)?;
-        (document, None, Some(runtime), format!("{cols}×{rows}"))
-    };
     let _terminal = TerminalGuard::enter()?;
     let mut stdout = io::stdout();
     let mut cols = cols.max(1);
@@ -102,13 +211,107 @@ fn main() -> anyhow::Result<()> {
     let mut pending_viewport_relayout = false;
     let mut scroll_range_cache = ScrollRangeCache::default();
     let mut render_cache = renderer::RenderCache::default();
-    document.borrow_mut().resolve(0.0);
-    let mut last_resource_resolve = Instant::now();
+    if streaming.page_has_painted {
+        document.borrow_mut().resolve(0.0);
+    }
+    let mut last_resource_resolve = Instant::now() - Duration::from_secs(1);
 
     loop {
+        if let Some(inflight) = streaming.inflight.take() {
+            match inflight.pending.poll(cols, rows) {
+                Ok(NavigationPoll::Ready {
+                    document: next_document,
+                    effective_location,
+                    stream,
+                }) => {
+                    match inflight.kind {
+                        NavigationKind::Initial => {
+                            history = Some(BrowserHistory::new(effective_location.clone()));
+                        }
+                        NavigationKind::FollowLink => {
+                            if let Some(history) = history.as_mut() {
+                                save_scroll_position(
+                                    history.current_mut(),
+                                    &document,
+                                    page_scroll_y,
+                                );
+                                history.navigate(effective_location.clone());
+                            }
+                        }
+                        NavigationKind::Reload | NavigationKind::History { .. } => {
+                            if let Some(history) = history.as_mut() {
+                                history.current_mut().location = effective_location.clone();
+                            }
+                        }
+                    }
+                    document = next_document;
+                    page_scroll_y = Some(0.0);
+                    scroll_range_cache = ScrollRangeCache::default();
+                    render_cache = renderer::RenderCache::default();
+                    rendered_generation = None;
+                    pending_viewport_relayout = false;
+                    streaming.active_stream = Some(stream);
+                    streaming.pending_scroll_restore = inflight.restore_scroll;
+                    streaming.page_has_painted = false;
+                    streaming.status_is_transient = true;
+                    status = page_label(&document, &effective_location);
+                    last_resource_resolve = Instant::now() - Duration::from_secs(1);
+                    dirty = true;
+                }
+                Ok(NavigationPoll::Error(error)) => {
+                    if let NavigationKind::History { backward } = inflight.kind
+                        && let Some(history) = history.as_mut()
+                    {
+                        if backward {
+                            history.forward();
+                        } else {
+                            history.back();
+                        }
+                    }
+                    streaming.status_is_transient = false;
+                    status = format!("Could not open page: {error}");
+                    dirty = true;
+                }
+                Err(pending) => {
+                    streaming.inflight = Some(InflightNavigation {
+                        pending,
+                        kind: inflight.kind,
+                        restore_scroll: inflight.restore_scroll,
+                    });
+                }
+            }
+        }
+
+        if let Some(stream) = streaming.active_stream.as_mut() {
+            let batch = stream.poll_batch();
+            if batch.changed {
+                resolve_after_resource_change(
+                    &mut document.borrow_mut(),
+                    &mut pending_viewport_relayout,
+                );
+                if streaming.status_is_transient
+                    && let Some(history) = history.as_ref()
+                {
+                    status = page_label(&document, &history.current().location);
+                }
+                dirty = true;
+            }
+            if let Some(error) = batch.error {
+                streaming.status_is_transient = false;
+                status = format!("Stream error: {error}");
+                dirty = true;
+            }
+            if batch.finished {
+                streaming.active_stream = None;
+            }
+        }
+
         let resource_generation = resource_completion_generation();
+        let has_pending_critical = document.borrow().has_pending_critical_resources();
         if resource_generation != observed_resource_generation
-            && last_resource_resolve.elapsed() >= Duration::from_millis(250)
+            && (has_pending_critical
+                || !streaming.page_has_painted
+                || last_resource_resolve.elapsed() >= Duration::from_millis(50))
         {
             resolve_after_resource_change(
                 &mut document.borrow_mut(),
@@ -118,51 +321,105 @@ fn main() -> anyhow::Result<()> {
             last_resource_resolve = Instant::now();
             dirty = true;
         }
-        let (geometry_generation, stylesheet_generation) = {
+
+        let (geometry_generation, stylesheet_generation, has_pending_critical, has_resolved_layout) = {
             let page = document.borrow();
             (
                 page.tree().geometry_generation(),
                 page.stylesheet_generation(),
+                page.has_pending_critical_resources(),
+                document_has_resolved_layout(&page),
             )
         };
-        let generation = (geometry_generation, stylesheet_generation);
-        if dirty || rendered_generation != Some(generation) {
-            let page = document.borrow();
-            scroll_range_cache.refresh(&page);
-            if let Some(scroll_y) = page_scroll_y.as_mut() {
-                *scroll_y = (*scroll_y).clamp(0.0, scroll_range_cache.range());
+        let ready_to_paint =
+            !has_pending_critical && (streaming.page_has_painted || has_resolved_layout || history.is_none());
+
+        if has_resolved_layout && let Some((target_y, scroll_nodes)) = streaming.pending_scroll_restore.as_ref() {
+            let target_y = *target_y;
+            let scroll_nodes = scroll_nodes.clone();
+            {
+                let mut page = document.borrow_mut();
+                let mut scrolled = false;
+                for &(raw_id, y) in &scroll_nodes {
+                    let id = NodeId::from_u64(raw_id);
+                    if page
+                        .get_node(id)
+                        .is_some_and(|node| node.try_layout_data().is_some() && node.is_scroll_container())
+                    {
+                        page.scroll_to(id, 0.0, y, ScrollBehavior::Instant);
+                        scrolled = true;
+                    }
+                }
+                if scrolled {
+                    page.resolve(0.0);
+                }
+                scroll_range_cache.refresh(&page);
             }
-            let scroll_y = page_scroll_y.unwrap_or_else(|| page.viewport_scroll().y);
-            let mut screen = renderer::render_document_at_scroll_with_cache(
-                &page,
-                cols,
-                rows,
-                &status,
-                scroll_y,
-                &mut render_cache,
-            );
-            if page_scroll_y.is_some() {
-                let scale = page.viewport().scale() as f64;
-                screen.configure_scrollbar(
-                    scroll_range_cache.range(),
-                    f64::from(page.viewport().window_size.1) / scale,
-                );
+            page_scroll_y = Some(target_y.clamp(0.0, scroll_range_cache.range()));
+            if streaming.active_stream.is_none() || scroll_range_cache.range() >= target_y {
+                streaming.pending_scroll_restore = None;
             }
-            drop(page);
-            renderer::draw(&mut stdout, &screen)?;
-            stdout.flush()?;
-            last_screen = Some(screen);
-            rendered_generation = Some(generation);
-            dirty = false;
+            dirty = true;
         }
 
-        if !event::poll(Duration::from_millis(80))? {
+        let generation = (geometry_generation, stylesheet_generation);
+        if dirty || (ready_to_paint && rendered_generation != Some(generation)) {
+            if ready_to_paint {
+                let page = document.borrow();
+                scroll_range_cache.refresh(&page);
+                if let Some(scroll_y) = page_scroll_y.as_mut() {
+                    *scroll_y = (*scroll_y).clamp(0.0, scroll_range_cache.range());
+                }
+                let scroll_y = page_scroll_y.unwrap_or_else(|| page.viewport_scroll().y);
+                let mut screen = renderer::render_document_at_scroll_with_cache(
+                    &page,
+                    cols,
+                    rows,
+                    &status,
+                    scroll_y,
+                    &mut render_cache,
+                );
+                if page_scroll_y.is_some() {
+                    let scale = page.viewport().scale() as f64;
+                    screen.configure_scrollbar(
+                        scroll_range_cache.range(),
+                        f64::from(page.viewport().window_size.1) / scale,
+                    );
+                }
+                drop(page);
+                renderer::draw(&mut stdout, &screen)?;
+                stdout.flush()?;
+                last_screen = Some(screen);
+                rendered_generation = Some(generation);
+                streaming.page_has_painted = true;
+                dirty = false;
+            } else {
+                let screen = renderer::render_status_screen(cols, rows, &status);
+                renderer::draw(&mut stdout, &screen)?;
+                stdout.flush()?;
+                last_screen = Some(screen);
+                dirty = false;
+            }
+        }
+
+        let poll_timeout = if streaming.inflight.is_some()
+            || streaming.active_stream.is_some()
+            || has_pending_critical
+        {
+            Duration::from_millis(10)
+        } else {
+            Duration::from_millis(80)
+        };
+        if !event::poll(poll_timeout)? {
             continue;
         }
         match event::read()? {
             Event::Resize(new_cols, new_rows) => {
                 cols = new_cols.max(1);
                 rows = new_rows.max(1);
+                if let Some(stream) = streaming.active_stream.as_mut() {
+                    stream.set_terminal_size(cols, rows);
+                }
                 resize_for_terminal_mode(
                     &mut document.borrow_mut(),
                     cols,
@@ -170,119 +427,132 @@ fn main() -> anyhow::Result<()> {
                     &mut pending_viewport_relayout,
                     history.is_some(),
                 );
-                status = history
-                    .as_ref()
-                    .map(|history| page_label(&document, &history.current().location))
-                    .unwrap_or_else(|| format!("{cols}×{rows}"));
+                if history.is_none() {
+                    status = format!("{cols}×{rows}");
+                } else if streaming.page_has_painted
+                    && let Some(history) = history.as_ref()
+                {
+                    status = page_label(&document, &history.current().location);
+                }
                 dirty = true;
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('q') => break,
                     KeyCode::Tab => {
-                        document.borrow_mut().focus_next_node();
-                        document.borrow_mut().resolve(0.0);
-                        reveal_focused(&document, &mut page_scroll_y);
+                        if streaming.page_has_painted {
+                            document.borrow_mut().focus_next_node();
+                            document.borrow_mut().resolve(0.0);
+                            reveal_focused(&document, &mut page_scroll_y);
+                        }
                     }
                     KeyCode::PageDown => {
-                        scroll_reading_by(
-                            &document,
-                            -f64::from(rows.saturating_sub(2))
-                                * f64::from(blitz_tui_browser::LINE_HEIGHT_PX),
-                            &mut page_scroll_y,
-                            last_screen
-                                .as_ref()
-                                .and_then(|screen| screen.scroll_target()),
-                            &mut scroll_range_cache,
-                            &mut render_cache,
-                        );
+                        if streaming.page_has_painted {
+                            scroll_reading_by(
+                                &document,
+                                -f64::from(rows.saturating_sub(2))
+                                    * f64::from(blitz_tui_browser::LINE_HEIGHT_PX),
+                                &mut page_scroll_y,
+                                last_screen
+                                    .as_ref()
+                                    .and_then(|screen| screen.scroll_target()),
+                                &mut scroll_range_cache,
+                                &mut render_cache,
+                            );
+                        }
                     }
                     KeyCode::PageUp => {
-                        scroll_reading_by(
-                            &document,
-                            f64::from(rows.saturating_sub(2))
-                                * f64::from(blitz_tui_browser::LINE_HEIGHT_PX),
-                            &mut page_scroll_y,
-                            last_screen
-                                .as_ref()
-                                .and_then(|screen| screen.scroll_target()),
-                            &mut scroll_range_cache,
-                            &mut render_cache,
-                        );
+                        if streaming.page_has_painted {
+                            scroll_reading_by(
+                                &document,
+                                f64::from(rows.saturating_sub(2))
+                                    * f64::from(blitz_tui_browser::LINE_HEIGHT_PX),
+                                &mut page_scroll_y,
+                                last_screen
+                                    .as_ref()
+                                    .and_then(|screen| screen.scroll_target()),
+                                &mut scroll_range_cache,
+                                &mut render_cache,
+                            );
+                        }
                     }
                     KeyCode::Down => {
-                        scroll_reading_by(
-                            &document,
-                            -40.0,
-                            &mut page_scroll_y,
-                            last_screen
-                                .as_ref()
-                                .and_then(|screen| screen.scroll_target()),
-                            &mut scroll_range_cache,
-                            &mut render_cache,
-                        );
+                        if streaming.page_has_painted {
+                            scroll_reading_by(
+                                &document,
+                                -40.0,
+                                &mut page_scroll_y,
+                                last_screen
+                                    .as_ref()
+                                    .and_then(|screen| screen.scroll_target()),
+                                &mut scroll_range_cache,
+                                &mut render_cache,
+                            );
+                        }
                     }
                     KeyCode::Up => {
-                        scroll_reading_by(
-                            &document,
-                            40.0,
-                            &mut page_scroll_y,
-                            last_screen
-                                .as_ref()
-                                .and_then(|screen| screen.scroll_target()),
-                            &mut scroll_range_cache,
-                            &mut render_cache,
-                        );
+                        if streaming.page_has_painted {
+                            scroll_reading_by(
+                                &document,
+                                40.0,
+                                &mut page_scroll_y,
+                                last_screen
+                                    .as_ref()
+                                    .and_then(|screen| screen.scroll_target()),
+                                &mut scroll_range_cache,
+                                &mut render_cache,
+                            );
+                        }
                     }
                     KeyCode::Backspace | KeyCode::Char('b')
                         if key.modifiers.is_empty() || key.code == KeyCode::Backspace =>
                     {
-                        status = navigate_history(
+                        status = navigate_history_progressive(
                             &mut history,
                             &document,
                             &mut page_scroll_y,
                             &mut scroll_range_cache,
                             &mut render_cache,
+                            &mut streaming,
                             true,
                             cols,
                             rows,
                         );
                     }
                     KeyCode::Char('f') if key.modifiers.is_empty() => {
-                        status = navigate_history(
+                        status = navigate_history_progressive(
                             &mut history,
                             &document,
                             &mut page_scroll_y,
                             &mut scroll_range_cache,
                             &mut render_cache,
+                            &mut streaming,
                             false,
                             cols,
                             rows,
                         );
                     }
                     KeyCode::Char('r') if key.modifiers.is_empty() => {
-                        if let Some(history) = history.as_ref() {
-                            let (scroll_y, scroll_nodes) =
-                                current_scroll_position(&document, page_scroll_y);
-                            let opened = load_location(&history.current().location, cols, rows)?;
-                            let restored = restore_scroll(opened, scroll_y, &scroll_nodes);
-                            *document.borrow_mut() = restored;
-                            page_scroll_y = Some(scroll_y);
-                            status = page_label(&document, &history.current().location);
-                        } else {
-                            status = "Reload is for saved pages and URLs".into();
-                        }
+                        status = reload_current_progressive(
+                            &history,
+                            &document,
+                            page_scroll_y,
+                            &mut streaming,
+                            cols,
+                            rows,
+                        );
                     }
                     KeyCode::Enter | KeyCode::Char(' ') => {
                         let focused_link = focused_link(&document);
                         if let Some((id, _)) = focused_link {
-                            status = follow_link(
+                            status = follow_link_progressive(
                                 id,
                                 &mut history,
                                 &document,
                                 &mut page_scroll_y,
                                 &mut scroll_range_cache,
                                 &mut render_cache,
+                                &mut streaming,
                                 cols,
                                 rows,
                             );
@@ -295,51 +565,62 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                     KeyCode::Left if key.modifiers.contains(KeyModifiers::ALT) => {
-                        status = navigate_history(
+                        status = navigate_history_progressive(
                             &mut history,
                             &document,
                             &mut page_scroll_y,
                             &mut scroll_range_cache,
                             &mut render_cache,
+                            &mut streaming,
                             true,
                             cols,
                             rows,
                         );
                     }
                     KeyCode::Right if key.modifiers.contains(KeyModifiers::ALT) => {
-                        status = navigate_history(
+                        status = navigate_history_progressive(
                             &mut history,
                             &document,
                             &mut page_scroll_y,
                             &mut scroll_range_cache,
                             &mut render_cache,
+                            &mut streaming,
                             false,
                             cols,
                             rows,
                         );
                     }
                     KeyCode::Char('R') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        status = reload_current(&history, &document, page_scroll_y, cols, rows);
+                        status = reload_current_progressive(
+                            &history,
+                            &document,
+                            page_scroll_y,
+                            &mut streaming,
+                            cols,
+                            rows,
+                        );
                     }
                     KeyCode::Char('B') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        status = navigate_history(
+                        status = navigate_history_progressive(
                             &mut history,
                             &document,
                             &mut page_scroll_y,
                             &mut scroll_range_cache,
                             &mut render_cache,
+                            &mut streaming,
                             true,
                             cols,
                             rows,
                         );
                     }
                     KeyCode::Char('F') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        status = navigate_history(
+                        status = navigate_history_progressive(
                             &mut history,
                             &document,
                             &mut page_scroll_y,
                             &mut scroll_range_cache,
                             &mut render_cache,
+                            &mut streaming,
                             false,
                             cols,
                             rows,
@@ -413,13 +694,14 @@ fn main() -> anyhow::Result<()> {
                     .as_ref()
                     .and_then(|screen| screen.link_at(mouse.column, mouse.row))
                 {
-                    status = follow_link(
+                    status = follow_link_progressive(
                         link_id,
                         &mut history,
                         &document,
                         &mut page_scroll_y,
                         &mut scroll_range_cache,
                         &mut render_cache,
+                        &mut streaming,
                         cols,
                         rows,
                     );
@@ -445,30 +727,34 @@ fn main() -> anyhow::Result<()> {
                 dirty = true;
             }
             Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollDown => {
-                scroll_reading_by(
-                    &document,
-                    -80.0,
-                    &mut page_scroll_y,
-                    last_screen
-                        .as_ref()
-                        .and_then(|screen| screen.scroll_target()),
-                    &mut scroll_range_cache,
-                    &mut render_cache,
-                );
-                dirty = true;
+                if streaming.page_has_painted {
+                    scroll_reading_by(
+                        &document,
+                        -80.0,
+                        &mut page_scroll_y,
+                        last_screen
+                            .as_ref()
+                            .and_then(|screen| screen.scroll_target()),
+                        &mut scroll_range_cache,
+                        &mut render_cache,
+                    );
+                    dirty = true;
+                }
             }
             Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollUp => {
-                scroll_reading_by(
-                    &document,
-                    80.0,
-                    &mut page_scroll_y,
-                    last_screen
-                        .as_ref()
-                        .and_then(|screen| screen.scroll_target()),
-                    &mut scroll_range_cache,
-                    &mut render_cache,
-                );
-                dirty = true;
+                if streaming.page_has_painted {
+                    scroll_reading_by(
+                        &document,
+                        80.0,
+                        &mut page_scroll_y,
+                        last_screen
+                            .as_ref()
+                            .and_then(|screen| screen.scroll_target()),
+                        &mut scroll_range_cache,
+                        &mut render_cache,
+                    );
+                    dirty = true;
+                }
             }
             _ => {}
         }
@@ -657,6 +943,172 @@ fn focused_link(document: &SharedDocument) -> Option<(blitz_dom::NodeId, String)
                 .to_owned(),
         )
     })
+}
+
+fn follow_link_progressive(
+    link_id: blitz_dom::NodeId,
+    history: &mut Option<BrowserHistory>,
+    document: &SharedDocument,
+    page_scroll_y: &mut Option<f64>,
+    scroll_range_cache: &mut ScrollRangeCache,
+    render_cache: &mut renderer::RenderCache,
+    streaming: &mut StreamingState,
+    cols: u16,
+    rows: u16,
+) -> String {
+    let Some(current_history) = history.as_ref() else {
+        return "Links are disabled on the bundled demo".into();
+    };
+    let href = {
+        let page = document.borrow();
+        page.get_node(link_id)
+            .and_then(|node| node.attr(local_name!("href")))
+            .map(str::to_owned)
+    };
+    let Some(href) = href else {
+        return "Link has no destination".into();
+    };
+    match current_history.current().location.resolve_link(&href) {
+        LinkTarget::Page(location) if location.resource_root.is_none() => {
+            streaming.status_is_transient = false;
+            match streaming.start_http_navigation(location.clone(), NavigationKind::FollowLink, None)
+            {
+                Ok(()) => loading_status_label(&location),
+                Err(error) => format!("Could not open page: {error}"),
+            }
+        }
+        LinkTarget::Page(_) => {
+            streaming.reset_for_synchronous_document();
+            follow_link(
+                link_id,
+                history,
+                document,
+                page_scroll_y,
+                scroll_range_cache,
+                render_cache,
+                cols,
+                rows,
+            )
+        }
+        LinkTarget::Fragment(_) | LinkTarget::Blocked => follow_link(
+            link_id,
+            history,
+            document,
+            page_scroll_y,
+            scroll_range_cache,
+            render_cache,
+            cols,
+            rows,
+        ),
+    }
+}
+
+fn navigate_history_progressive(
+    history: &mut Option<BrowserHistory>,
+    document: &SharedDocument,
+    page_scroll_y: &mut Option<f64>,
+    scroll_range_cache: &mut ScrollRangeCache,
+    render_cache: &mut renderer::RenderCache,
+    streaming: &mut StreamingState,
+    backward: bool,
+    cols: u16,
+    rows: u16,
+) -> String {
+    let Some(history_ref) = history.as_mut() else {
+        return "History is empty".into();
+    };
+    save_scroll_position(history_ref.current_mut(), document, *page_scroll_y);
+    let from_location = history_ref.current().location.clone();
+    let entry = if backward {
+        history_ref.back()
+    } else {
+        history_ref.forward()
+    }
+    .cloned();
+    let Some(entry) = entry else {
+        return if backward {
+            "No previous page"
+        } else {
+            "No next page"
+        }
+        .into();
+    };
+    if same_document_without_fragment(&from_location, &entry.location) {
+        restore_scroll_in_place(
+            document,
+            entry.scroll_y,
+            &entry.scroll_nodes,
+            page_scroll_y,
+            scroll_range_cache,
+            render_cache,
+        );
+        return page_label(document, &entry.location);
+    }
+    if entry.location.resource_root.is_none() {
+        streaming.status_is_transient = false;
+        return match streaming.start_http_navigation(
+            entry.location.clone(),
+            NavigationKind::History { backward },
+            Some((entry.scroll_y, entry.scroll_nodes)),
+        ) {
+            Ok(()) => loading_status_label(&entry.location),
+            Err(error) => {
+                if backward {
+                    history_ref.forward();
+                } else {
+                    history_ref.back();
+                }
+                format!("Could not restore page: {error}")
+            }
+        };
+    }
+
+    // Revert the history cursor temporarily so `navigate_history` handles the
+    // synchronous local page transition uniformly.
+    if backward {
+        history_ref.forward();
+    } else {
+        history_ref.back();
+    }
+    streaming.reset_for_synchronous_document();
+    navigate_history(
+        history,
+        document,
+        page_scroll_y,
+        scroll_range_cache,
+        render_cache,
+        backward,
+        cols,
+        rows,
+    )
+}
+
+fn reload_current_progressive(
+    history: &Option<BrowserHistory>,
+    document: &SharedDocument,
+    page_scroll_y: Option<f64>,
+    streaming: &mut StreamingState,
+    cols: u16,
+    rows: u16,
+) -> String {
+    let Some(history_ref) = history.as_ref() else {
+        return "Reload is for saved pages and URLs".into();
+    };
+    let location = history_ref.current().location.clone();
+    let scroll = current_scroll_position(document, page_scroll_y);
+    if location.resource_root.is_none() {
+        streaming.status_is_transient = false;
+        return match streaming.start_http_navigation(
+            location.clone(),
+            NavigationKind::Reload,
+            Some(scroll),
+        ) {
+            Ok(()) => loading_status_label(&location),
+            Err(error) => format!("Could not reload page: {error}"),
+        };
+    }
+    streaming.reset_for_synchronous_document();
+    reload_current(history, document, page_scroll_y, cols, rows)
 }
 
 fn follow_link(
