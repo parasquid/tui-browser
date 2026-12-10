@@ -936,12 +936,16 @@ fn draw_subtree(
                 screen.clip = screen.clip.intersect(bounds);
             }
         }
-        if tag == "body"
-            && !outside_viewport
-            && let Some(background) =
-                parse_color(&document.resolved_style_value(node_id, "background-color"))
-        {
-            paint_box_background(screen, rect, background, false);
+        if matches!(tag, "html" | "body") && !outside_viewport {
+            if tag == "body"
+                && let Some(background) =
+                    parse_color(&document.resolved_style_value(node_id, "background-color"))
+            {
+                paint_box_background(screen, rect, background, false);
+            }
+            if element.inline_layout_data.is_some() {
+                draw_inline_layout(document, node_id, rect, screen);
+            }
         }
         if !outside_viewport
             && !matches!(
@@ -1734,7 +1738,8 @@ fn draw_inline_layout(
             PositionedLayoutItem::GlyphRun(glyph_run) => Some(glyph_run.offset()),
             _ => None,
         });
-        let left_aligned = first_glyph_offset.is_some_and(|offset| offset.abs() <= 0.5);
+        let left_aligned = first_glyph_offset
+            .is_some_and(|offset| (offset - metrics.inline_min_coord).abs() <= 0.5);
         let projected_rect = ProjectedCellBox::from_css_rect(rect);
         let rect_top = projected_rect.top as isize;
         let rect_bottom = projected_rect.bottom as isize;
@@ -1763,19 +1768,44 @@ fn draw_inline_layout(
             .min(screen.cols as isize);
         let line_min = (((rect.x + origin_x + metrics.inline_min_coord / scale)
             / CHAR_WIDTH_PX as f32)
-            .ceil() as isize)
+            .round() as isize)
             .max(physical_min);
         let line_max = (((rect.x + origin_x + metrics.inline_max_coord / scale)
             / CHAR_WIDTH_PX as f32)
-            .ceil() as isize)
+            .round() as isize)
             .min(rect_right)
             .min(screen.cols as isize)
             .min(physical_max);
-        let natural_col = first_glyph_offset
+        let mut natural_col = first_glyph_offset
             .map_or(line_min, |offset| {
-                ((rect.x + origin_x + offset / scale) / CHAR_WIDTH_PX as f32).ceil() as isize
+                ((rect.x + origin_x + offset / scale) / CHAR_WIDTH_PX as f32).round() as isize
             })
             .max(physical_min);
+        if previous_line.is_none() {
+            let ceil_col = first_glyph_offset
+                .map_or(
+                    ((rect.x + origin_x + metrics.inline_min_coord / scale)
+                        / CHAR_WIDTH_PX as f32)
+                        .ceil() as isize,
+                    |offset| {
+                        ((rect.x + origin_x + offset / scale) / CHAR_WIDTH_PX as f32).ceil()
+                            as isize
+                    },
+                )
+                .max(physical_min);
+            if ceil_col > natural_col
+                && natural_col > 0
+                && css_base_row >= 0
+                && css_base_row < screen.rows.saturating_sub(1) as isize
+                && natural_col < screen.cols as isize
+            {
+                let prev = &screen.cells
+                    [css_base_row as usize * usize::from(screen.cols) + (natural_col - 1) as usize];
+                if prev.symbol != ' ' && prev.border_directions == 0 {
+                    natural_col = ceil_col;
+                }
+            }
+        }
         let mut seen_clusters = HashSet::new();
         let mut clusters = Vec::new();
         for item in items {
@@ -1830,38 +1860,6 @@ fn draw_inline_layout(
                 left_aligned,
             });
             continue;
-        }
-
-        let mut line_min = line_min;
-        let mut line_max = line_max;
-        let mut natural_col = natural_col;
-        let terminal_line_width = clusters
-            .iter()
-            .rev()
-            .skip_while(|cluster| cluster.0.chars().all(char::is_whitespace))
-            .map(|cluster| cluster.6)
-            .sum::<isize>();
-        let spans_full_content_width = metrics.inline_min_coord.abs() <= 0.5
-            && (metrics.inline_max_coord / scale - layout.content_box_width()).abs() <= 0.5;
-        if left_aligned
-            && spans_full_content_width
-            && line.break_reason() != BreakReason::Explicit
-            && terminal_line_width > line_max.saturating_sub(line_min)
-        {
-            let projected_origin = ((rect.x + origin_x + metrics.inline_min_coord / scale)
-                / CHAR_WIDTH_PX as f32)
-                .round() as isize;
-            let projected_end = projected_origin.saturating_add(terminal_line_width);
-            if projected_origin >= physical_min && projected_end <= physical_max {
-                line_min = projected_origin;
-                line_max = line_max.max(projected_end);
-                natural_col = first_glyph_offset
-                    .map_or(line_min, |offset| {
-                        ((rect.x + origin_x + offset / scale) / CHAR_WIDTH_PX as f32).round()
-                            as isize
-                    })
-                    .max(physical_min);
-            }
         }
 
         let (mut row, mut col) = next_inline_flow_position(
@@ -3665,14 +3663,14 @@ mod tests {
     }
 
     fn rect_frame(screen: &Screen, rect: BoxRect) -> String {
-        let left = (rect.x / CHAR_WIDTH_PX as f32).ceil().max(0.0) as usize;
-        let right = ((rect.x + rect.width) / CHAR_WIDTH_PX as f32)
-            .ceil()
-            .min(f32::from(screen.cols)) as usize;
-        let top = (rect.y / LINE_HEIGHT_PX as f32).ceil().max(0.0) as usize;
-        let bottom = ((rect.y + rect.height) / LINE_HEIGHT_PX as f32)
-            .ceil()
-            .min(f32::from(screen.rows.saturating_sub(1))) as usize;
+        let Some(visible) = ProjectedCellBox::from_css_rect(rect).to_visible_cell_rect(screen)
+        else {
+            return String::new();
+        };
+        let left = usize::from(visible.x);
+        let right = usize::from(visible.x.saturating_add(visible.width));
+        let top = usize::from(visible.y);
+        let bottom = usize::from(visible.y.saturating_add(visible.height));
         (top..bottom)
             .map(|row| {
                 (left..right)
@@ -8502,5 +8500,177 @@ mod tests {
             "diagonal cells should render as half-blocks without top-leading quadrants, got {:?}",
             diag_cell.symbol
         );
+    }
+
+    fn resolve_terminal_html(html: &str, cols: u16, rows: u16) -> HtmlDocument {
+        let mut document = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_terminal(cols, rows)),
+                ..DocumentConfig::default()
+            },
+        );
+        crate::configure_terminal_text_layout(&mut document);
+        document.resolve(0.0);
+        document
+    }
+
+    #[test]
+    fn inline_only_html_body_content_renders_visibly_and_preserves_links() {
+        for (html, expected) in [
+            (
+                "<!doctype html><html><body>Bare body text</body></html>",
+                "Bare body text",
+            ),
+            (
+                "<!doctype html><html><body><span>Bare span</span></body></html>",
+                "Bare span",
+            ),
+            (
+                "<!doctype html><html><body><p>Block text</p></body></html>",
+                "Block text",
+            ),
+        ] {
+            let document = resolve_terminal_html(html, 80, 10);
+            let screen = render_document(&document, 80, 10, "inline-body");
+            let frame = visible_frame(&screen);
+            assert!(
+                frame.contains(expected),
+                "expected {expected:?} to render visibly:\n{frame}"
+            );
+            assert_eq!(
+                frame.matches(expected).count(),
+                1,
+                "expected {expected:?} exactly once (no double paint):\n{frame}"
+            );
+        }
+
+        let link_html = r#"<!doctype html><html><body><a href="x.html">Bare link</a></body></html>"#;
+        let document = resolve_terminal_html(link_html, 80, 10);
+        let link_id = document.query_selector("a").unwrap().unwrap();
+        let screen = render_document(&document, 80, 10, "inline-link");
+        let frame = visible_frame(&screen);
+        assert!(
+            frame.contains("Bare link"),
+            "bare body link text should render visibly:\n{frame}"
+        );
+        let link_row = linked_row(&screen, link_id).expect("bare body link should have a hit cell");
+        assert!(
+            screen.row_text(link_row).contains("Bare link"),
+            "bare link hit target row should match its painted text:\n{frame}"
+        );
+    }
+
+    #[test]
+    fn float_margin_and_wrapping_stay_aligned_across_fractional_widths() {
+        // 1. Left float (129x152 + margin-right: 0.9em) inside a fractional-offset container:
+        //    prose must not orphan-wrap or leave empty indented rows below the floated image.
+        for width_px in [449, 450, 451, 452, 453] {
+            let html = format!(
+                r#"<!doctype html><html><head><style>
+                    html,body{{margin:0;font:16px/20px monospace}}
+                    #card{{position:absolute;left:50px;top:0;width:{width_px}px;border:1px solid #888;padding:8px}}
+                    #pic{{float:left;margin:0 0.9em 0.4em 0;width:129px;height:152px;background:#444}}
+                    #card p{{margin:0}}
+                    #footer{{margin-top:8px;text-align:right}}
+                </style></head><body>
+                    <div id="card">
+                        <div id="pic"></div>
+                        <p>Louis Slotin (1910-1946) was a Canadian physicist and chemist who took part in the Manhattan Project, where he experimented with radioactive cores. After World War II, he continued his research at Los Alamos National Laboratory in New Mexico. On 21 May 1946, he accidentally triggered a supercritical nuclear chain reaction, which released an intense burst of ionizing radiation. He died nine days later on 30 May.</p>
+                        <div id="footer">Recently featured</div>
+                    </div>
+                </body></html>"#
+            );
+            let document = resolve_terminal_html(&html, 80, 26);
+            let screen = render_document(&document, 80, 26, "left-float-wrap");
+            let frame = visible_frame(&screen);
+            let pic_proj = ProjectedCellBox::from_css_rect(
+                crate::element_rect(&document, "#pic").unwrap(),
+            );
+            let card_proj = ProjectedCellBox::from_css_rect(
+                crate::element_rect(&document, "#card").unwrap(),
+            );
+            let card_inner_left = (card_proj.left + 2) as usize;
+            let pic_bottom_row = pic_proj.bottom as usize;
+
+            // The first prose row below the float must start near the card's left margin,
+            // not indented past the float leaving empty rows underneath the picture.
+            let below_row = screen.row_text(pic_bottom_row as u16);
+            let first_non_border = below_row
+                .chars()
+                .enumerate()
+                .skip_while(|&(i, ch)| i < card_inner_left || ch == ' ')
+                .next()
+                .map(|(i, _)| i)
+                .unwrap_or(usize::MAX);
+            assert!(
+                first_non_border <= card_inner_left + 1,
+                "width={width_px}px: prose below left float at row {pic_bottom_row} is still indented (col {first_non_border} vs inner_left {card_inner_left}):\n{frame}"
+            );
+            assert!(
+                !frame.contains("May.Recently") && !frame.contains("30 May.Recently"),
+                "width={width_px}px: wrapped prose collided with footer:\n{frame}"
+            );
+        }
+
+        // 2. Right float (171px + margin-left: 0.5em) at fractional x offsets:
+        //    prose must keep >= 1 blank column before the float, and the float's caption
+        //    must align horizontally with the float's left edge.
+        let fixture = FixtureDir::new();
+        let mut png = Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([60, 120, 180, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let img_path = fixture.0.join("hq.png");
+        fs::write(&img_path, png.into_inner()).unwrap();
+
+        for left_px in [505, 507, 509, 511, 513] {
+            let page_path = fixture.0.join(format!("right_{left_px}.html"));
+            let html = format!(
+                r#"<!doctype html><html><head><style>
+                    html,body{{margin:0;font:16px/20px monospace}}
+                    #panel{{position:absolute;left:{left_px}px;top:0;width:512px;border:1px solid #888;padding:8px}}
+                    #float{{float:right;margin-left:0.5em;width:171px}}
+                    #float img{{display:block;width:171px;height:114px}}
+                    #panel p{{margin:0}}
+                </style></head><body>
+                    <div id="panel">
+                        <div id="float">
+                            <img id="hq" src="hq.png" alt="HQ">
+                            <div id="cap">Headquarters of the Federation</div>
+                        </div>
+                        <p>This week's article for improvement is sports governing body, a type of organisation that regulates specific sports. Some may cover a range of sports at an international level, while others may only cover a single sport at a national level.</p>
+                    </div>
+                </body></html>"#
+            );
+            fs::write(&page_path, html).unwrap();
+            let document = crate::reader::load_page(&page_path, 140, 20).unwrap();
+            let screen = render_document(&document, 140, 20, "right-float-margin");
+            let frame = visible_frame(&screen);
+            let hq_proj = ProjectedCellBox::from_css_rect(
+                crate::element_rect(&document, "#hq").unwrap(),
+            );
+            let hq_left = hq_proj.left as usize;
+
+            for row in hq_proj.top..hq_proj.bottom {
+                let gap_cell = &screen.cells[usize::from(row as u16) * usize::from(screen.cols) + (hq_left - 1)];
+                assert_eq!(
+                    gap_cell.symbol, ' ',
+                    "left={left_px}px row {row}: prose touched right-floated image (col {} had {:?}):\n{frame}",
+                    hq_left - 1,
+                    gap_cell.symbol
+                );
+            }
+
+            let cap_row_text = screen.row_text(hq_proj.bottom as u16);
+            let cap_byte = cap_row_text
+                .find("Headquarters")
+                .expect("caption should be painted directly below the image");
+            let cap_col = cap_row_text[..cap_byte].chars().count();
+            assert_eq!(
+                cap_col, hq_left,
+                "left={left_px}px: caption col {cap_col} should align with image left col {hq_left}:\n{frame}"
+            );
+        }
     }
 }
