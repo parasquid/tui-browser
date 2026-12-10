@@ -9,6 +9,7 @@ use blitz_tui_browser::{
         AddressBarAction, BrowserChrome, CHROME_BAR_ROWS, ChromeLayout, ChromeTarget,
         resolve_address_input,
     },
+    diagnostics,
     layout_position, load_document,
     reader::{
         ActiveHtmlStream, BrowserHistory, LinkTarget, NavigationPoll, PageLocation,
@@ -17,6 +18,9 @@ use blitz_tui_browser::{
     },
     renderer,
     runtime::PageRuntime,
+    selection::{
+        CellPos, SelectionBounds, TextSelection, copy_to_system_clipboard_best_effort, write_osc52,
+    },
 };
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
@@ -132,6 +136,7 @@ fn loading_status_label(location: &PageLocation) -> String {
 }
 
 fn main() -> anyhow::Result<()> {
+    diagnostics::install_panic_hook(diagnostics::default_crash_log_path());
     let mut observed_resource_generation = resource_completion_generation();
     let (cols, rows) = terminal::size().context("read terminal size")?;
     let target = parse_target()?;
@@ -239,6 +244,9 @@ fn main() -> anyhow::Result<()> {
         last_screen: None,
         page_scroll_y: None,
         scrollbar_drag: None,
+        selection: TextSelection::default(),
+        pending_clipboard_copy: None,
+        pending_selection_refresh: false,
         pending_viewport_relayout: false,
         scroll_range_cache: ScrollRangeCache::default(),
         render_cache: renderer::RenderCache::default(),
@@ -253,6 +261,7 @@ fn main() -> anyhow::Result<()> {
         if drain_pending_events(&mut state, None)? {
             break;
         }
+        flush_pending_clipboard_copy(&mut stdout, &mut state)?;
 
         if let Some(inflight) = state.streaming.inflight.take() {
             let content_rows = content_rows_for(state.rows, state.chrome.is_some());
@@ -368,6 +377,7 @@ fn main() -> anyhow::Result<()> {
         if drain_pending_events(&mut state, None)? {
             break;
         }
+        flush_pending_clipboard_copy(&mut stdout, &mut state)?;
 
         let (geometry_generation, stylesheet_generation, has_pending_critical, has_resolved_layout) = {
             let page = state.document.borrow();
@@ -444,33 +454,12 @@ fn main() -> anyhow::Result<()> {
             sync_chrome_state(&mut state);
             let content_rows = content_rows_for(state.rows, state.chrome.is_some());
             if ready_to_paint {
-                let page = state.document.borrow();
-                state.scroll_range_cache.refresh(&page);
-                if let Some(scroll_y) = state.page_scroll_y.as_mut() {
-                    *scroll_y = (*scroll_y).clamp(0.0, state.scroll_range_cache.range());
-                }
-                let scroll_y = state
-                    .page_scroll_y
-                    .unwrap_or_else(|| page.viewport_scroll().y);
-                let mut screen = renderer::render_document_at_scroll_with_cache(
-                    &page,
-                    state.cols,
-                    content_rows,
-                    &state.status,
-                    scroll_y,
-                    &mut state.render_cache,
-                );
-                if state.page_scroll_y.is_some() {
-                    let scale = page.viewport().scale() as f64;
-                    screen.configure_scrollbar(
-                        state.scroll_range_cache.range(),
-                        f64::from(page.viewport().window_size.1) / scale,
-                    );
-                }
-                drop(page);
-                if let Some(chrome) = state.chrome.as_ref() {
-                    screen.prepend_chrome_row(chrome.render_cells(state.cols));
-                }
+                let mut screen = render_state_screen(&mut state, content_rows);
+                state
+                    .selection
+                    .rebind_to_document(&state.document.borrow(), &mut state.render_cache);
+                flush_pending_selection_refresh(&mut state, &screen);
+                state.selection.apply_to_screen(&mut screen);
                 present_screen(
                     &mut stdout,
                     &screen,
@@ -487,6 +476,7 @@ fn main() -> anyhow::Result<()> {
                 if let Some(chrome) = state.chrome.as_ref() {
                     screen.prepend_chrome_row(chrome.render_cells(state.cols));
                 }
+                state.selection.apply_to_screen(&mut screen);
                 present_screen(
                     &mut stdout,
                     &screen,
@@ -528,6 +518,7 @@ fn main() -> anyhow::Result<()> {
         if drain_pending_events(&mut state, Some(first))? {
             break;
         }
+        flush_pending_clipboard_copy(&mut stdout, &mut state)?;
     }
     Ok(())
 }
@@ -547,6 +538,18 @@ fn present_screen(
     stdout.flush()
 }
 
+fn flush_pending_clipboard_copy(
+    stdout: &mut io::Stdout,
+    state: &mut BrowserLoopState,
+) -> io::Result<()> {
+    if let Some(text) = state.pending_clipboard_copy.take() {
+        write_osc52(stdout, &text)?;
+        stdout.flush()?;
+        copy_to_system_clipboard_best_effort(&text);
+    }
+    Ok(())
+}
+
 struct BrowserLoopState {
     document: SharedDocument,
     history: Option<BrowserHistory>,
@@ -563,6 +566,9 @@ struct BrowserLoopState {
     last_screen: Option<renderer::Screen>,
     page_scroll_y: Option<f64>,
     scrollbar_drag: Option<u16>,
+    selection: TextSelection,
+    pending_clipboard_copy: Option<String>,
+    pending_selection_refresh: bool,
     pending_viewport_relayout: bool,
     scroll_range_cache: ScrollRangeCache,
     render_cache: renderer::RenderCache,
@@ -622,6 +628,90 @@ fn coalesce_event_batch(events: Vec<Event>) -> Vec<Event> {
     coalesced
 }
 
+fn render_state_screen(state: &mut BrowserLoopState, content_rows: u16) -> renderer::Screen {
+    let page = state.document.borrow();
+    state.scroll_range_cache.refresh(&page);
+    if let Some(scroll_y) = state.page_scroll_y.as_mut() {
+        *scroll_y = (*scroll_y).clamp(0.0, state.scroll_range_cache.range());
+    }
+    let scroll_y = state
+        .page_scroll_y
+        .unwrap_or_else(|| page.viewport_scroll().y);
+    let mut screen = renderer::render_document_at_scroll_with_cache(
+        &page,
+        state.cols,
+        content_rows,
+        &state.status,
+        scroll_y,
+        &mut state.render_cache,
+    );
+    if state.page_scroll_y.is_some() {
+        let scale = page.viewport().scale() as f64;
+        screen.configure_scrollbar(
+            state.scroll_range_cache.range(),
+            f64::from(page.viewport().window_size.1) / scale,
+        );
+    }
+    drop(page);
+    if let Some(chrome) = state.chrome.as_ref() {
+        screen.prepend_chrome_row(chrome.render_cells(state.cols));
+    }
+    screen
+}
+
+fn flush_pending_selection_refresh(state: &mut BrowserLoopState, screen: &renderer::Screen) {
+    if state.pending_selection_refresh {
+        state.pending_selection_refresh = false;
+        if state.selection.is_dragging() {
+            let page = state.document.borrow();
+            state
+                .selection
+                .refresh_focus_after_scroll_with_document(screen, Some((&page, &mut state.render_cache)));
+        }
+    }
+}
+
+fn navigate_state_history(state: &mut BrowserLoopState, backward: bool, content_rows: u16) {
+    state.selection.clear();
+    state.status = navigate_history_progressive(
+        &mut state.history,
+        &state.document,
+        &mut state.page_scroll_y,
+        &mut state.scroll_range_cache,
+        &mut state.render_cache,
+        &mut state.streaming,
+        backward,
+        state.cols,
+        content_rows,
+    );
+}
+
+fn reload_state_page(state: &mut BrowserLoopState, content_rows: u16) {
+    state.selection.clear();
+    state.status = reload_current_progressive(
+        &state.history,
+        &state.document,
+        state.page_scroll_y,
+        &mut state.streaming,
+        state.cols,
+        content_rows,
+    );
+}
+
+fn scroll_preserving_drag_selection(
+    state: &mut BrowserLoopState,
+    focus: Option<CellPos>,
+    content_delta: f64,
+) {
+    if state.selection.is_dragging() {
+        if let (Some(pos), Some(bounds)) = (focus, bounds_for_state(state)) {
+            state.selection.set_drag_focus_screen(pos, bounds);
+        }
+        state.pending_selection_refresh = true;
+    }
+    scroll_or_queue(state, content_delta);
+}
+
 fn scroll_or_queue(state: &mut BrowserLoopState, content_delta: f64) {
     if state.streaming.page_has_painted {
         scroll_reading_by(
@@ -677,6 +767,80 @@ fn process_event_batch(state: &mut BrowserLoopState, events: Vec<Event>) -> bool
     false
 }
 
+fn handle_copy_shortcut(state: &mut BrowserLoopState) {
+    if let Some(chrome) = state.chrome.as_ref().filter(|c| c.is_editing()) {
+        let text = chrome.edit_text().to_owned();
+        if text.is_empty() {
+            state.status = "URL bar is empty".into();
+        } else {
+            let chars = text.chars().count();
+            state.pending_clipboard_copy = Some(text);
+            state.status = format!("Copied URL ({chars} chars)");
+        }
+        state.dirty = true;
+        return;
+    }
+    if let Some(screen) = state.last_screen.as_ref()
+        && let Some(text) = state.selection.extract_text_from_document(
+            &state.document.borrow(),
+            &mut state.render_cache,
+            screen,
+        )
+        && !text.is_empty()
+    {
+        let chars = text.chars().count();
+        state.pending_clipboard_copy = Some(text);
+        state.status = format!("Copied {chars} chars");
+        state.dirty = true;
+        return;
+    }
+    state.status = "No text selected (drag to select; q/Esc to quit)".into();
+    state.dirty = true;
+}
+
+fn activate_content_click(state: &mut BrowserLoopState, col: u16, row: u16) {
+    if let Some(link_id) = state
+        .last_screen
+        .as_ref()
+        .and_then(|screen| screen.link_at(col, row))
+    {
+        if let Some(chrome) = state.chrome.as_mut() {
+            chrome.cancel_edit();
+        }
+        activate_link(state, link_id);
+        state.dirty = true;
+        return;
+    }
+    if state
+        .last_screen
+        .as_ref()
+        .is_some_and(|screen| screen.button_contains(col, row))
+    {
+        let button_id = state
+            .document
+            .borrow()
+            .query_selector("button")
+            .ok()
+            .flatten();
+        if let Some(button_id) = button_id {
+            state.document.borrow_mut().set_focus_to(button_id);
+            state.document.borrow_mut().resolve(0.0);
+            activate_button(state, button_id);
+        }
+        state.dirty = true;
+    }
+}
+
+fn bounds_for_state(state: &BrowserLoopState) -> Option<SelectionBounds> {
+    state.last_screen.as_ref().and_then(|screen| {
+        SelectionBounds::for_screen(
+            screen.rows(),
+            screen.content_cols(),
+            state.chrome.is_some(),
+        )
+    })
+}
+
 fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
     match event {
         Event::Resize(new_cols, new_rows) => {
@@ -704,9 +868,15 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
         }
         Event::Key(key) if key.kind != KeyEventKind::Release => {
             if key.modifiers.contains(KeyModifiers::CONTROL)
-                && matches!(key.code, KeyCode::Char('c' | 'C'))
+                && matches!(key.code, KeyCode::Char('q' | 'Q'))
             {
                 return true;
+            }
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('c' | 'C'))
+            {
+                handle_copy_shortcut(state);
+                return false;
             }
             if state.chrome.as_ref().is_some_and(BrowserChrome::is_editing) {
                 let action = state
@@ -715,7 +885,10 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
                     .map_or(AddressBarAction::None, |chrome| chrome.handle_key(key));
                 match action {
                     AddressBarAction::Submit(raw) => match resolve_address_input(&raw) {
-                        Ok(location) => navigate_to_location_progressive(state, location),
+                        Ok(location) => {
+                            state.selection.clear();
+                            navigate_to_location_progressive(state, location);
+                        }
                         Err(err) => {
                             state.streaming.status_is_transient = false;
                             state.status = err;
@@ -729,11 +902,66 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
             }
             let content_rows = content_rows_for(state.rows, state.chrome.is_some());
             match key.code {
-                KeyCode::Esc | KeyCode::Char('q') => return true,
+                KeyCode::Char('q') => return true,
+                KeyCode::Esc => {
+                    if state.selection.is_active() {
+                        state.selection.clear();
+                        state.dirty = true;
+                        return false;
+                    }
+                    return true;
+                }
                 KeyCode::Char('l' | 'L') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     sync_chrome_state(state);
                     if let Some(chrome) = state.chrome.as_mut() {
                         chrome.focus_address_bar();
+                    }
+                }
+                KeyCode::Char('a' | 'A') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    let full_range = {
+                        let page = state.document.borrow();
+                        renderer::document_full_text_range(&page, &mut state.render_cache)
+                    }
+                    .or_else(|| {
+                        state
+                            .last_screen
+                            .as_ref()
+                            .and_then(renderer::Screen::full_text_range)
+                    });
+                    if let Some((start, end)) = full_range {
+                        state.selection.select_all(start, end);
+                    }
+                }
+                KeyCode::Left | KeyCode::Right
+                    if key.modifiers.contains(KeyModifiers::SHIFT)
+                        && state.selection.has_anchor() =>
+                {
+                    if let Some(screen) = state.last_screen.as_ref() {
+                        let page = state.document.borrow();
+                        let forward = key.code == KeyCode::Right;
+                        let by_word = key.modifiers.contains(KeyModifiers::CONTROL);
+                        state.selection.step_focus_horizontal(
+                            screen,
+                            Some((&page, &mut state.render_cache)),
+                            forward,
+                            by_word,
+                        );
+                    }
+                }
+                KeyCode::Up | KeyCode::Down
+                    if key.modifiers.contains(KeyModifiers::SHIFT)
+                        && state.selection.has_anchor() =>
+                {
+                    state
+                        .selection
+                        .rebind_to_document(&state.document.borrow(), &mut state.render_cache);
+                    let delta_rows = if key.code == KeyCode::Down { 1 } else { -1 };
+                    let stepped = state.last_screen.as_ref().is_some_and(|screen| {
+                        state.selection.step_focus_vertical(screen, delta_rows)
+                    });
+                    if !stepped {
+                        let scroll_delta = if delta_rows > 0 { -40.0 } else { 40.0 };
+                        scroll_preserving_drag_selection(state, None, scroll_delta);
                     }
                 }
                 KeyCode::Tab => {
@@ -746,56 +974,29 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
                 KeyCode::PageDown => {
                     let page_delta = -f64::from(content_rows.saturating_sub(2))
                         * f64::from(blitz_tui_browser::LINE_HEIGHT_PX);
-                    scroll_or_queue(state, page_delta);
+                    scroll_preserving_drag_selection(state, None, page_delta);
                 }
                 KeyCode::PageUp => {
                     let page_delta = f64::from(content_rows.saturating_sub(2))
                         * f64::from(blitz_tui_browser::LINE_HEIGHT_PX);
-                    scroll_or_queue(state, page_delta);
+                    scroll_preserving_drag_selection(state, None, page_delta);
                 }
                 KeyCode::Down => {
-                    scroll_or_queue(state, -40.0);
+                    scroll_preserving_drag_selection(state, None, -40.0);
                 }
                 KeyCode::Up => {
-                    scroll_or_queue(state, 40.0);
+                    scroll_preserving_drag_selection(state, None, 40.0);
                 }
                 KeyCode::Backspace | KeyCode::Char('b')
                     if key.modifiers.is_empty() || key.code == KeyCode::Backspace =>
                 {
-                    state.status = navigate_history_progressive(
-                        &mut state.history,
-                        &state.document,
-                        &mut state.page_scroll_y,
-                        &mut state.scroll_range_cache,
-                        &mut state.render_cache,
-                        &mut state.streaming,
-                        true,
-                        state.cols,
-                        content_rows,
-                    );
+                    navigate_state_history(state, true, content_rows);
                 }
                 KeyCode::Char('f') if key.modifiers.is_empty() => {
-                    state.status = navigate_history_progressive(
-                        &mut state.history,
-                        &state.document,
-                        &mut state.page_scroll_y,
-                        &mut state.scroll_range_cache,
-                        &mut state.render_cache,
-                        &mut state.streaming,
-                        false,
-                        state.cols,
-                        content_rows,
-                    );
+                    navigate_state_history(state, false, content_rows);
                 }
                 KeyCode::Char('r') if key.modifiers.is_empty() => {
-                    state.status = reload_current_progressive(
-                        &state.history,
-                        &state.document,
-                        state.page_scroll_y,
-                        &mut state.streaming,
-                        state.cols,
-                        content_rows,
-                    );
+                    reload_state_page(state, content_rows);
                 }
                 KeyCode::Enter | KeyCode::Char(' ') => {
                     let focused_link = focused_link(&state.document);
@@ -806,66 +1007,19 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
                     }
                 }
                 KeyCode::Left if key.modifiers.contains(KeyModifiers::ALT) => {
-                    state.status = navigate_history_progressive(
-                        &mut state.history,
-                        &state.document,
-                        &mut state.page_scroll_y,
-                        &mut state.scroll_range_cache,
-                        &mut state.render_cache,
-                        &mut state.streaming,
-                        true,
-                        state.cols,
-                        content_rows,
-                    );
+                    navigate_state_history(state, true, content_rows);
                 }
                 KeyCode::Right if key.modifiers.contains(KeyModifiers::ALT) => {
-                    state.status = navigate_history_progressive(
-                        &mut state.history,
-                        &state.document,
-                        &mut state.page_scroll_y,
-                        &mut state.scroll_range_cache,
-                        &mut state.render_cache,
-                        &mut state.streaming,
-                        false,
-                        state.cols,
-                        content_rows,
-                    );
+                    navigate_state_history(state, false, content_rows);
                 }
                 KeyCode::Char('r' | 'R') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    state.status = reload_current_progressive(
-                        &state.history,
-                        &state.document,
-                        state.page_scroll_y,
-                        &mut state.streaming,
-                        state.cols,
-                        content_rows,
-                    );
+                    reload_state_page(state, content_rows);
                 }
                 KeyCode::Char('b' | 'B') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    state.status = navigate_history_progressive(
-                        &mut state.history,
-                        &state.document,
-                        &mut state.page_scroll_y,
-                        &mut state.scroll_range_cache,
-                        &mut state.render_cache,
-                        &mut state.streaming,
-                        true,
-                        state.cols,
-                        content_rows,
-                    );
+                    navigate_state_history(state, true, content_rows);
                 }
                 KeyCode::Char('f' | 'F') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    state.status = navigate_history_progressive(
-                        &mut state.history,
-                        &state.document,
-                        &mut state.page_scroll_y,
-                        &mut state.scroll_range_cache,
-                        &mut state.render_cache,
-                        &mut state.streaming,
-                        false,
-                        state.cols,
-                        content_rows,
-                    );
+                    navigate_state_history(state, false, content_rows);
                 }
                 _ => {}
             }
@@ -876,6 +1030,7 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
                 && state.chrome.is_some()
                 && mouse.row == 0 =>
         {
+            state.selection.clear();
             handle_chrome_click(state, mouse.column);
             state.dirty = true;
         }
@@ -937,53 +1092,86 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
         {
             state.scrollbar_drag = None;
         }
-        Event::Mouse(mouse)
-            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
-                && state
-                    .last_screen
-                    .as_ref()
-                    .and_then(|screen| screen.link_at(mouse.column, mouse.row))
-                    .is_some() =>
-        {
-            if let Some(link_id) = state
-                .last_screen
-                .as_ref()
-                .and_then(|screen| screen.link_at(mouse.column, mouse.row))
-            {
-                if let Some(chrome) = state.chrome.as_mut() {
-                    chrome.cancel_edit();
-                }
-                activate_link(state, link_id);
+        Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
+            if let Some(chrome) = state.chrome.as_mut() {
+                chrome.cancel_edit();
             }
-            state.dirty = true;
+            let pos = CellPos::new(mouse.column, mouse.row);
+            if let (Some(bounds), Some(screen)) =
+                (bounds_for_state(state), state.last_screen.as_ref())
+                && bounds.contains(pos)
+            {
+                let page = state.document.borrow();
+                state.selection.begin_click(
+                    pos,
+                    bounds,
+                    screen,
+                    Some((&page, &mut state.render_cache)),
+                    mouse.modifiers.contains(KeyModifiers::SHIFT),
+                );
+                state.dirty = true;
+            } else {
+                state.selection.clear();
+                state.dirty = true;
+            }
         }
         Event::Mouse(mouse)
-            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
-                && state
-                    .last_screen
-                    .as_ref()
-                    .is_some_and(|screen| screen.button_contains(mouse.column, mouse.row)) =>
+            if mouse.kind == MouseEventKind::Drag(MouseButton::Left)
+                && state.selection.is_dragging() =>
         {
-            let button_id = {
-                state
-                    .document
-                    .borrow()
-                    .query_selector("button")
-                    .ok()
-                    .flatten()
-            };
-            if let Some(button_id) = button_id {
-                state.document.borrow_mut().set_focus_to(button_id);
-                state.document.borrow_mut().resolve(0.0);
-                activate_button(state, button_id);
+            if let Some(bounds) = bounds_for_state(state) {
+                if mouse.row > bounds.max_row {
+                    scroll_or_queue(state, -40.0);
+                    state.pending_selection_refresh = true;
+                } else if mouse.row < bounds.min_row {
+                    scroll_or_queue(state, 40.0);
+                    state.pending_selection_refresh = true;
+                }
+                if let Some(screen) = state.last_screen.as_ref() {
+                    let page = state.document.borrow();
+                    state.selection.update_drag_with_document(
+                        CellPos::new(mouse.column, mouse.row),
+                        bounds,
+                        screen,
+                        Some((&page, &mut state.render_cache)),
+                    );
+                }
+                state.dirty = true;
             }
+        }
+        Event::Mouse(mouse)
+            if mouse.kind == MouseEventKind::Up(MouseButton::Left)
+                && state.selection.is_dragging() =>
+        {
+            if state.pending_selection_refresh && state.streaming.page_has_painted {
+                let content_rows = content_rows_for(state.rows, state.chrome.is_some());
+                let mut screen = render_state_screen(state, content_rows);
+                state
+                    .selection
+                    .rebind_to_document(&state.document.borrow(), &mut state.render_cache);
+                flush_pending_selection_refresh(state, &screen);
+                state.selection.apply_to_screen(&mut screen);
+                state.last_screen = Some(screen);
+            }
+            let was_selection_gesture = state.selection.end_drag();
             state.dirty = true;
+            if !was_selection_gesture && !mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                activate_content_click(state, mouse.column, mouse.row);
+            }
         }
         Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollDown => {
-            scroll_or_queue(state, -80.0);
+            scroll_preserving_drag_selection(
+                state,
+                Some(CellPos::new(mouse.column, mouse.row)),
+                -80.0,
+            );
         }
         Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollUp => {
-            scroll_or_queue(state, 80.0);
+            scroll_preserving_drag_selection(
+                state,
+                Some(CellPos::new(mouse.column, mouse.row)),
+                80.0,
+            );
         }
         _ => {}
     }
@@ -1994,6 +2182,7 @@ fn activate_link(state: &mut BrowserLoopState, link_id: blitz_dom::NodeId) {
             return;
         }
     }
+    state.selection.clear();
     let content_rows = content_rows_for(state.rows, state.chrome.is_some());
     state.status = follow_link_progressive(
         link_id,
@@ -2017,17 +2206,14 @@ fn content_rows_for(rows: u16, has_chrome: bool) -> u16 {
 }
 
 fn sync_chrome_state(state: &mut BrowserLoopState) {
-    let Some(chrome) = state.chrome.as_mut() else {
-        return;
-    };
-    let is_loading = state.streaming.inflight.is_some() || state.streaming.active_stream.is_some();
     if let Some(history) = state.history.as_ref() {
-        chrome.sync(
-            history.current().location.url.as_str(),
-            history.can_go_back(),
-            history.can_go_forward(),
-            is_loading,
-        );
+        let url = history.current().location.url.as_str();
+        diagnostics::set_crash_context_url(url);
+        if let Some(chrome) = state.chrome.as_mut() {
+            let is_loading =
+                state.streaming.inflight.is_some() || state.streaming.active_stream.is_some();
+            chrome.sync(url, history.can_go_back(), history.can_go_forward(), is_loading);
+        }
     }
 }
 
@@ -2039,6 +2225,7 @@ fn stop_active_navigation(state: &mut BrowserLoopState) {
 }
 
 fn navigate_to_location_progressive(state: &mut BrowserLoopState, location: PageLocation) {
+    state.selection.clear();
     let content_rows = content_rows_for(state.rows, state.chrome.is_some());
     if location.resource_root.is_none() {
         state.streaming.status_is_transient = false;
@@ -2081,33 +2268,13 @@ fn handle_chrome_click(state: &mut BrowserLoopState, col: u16) {
             if let Some(chrome) = state.chrome.as_mut() {
                 chrome.cancel_edit();
             }
-            state.status = navigate_history_progressive(
-                &mut state.history,
-                &state.document,
-                &mut state.page_scroll_y,
-                &mut state.scroll_range_cache,
-                &mut state.render_cache,
-                &mut state.streaming,
-                true,
-                state.cols,
-                content_rows,
-            );
+            navigate_state_history(state, true, content_rows);
         }
         Some(ChromeTarget::Forward) => {
             if let Some(chrome) = state.chrome.as_mut() {
                 chrome.cancel_edit();
             }
-            state.status = navigate_history_progressive(
-                &mut state.history,
-                &state.document,
-                &mut state.page_scroll_y,
-                &mut state.scroll_range_cache,
-                &mut state.render_cache,
-                &mut state.streaming,
-                false,
-                state.cols,
-                content_rows,
-            );
+            navigate_state_history(state, false, content_rows);
         }
         Some(ChromeTarget::ReloadOrStop) => {
             if let Some(chrome) = state.chrome.as_mut() {
@@ -2116,14 +2283,7 @@ fn handle_chrome_click(state: &mut BrowserLoopState, col: u16) {
             if state.streaming.inflight.is_some() || state.streaming.active_stream.is_some() {
                 stop_active_navigation(state);
             } else {
-                state.status = reload_current_progressive(
-                    &state.history,
-                    &state.document,
-                    state.page_scroll_y,
-                    &mut state.streaming,
-                    state.cols,
-                    content_rows,
-                );
+                reload_state_page(state, content_rows);
             }
         }
         Some(ChromeTarget::AddressBar) => {
@@ -3800,6 +3960,9 @@ mod reader_scroll_tests {
             last_screen: None,
             page_scroll_y: Some(0.0),
             scrollbar_drag: None,
+            selection: TextSelection::default(),
+            pending_clipboard_copy: None,
+            pending_selection_refresh: false,
             pending_viewport_relayout: false,
             scroll_range_cache: ScrollRangeCache::default(),
             render_cache: renderer::RenderCache::default(),
@@ -3899,6 +4062,9 @@ mod reader_scroll_tests {
             last_screen: None,
             page_scroll_y: Some(0.0),
             scrollbar_drag: None,
+            selection: TextSelection::default(),
+            pending_clipboard_copy: None,
+            pending_selection_refresh: false,
             pending_viewport_relayout: false,
             scroll_range_cache: ScrollRangeCache::default(),
             render_cache: renderer::RenderCache::default(),
@@ -3961,6 +4127,9 @@ mod reader_scroll_tests {
             last_screen: None,
             page_scroll_y: Some(0.0),
             scrollbar_drag: None,
+            selection: TextSelection::default(),
+            pending_clipboard_copy: None,
+            pending_selection_refresh: false,
             pending_viewport_relayout: false,
             scroll_range_cache: ScrollRangeCache::default(),
             render_cache: renderer::RenderCache::default(),
@@ -4020,6 +4189,9 @@ mod reader_scroll_tests {
             last_screen: None,
             page_scroll_y: Some(0.0),
             scrollbar_drag: None,
+            selection: TextSelection::default(),
+            pending_clipboard_copy: None,
+            pending_selection_refresh: false,
             pending_viewport_relayout: false,
             scroll_range_cache: ScrollRangeCache::default(),
             render_cache: renderer::RenderCache::default(),
@@ -4095,6 +4267,582 @@ mod reader_scroll_tests {
             ))
         ));
         assert_eq!(state.status, "Page One");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn text_selection_drag_and_ctrl_c_copies_without_exiting_and_preserves_link_click() {
+        let dir = std::env::temp_dir().join(format!(
+            "blitz-tui-selection-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let page1 = dir.join("one.html");
+        let page2 = dir.join("two.html");
+        std::fs::write(
+            &page1,
+            "<!doctype html><html><head><title>Page One</title></head><body style='margin:0'><p style='margin:0;line-height:20px'>Copyable text and <a href='two.html'>NextPage</a></p></body></html>",
+        )
+        .unwrap();
+        std::fs::write(
+            &page2,
+            "<!doctype html><html><head><title>Page Two</title></head><body style='margin:0'><p>Second page</p></body></html>",
+        )
+        .unwrap();
+
+        let location = PageLocation::from_path(&page1).unwrap();
+        let (opened, effective) = load_location_with_final_url(&location, 80, 19).unwrap();
+        let mut screen = renderer::render_document(&opened, 80, 19, "Page One");
+        let chrome = BrowserChrome::new(effective.url.as_str());
+        screen.prepend_chrome_row(chrome.render_cells(80));
+
+        let mut state = BrowserLoopState {
+            document: Rc::new(RefCell::new(opened)),
+            history: Some(BrowserHistory::new(effective)),
+            runtime: None,
+            runtime_document_id: None,
+            chrome: Some(chrome),
+            status: "Page One".into(),
+            streaming: StreamingState {
+                inflight: None,
+                active_stream: None,
+                pending_scroll_restore: None,
+                pending_scroll_delta: 0.0,
+                page_has_painted: true,
+                status_is_transient: false,
+            },
+            cols: 80,
+            rows: 20,
+            last_drawn_size: None,
+            dirty: false,
+            rendered_generation: None,
+            last_screen: Some(screen),
+            page_scroll_y: Some(0.0),
+            scrollbar_drag: None,
+            selection: TextSelection::default(),
+            pending_clipboard_copy: None,
+            pending_selection_refresh: false,
+            pending_viewport_relayout: false,
+            scroll_range_cache: ScrollRangeCache::default(),
+            render_cache: renderer::RenderCache::default(),
+            last_resource_resolve: Instant::now(),
+        };
+
+        // Ctrl-C with no selection does NOT exit.
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            ))
+        ));
+        assert!(state.pending_clipboard_copy.is_none());
+
+        // Drag across "Copyable" on row 1 (below row 0 chrome), cols 0..=7.
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 0,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            })
+        ));
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 7,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            })
+        ));
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 7,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            })
+        ));
+        assert!(state.selection.is_active());
+
+        // Ctrl-C copies "Copyable" without exiting.
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            ))
+        ));
+        assert_eq!(state.pending_clipboard_copy.as_deref(), Some("Copyable"));
+        assert_eq!(state.status, "Copied 8 chars");
+
+        // First Esc clears selection without exiting; second Esc exits.
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Key(crossterm::event::KeyEvent::from(KeyCode::Esc))
+        ));
+        assert!(!state.selection.is_active());
+        assert!(handle_terminal_event(
+            &mut state,
+            Event::Key(crossterm::event::KeyEvent::from(KeyCode::Esc))
+        ));
+
+        // Plain click (Down + Up without drag) on "NextPage" link (col 20, row 1) navigates.
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 20,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            })
+        ));
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 20,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            })
+        ));
+        assert_eq!(state.status, "Page Two");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn text_selection_persists_and_extends_while_scrolling_and_copies_offscreen_text() {
+        let dir = std::env::temp_dir().join(format!(
+            "blitz-tui-selection-scroll-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let page = dir.join("tall.html");
+        let mut paragraphs = String::new();
+        for i in 0..30 {
+            paragraphs.push_str(&format!(
+                "<p style='margin:0;line-height:20px'>Para {i:02} body text</p>"
+            ));
+        }
+        std::fs::write(
+            &page,
+            format!(
+                "<!doctype html><html><head><title>Tall</title></head><body style='margin:0'>{paragraphs}</body></html>"
+            ),
+        )
+        .unwrap();
+
+        let location = PageLocation::from_path(&page).unwrap();
+        let (opened, effective) = load_location_with_final_url(&location, 80, 11).unwrap();
+        let mut render_cache = renderer::RenderCache::default();
+        let mut screen = renderer::render_document_at_scroll_with_cache(
+            &opened,
+            80,
+            11,
+            "Tall",
+            0.0,
+            &mut render_cache,
+        );
+        let chrome = BrowserChrome::new(effective.url.as_str());
+        screen.prepend_chrome_row(chrome.render_cells(80));
+
+        let mut state = BrowserLoopState {
+            document: Rc::new(RefCell::new(opened)),
+            history: Some(BrowserHistory::new(effective)),
+            runtime: None,
+            runtime_document_id: None,
+            chrome: Some(chrome),
+            status: "Tall".into(),
+            streaming: StreamingState {
+                inflight: None,
+                active_stream: None,
+                pending_scroll_restore: None,
+                pending_scroll_delta: 0.0,
+                page_has_painted: true,
+                status_is_transient: false,
+            },
+            cols: 80,
+            rows: 12,
+            last_drawn_size: None,
+            dirty: false,
+            rendered_generation: None,
+            last_screen: Some(screen),
+            page_scroll_y: Some(0.0),
+            scrollbar_drag: None,
+            selection: TextSelection::default(),
+            pending_clipboard_copy: None,
+            pending_selection_refresh: false,
+            pending_viewport_relayout: false,
+            scroll_range_cache: ScrollRangeCache::default(),
+            render_cache,
+            last_resource_resolve: Instant::now(),
+        };
+
+        // Start dragging on Para 00 (row 1, col 0).
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 0,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            })
+        ));
+        assert!(state.selection.is_dragging());
+
+        // Wheel scroll down 3 times while mouse button is held down at (10, 5).
+        for _ in 0..3 {
+            assert!(!handle_terminal_event(
+                &mut state,
+                Event::Mouse(crossterm::event::MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: 10,
+                    row: 5,
+                    modifiers: KeyModifiers::NONE,
+                })
+            ));
+        }
+        assert!(
+            state.selection.is_dragging(),
+            "scrolling during drag must preserve and extend selection"
+        );
+
+        // Re-render at scrolled offset and refresh focus like run_browser does.
+        let scrolled_y = state.page_scroll_y.unwrap();
+        assert!(scrolled_y >= 200.0, "expected scroll_y >= 200, got {scrolled_y}");
+        let mut scrolled = renderer::render_document_at_scroll_with_cache(
+            &state.document.borrow(),
+            80,
+            11,
+            "Tall",
+            scrolled_y,
+            &mut state.render_cache,
+        );
+        scrolled.prepend_chrome_row(state.chrome.as_ref().unwrap().render_cells(80));
+        state.selection.refresh_focus_after_scroll(&scrolled);
+        state.selection.apply_to_screen(&mut scrolled);
+        state.last_screen = Some(scrolled);
+
+        // Release mouse at (10, 5) and copy with Ctrl-C.
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            })
+        ));
+        assert!(state.selection.is_active());
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            ))
+        ));
+        let copied = state.pending_clipboard_copy.clone().unwrap_or_default();
+        assert!(copied.starts_with("Para 00 body text"), "copied={copied:?}");
+        assert!(copied.contains("Para 05 body text"), "copied={copied:?}");
+
+        // Scrolling after release preserves completed selection highlight/copy.
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            })
+        ));
+        assert!(
+            state.selection.is_active(),
+            "scrolling after mouse release must preserve selection"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selection_conventions_click_cancel_shift_extend_multiclick_ctrl_a_and_lifecycle() {
+        let dir = std::env::temp_dir().join(format!(
+            "blitz-tui-selection-conv-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let page1 = dir.join("one.html");
+        let page2 = dir.join("two.html");
+        let mut body = String::from("<p style='margin:0;line-height:20px'>Alpha Beta Gamma <a href='two.html'>NextPage</a></p>");
+        for i in 0..20 {
+            body.push_str(&format!(
+                "<p style='margin:0;line-height:20px'>Para {i:02} body text endmark</p>"
+            ));
+        }
+        std::fs::write(
+            &page1,
+            format!("<!doctype html><html><head><title>Page One</title></head><body style='margin:0'>{body}</body></html>"),
+        )
+        .unwrap();
+        std::fs::write(
+            &page2,
+            "<!doctype html><html><head><title>Page Two</title></head><body style='margin:0'><p>Second page</p></body></html>",
+        )
+        .unwrap();
+
+        let location = PageLocation::from_path(&page1).unwrap();
+        let (opened, effective) = load_location_with_final_url(&location, 80, 11).unwrap();
+        let mut screen = renderer::render_document(&opened, 80, 11, "Page One");
+        let chrome = BrowserChrome::new(effective.url.as_str());
+        screen.prepend_chrome_row(chrome.render_cells(80));
+
+        let mut state = BrowserLoopState {
+            document: Rc::new(RefCell::new(opened)),
+            history: Some(BrowserHistory::new(effective)),
+            runtime: None,
+            runtime_document_id: None,
+            chrome: Some(chrome),
+            status: "Page One".into(),
+            streaming: StreamingState {
+                inflight: None,
+                active_stream: None,
+                pending_scroll_restore: None,
+                pending_scroll_delta: 0.0,
+                page_has_painted: true,
+                status_is_transient: false,
+            },
+            cols: 80,
+            rows: 12,
+            last_drawn_size: None,
+            dirty: false,
+            rendered_generation: None,
+            last_screen: Some(screen),
+            page_scroll_y: Some(0.0),
+            scrollbar_drag: None,
+            selection: TextSelection::default(),
+            pending_clipboard_copy: None,
+            pending_selection_refresh: false,
+            pending_viewport_relayout: false,
+            scroll_range_cache: ScrollRangeCache::default(),
+            render_cache: renderer::RenderCache::default(),
+            last_resource_resolve: Instant::now(),
+        };
+
+        let click = |state: &mut BrowserLoopState, col: u16, row: u16, mods: KeyModifiers| {
+            assert!(!handle_terminal_event(
+                state,
+                Event::Mouse(crossterm::event::MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: col,
+                    row,
+                    modifiers: mods,
+                })
+            ));
+            assert!(!handle_terminal_event(
+                state,
+                Event::Mouse(crossterm::event::MouseEvent {
+                    kind: MouseEventKind::Up(MouseButton::Left),
+                    column: col,
+                    row,
+                    modifiers: mods,
+                })
+            ));
+        };
+
+        // 1. Drag to select "Alpha", then click outside (col 12) cancels highlight & marks dirty.
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 0,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            })
+        ));
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 4,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            })
+        ));
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 4,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            })
+        ));
+        assert!(state.selection.is_active());
+        state.dirty = false;
+        click(&mut state, 12, 1, KeyModifiers::NONE);
+        assert!(!state.selection.is_active());
+        assert!(state.dirty);
+
+        // 2. Click on row 1 col 0 ("Alpha"), scroll down, Shift+Click on a scrolled paragraph -> extends across scroll.
+        click(&mut state, 0, 1, KeyModifiers::NONE);
+        for _ in 0..5 {
+            assert!(!handle_terminal_event(
+                &mut state,
+                Event::Mouse(crossterm::event::MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: 5,
+                    row: 5,
+                    modifiers: KeyModifiers::NONE,
+                })
+            ));
+        }
+        let scrolled_screen = render_state_screen(&mut state, 11);
+        state.last_screen = Some(scrolled_screen);
+        click(&mut state, 12, 5, KeyModifiers::SHIFT);
+        assert!(state.selection.is_active());
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            ))
+        ));
+        let copied = state.pending_clipboard_copy.clone().unwrap_or_default();
+        assert!(copied.starts_with("Alpha Beta"), "copied={copied:?}");
+        assert!(copied.contains("Para "), "copied={copied:?}");
+
+        // Scroll back to top and confirm Shift+Click on link extends selection without navigating.
+        state.page_scroll_y = Some(0.0);
+        state.last_screen = Some(render_state_screen(&mut state, 11));
+        click(&mut state, 0, 1, KeyModifiers::NONE);
+        click(&mut state, 20, 1, KeyModifiers::SHIFT);
+        assert_ne!(state.status, "Page Two");
+        assert!(
+            state
+                .history
+                .as_ref()
+                .unwrap()
+                .current()
+                .location
+                .url
+                .as_str()
+                .ends_with("one.html")
+        );
+        assert!(state.selection.is_active());
+
+        // 3. Double-click selects word ("Beta"), triple-click selects full paragraph.
+        click(&mut state, 7, 1, KeyModifiers::NONE);
+        click(&mut state, 7, 1, KeyModifiers::NONE);
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            ))
+        ));
+        assert_eq!(state.pending_clipboard_copy.as_deref(), Some("Beta"));
+        click(&mut state, 7, 1, KeyModifiers::NONE);
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            ))
+        ));
+        let triple = state.pending_clipboard_copy.clone().unwrap_or_default();
+        assert!(triple.contains("Alpha Beta Gamma NextPage"), "triple={triple:?}");
+
+        // 4. Ctrl-A selects full document (even off-screen Para 19), while Ctrl-A in URL bar keeps readline start.
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('a'),
+                KeyModifiers::CONTROL,
+            ))
+        ));
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            ))
+        ));
+        let all = state.pending_clipboard_copy.clone().unwrap_or_default();
+        assert!(all.contains("Alpha Beta") && all.contains("Para 19 body text endmark"));
+
+        // Ctrl-L opens address bar; Ctrl-A there should NOT break URL edit behavior.
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('l'),
+                KeyModifiers::CONTROL,
+            ))
+        ));
+        assert!(state.chrome.as_ref().unwrap().is_editing());
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('a'),
+                KeyModifiers::CONTROL,
+            ))
+        ));
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Key(crossterm::event::KeyEvent::from(KeyCode::Esc))
+        ));
+
+        // 5. Shift+Arrow keys extend from collapsed anchor, plain Down still scrolls, Resize preserves, Reload clears.
+        click(&mut state, 0, 1, KeyModifiers::NONE);
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Right,
+                KeyModifiers::SHIFT | KeyModifiers::CONTROL,
+            ))
+        ));
+        assert!(state.selection.is_active());
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Left,
+                KeyModifiers::SHIFT,
+            ))
+        ));
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Down,
+                KeyModifiers::SHIFT,
+            ))
+        ));
+        assert!(state.selection.is_active());
+
+        assert!(!handle_terminal_event(&mut state, Event::Resize(90, 14)));
+        assert!(
+            state.selection.is_active(),
+            "resize must preserve DOM-anchored selection"
+        );
+
+        let before_scroll = state.page_scroll_y.unwrap_or(0.0);
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Key(crossterm::event::KeyEvent::from(KeyCode::Down))
+        ));
+        assert!(state.page_scroll_y.unwrap_or(0.0) > before_scroll);
+
+        // Reload clears selection.
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Key(crossterm::event::KeyEvent::from(KeyCode::Char('r')))
+        ));
+        assert!(!state.selection.is_active());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

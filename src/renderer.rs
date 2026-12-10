@@ -16,6 +16,46 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+#[derive(Clone, Copy, Debug)]
+pub struct DomTextPoint {
+    pub dom_order: u32,
+    pub char_offset: u32,
+    pub node_id: Option<NodeId>,
+}
+
+impl PartialEq for DomTextPoint {
+    fn eq(&self, other: &Self) -> bool {
+        (self.dom_order, self.char_offset) == (other.dom_order, other.char_offset)
+    }
+}
+
+impl Eq for DomTextPoint {}
+
+impl Ord for DomTextPoint {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.dom_order, self.char_offset).cmp(&(other.dom_order, other.char_offset))
+    }
+}
+
+impl PartialOrd for DomTextPoint {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TextCellMeta {
+    point: DomTextPoint,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TextLineBox {
+    row: u16,
+    dom_order: u32,
+    min_col: u16,
+    max_col: u16,
+}
+
 #[derive(Clone, Debug)]
 pub struct Cell {
     symbol: char,
@@ -27,6 +67,8 @@ pub struct Cell {
     border_directions: u8,
     continuation: bool,
     link: Option<NodeId>,
+    image: bool,
+    text_meta: Option<TextCellMeta>,
 }
 
 impl Cell {
@@ -41,6 +83,8 @@ impl Cell {
             border_directions: 0,
             continuation: false,
             link: None,
+            image: false,
+            text_meta: None,
         }
     }
 
@@ -73,6 +117,8 @@ impl Default for Cell {
             border_directions: 0,
             continuation: false,
             link: None,
+            image: false,
+            text_meta: None,
         }
     }
 }
@@ -129,6 +175,7 @@ pub struct Screen {
     rows: u16,
     content_cols: u16,
     cells: Vec<Cell>,
+    text_lines: Vec<TextLineBox>,
     button: Option<CellRect>,
     scroll_target: Option<NodeId>,
     status: String,
@@ -137,6 +184,7 @@ pub struct Screen {
     table_cell_row_shift: isize,
     page_scroll_y: f64,
     scrollbar: Option<ScrollbarGeometry>,
+    fallback_dom_order_counter: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -327,6 +375,8 @@ pub struct RenderCache {
     fixed_root_set: HashSet<NodeId>,
     positions: HashMap<NodeId, (f32, f32)>,
     style_flags: HashMap<NodeId, RenderStyleFlags>,
+    dom_order: HashMap<NodeId, u32>,
+    dom_nodes_in_order: Vec<(u32, NodeId)>,
     svg_images: HashMap<NodeId, CachedSvgRaster>,
     svg_image_lru: VecDeque<NodeId>,
     svg_image_pixels: usize,
@@ -399,6 +449,8 @@ impl Default for RenderCache {
             fixed_root_set: HashSet::new(),
             positions: HashMap::new(),
             style_flags: HashMap::new(),
+            dom_order: HashMap::new(),
+            dom_nodes_in_order: Vec::new(),
             svg_images: HashMap::new(),
             svg_image_lru: VecDeque::new(),
             svg_image_pixels: 0,
@@ -429,11 +481,74 @@ impl RenderCache {
         self.fixed_root_set = self.fixed_roots.iter().copied().collect();
         self.positions.clear();
         self.style_flags.clear();
+        self.dom_order.clear();
+        self.dom_nodes_in_order.clear();
         self.svg_images.clear();
         self.svg_image_lru.clear();
         self.svg_image_pixels = 0;
         self.subtree_paint_bounds.clear();
         self.key = Some(key);
+        self.assign_dom_order(document, document.root_node().id);
+    }
+
+    fn assign_dom_order(&mut self, document: &BaseDocument, node_id: NodeId) {
+        if self.dom_order.contains_key(&node_id) {
+            return;
+        }
+        let Some(node) = document.get_node(node_id) else {
+            return;
+        };
+        if let Some(element) = node.element_data() {
+            let tag = element.name.local.as_ref();
+            if matches!(tag, "head" | "script" | "style" | "meta" | "title") {
+                return;
+            }
+            if node.try_layout_data().is_some() && self.style_flags(document, node_id).hidden {
+                return;
+            }
+        }
+        let order = self.dom_nodes_in_order.len() as u32;
+        self.dom_order.insert(node_id, order);
+        self.dom_nodes_in_order.push((order, node_id));
+
+        let children = node.children.clone();
+        let owners = anonymous_inline_owners(document, node_id);
+        let mut visited_owners = vec![false; owners.len()];
+        for child_id in children {
+            for (index, owner) in owners.iter().enumerate() {
+                if owner.first_dom_child == Some(child_id) {
+                    self.assign_dom_order(document, owner.id);
+                    visited_owners[index] = true;
+                }
+            }
+            if owners.iter().any(|owner| owner.dom_children.contains(&child_id)) {
+                continue;
+            }
+            self.assign_dom_order(document, child_id);
+        }
+        for (index, owner) in owners.iter().enumerate() {
+            if !visited_owners[index] {
+                self.assign_dom_order(document, owner.id);
+            }
+        }
+    }
+
+    fn dom_order_for(&self, node_id: NodeId) -> Option<u32> {
+        self.dom_order.get(&node_id).copied()
+    }
+
+    pub fn rebind_dom_point(
+        &mut self,
+        document: &BaseDocument,
+        mut point: DomTextPoint,
+    ) -> DomTextPoint {
+        self.prepare(document);
+        if let Some(node_id) = point.node_id
+            && let Some(new_order) = self.dom_order_for(node_id)
+        {
+            point.dom_order = new_order;
+        }
+        point
     }
 
     pub fn invalidate_positions(&mut self) {
@@ -567,6 +682,649 @@ impl RenderCache {
 }
 
 impl Screen {
+    pub fn cols(&self) -> u16 {
+        self.cols
+    }
+
+    pub fn rows(&self) -> u16 {
+        self.rows
+    }
+
+    pub fn content_cols(&self) -> u16 {
+        self.content_cols
+    }
+
+    pub fn cell(&self, col: u16, row: u16) -> Option<&Cell> {
+        if col >= self.cols || row >= self.rows {
+            return None;
+        }
+        self.cells
+            .get(usize::from(row) * usize::from(self.cols) + usize::from(col))
+    }
+
+    fn allocate_fallback_dom_order(&mut self) -> u32 {
+        let order = self.fallback_dom_order_counter;
+        self.fallback_dom_order_counter = self.fallback_dom_order_counter.saturating_add(1);
+        order
+    }
+
+    fn record_text_line_box(
+        &mut self,
+        row: isize,
+        dom_order: u32,
+        text_min_col: isize,
+        text_max_col: isize,
+        box_min_col: isize,
+        box_max_col: isize,
+    ) {
+        let max_row = self.rows.saturating_sub(1) as isize;
+        if row < 0 || row >= max_row || self.content_cols == 0 {
+            return;
+        }
+        let max_content = self.content_cols as isize;
+        let clamped_text_min = text_min_col.clamp(0, max_content);
+        let clamped_text_max = text_max_col.clamp(clamped_text_min, max_content);
+        let limit_min = box_min_col.clamp(0, clamped_text_min);
+        let limit_max = box_max_col.clamp(clamped_text_max, max_content);
+        let row_offset = row as usize * usize::from(self.cols);
+
+        let mut min_col = clamped_text_min;
+        while min_col > limit_min {
+            let check_col = (min_col - 1) as usize;
+            let cell = &self.cells[row_offset + check_col];
+            if cell.border_directions != 0 || cell.image {
+                break;
+            }
+            min_col -= 1;
+        }
+
+        let mut max_col = clamped_text_max;
+        while max_col < limit_max {
+            let check_col = max_col as usize;
+            let cell = &self.cells[row_offset + check_col];
+            if cell.border_directions != 0 || cell.image {
+                break;
+            }
+            max_col += 1;
+        }
+
+        if min_col >= max_col {
+            return;
+        }
+        let row = row as u16;
+        let min_col = min_col as u16;
+        let max_col = max_col as u16;
+        if let Some(existing) = self
+            .text_lines
+            .iter_mut()
+            .find(|line| line.row == row && line.dom_order == dom_order)
+        {
+            existing.min_col = existing.min_col.min(min_col);
+            existing.max_col = existing.max_col.max(max_col);
+        } else {
+            self.text_lines.push(TextLineBox {
+                row,
+                dom_order,
+                min_col,
+                max_col,
+            });
+        }
+    }
+
+    pub fn direct_text_point_at(&self, col: u16, row: u16) -> Option<DomTextPoint> {
+        let max_row = self.rows.saturating_sub(1);
+        if col >= self.content_cols || row >= max_row {
+            return None;
+        }
+        self.cell(col, row)
+            .and_then(|c| c.text_meta)
+            .map(|meta| meta.point)
+    }
+
+    pub fn contains_dom_point(&self, point: DomTextPoint) -> bool {
+        let max_row = self.rows.saturating_sub(1);
+        for r in 0..max_row {
+            let row_offset = usize::from(r) * usize::from(self.cols);
+            for c in 0..self.content_cols {
+                if let Some(meta) = self
+                    .cells
+                    .get(row_offset + usize::from(c))
+                    .and_then(|cell| cell.text_meta)
+                    && meta.point == point
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn has_text_in_rect(&self, a_col: u16, a_row: u16, b_col: u16, b_row: u16) -> bool {
+        let max_row = self.rows.saturating_sub(1);
+        if self.content_cols == 0 || max_row == 0 {
+            return false;
+        }
+        let min_row = a_row.min(b_row).min(max_row.saturating_sub(1));
+        let max_sel_row = a_row.max(b_row).min(max_row.saturating_sub(1));
+        let min_col = a_col.min(b_col).min(self.content_cols.saturating_sub(1));
+        let max_sel_col = a_col.max(b_col).min(self.content_cols.saturating_sub(1));
+        (min_row..=max_sel_row).any(|r| {
+            let row_offset = usize::from(r) * usize::from(self.cols);
+            (min_col..=max_sel_col).any(|c| {
+                self.cells
+                    .get(row_offset + usize::from(c))
+                    .is_some_and(|cell| cell.text_meta.is_some())
+            })
+        })
+    }
+
+    fn row_text_extremes(
+        &self,
+        row: u16,
+        dom_order: Option<u32>,
+    ) -> Option<(u16, DomTextPoint, u16, DomTextPoint)> {
+        if row >= self.rows.saturating_sub(1) {
+            return None;
+        }
+        let row_offset = usize::from(row) * usize::from(self.cols);
+        let mut first: Option<(u16, DomTextPoint)> = None;
+        let mut last: Option<(u16, DomTextPoint)> = None;
+        for c in 0..self.content_cols {
+            let Some(meta) = self
+                .cells
+                .get(row_offset + usize::from(c))
+                .and_then(|cell| cell.text_meta)
+            else {
+                continue;
+            };
+            if dom_order.is_some_and(|wanted| meta.point.dom_order != wanted) {
+                continue;
+            }
+            if first.is_none() {
+                first = Some((c, meta.point));
+            }
+            last = Some((c, meta.point));
+        }
+        let (min_c, left_pt) = first?;
+        let (max_c, right_pt) = last?;
+        Some((min_c, left_pt, max_c, right_pt))
+    }
+
+    fn row_point_before_or_after(
+        &self,
+        row: u16,
+        col: u16,
+        dom_order: u32,
+    ) -> Option<(u16, DomTextPoint)> {
+        if row >= self.rows.saturating_sub(1) {
+            return None;
+        }
+        let row_offset = usize::from(row) * usize::from(self.cols);
+        let mut best_left: Option<(u16, DomTextPoint)> = None;
+        let mut best_right: Option<(u16, DomTextPoint)> = None;
+        for c in 0..self.content_cols {
+            let Some(meta) = self
+                .cells
+                .get(row_offset + usize::from(c))
+                .and_then(|cell| cell.text_meta)
+            else {
+                continue;
+            };
+            if meta.point.dom_order != dom_order {
+                continue;
+            }
+            if c <= col {
+                best_left = Some((c, meta.point));
+            } else if best_right.is_none() {
+                best_right = Some((c, meta.point));
+            }
+        }
+        best_left.or(best_right)
+    }
+
+    fn resolve_same_row_text_point_with_margin_check(&self, col: u16, row: u16) -> Option<DomTextPoint> {
+        let max_row = self.rows.saturating_sub(1);
+        if self.content_cols == 0 || row >= max_row || col >= self.content_cols {
+            return None;
+        }
+        // Step 0: Exact text cell hit.
+        if let Some(pt) = self.direct_text_point_at(col, row) {
+            return Some(pt);
+        }
+        // Never treat explicit image or border cells as indirect text hits.
+        if self
+            .cell(col, row)
+            .is_some_and(|cell| cell.image || cell.border_directions != 0)
+        {
+            return None;
+        }
+
+        // Step 1: Pointer is inside an enclosing TextLineBox on the same row.
+        let mut best_box_hit: Option<(u16, bool, DomTextPoint)> = None;
+        for lb in self
+            .text_lines
+            .iter()
+            .filter(|lb| lb.row == row && col >= lb.min_col && col < lb.max_col)
+        {
+            if let Some((c, pt)) = self.row_point_before_or_after(row, col, lb.dom_order) {
+                let candidate = (col.abs_diff(c), c > col, pt);
+                if best_box_hit.is_none_or(|prev| candidate < prev) {
+                    best_box_hit = Some(candidate);
+                }
+            }
+        }
+        if let Some((_, _, pt)) = best_box_hit {
+            return Some(pt);
+        }
+
+        // Step 2: Same-row open margin hit when no adjacent column owns `col`.
+        if let Some((min_c, left_pt, max_c, right_pt)) = self.row_text_extremes(row, None) {
+            let blocked_on_right = self.text_lines.iter().any(|lb| {
+                lb.row != row && col >= lb.min_col && col < lb.max_col && lb.min_col > max_c
+            });
+            let blocked_on_left = self.text_lines.iter().any(|lb| {
+                lb.row != row && col >= lb.min_col && col < lb.max_col && lb.max_col <= min_c
+            });
+            if col > max_c && !blocked_on_right {
+                return Some(right_pt);
+            }
+            if col < min_c && !blocked_on_left {
+                return Some(left_pt);
+            }
+        }
+        None
+    }
+
+    pub fn resolve_text_point_at(
+        &self,
+        col: u16,
+        row: u16,
+        prefer_line_end_when_below: Option<u16>,
+    ) -> Option<DomTextPoint> {
+        let max_row = self.rows.saturating_sub(1);
+        if self.content_cols == 0 || max_row == 0 {
+            return None;
+        }
+        let row = row.min(max_row.saturating_sub(1));
+        let col = col.min(self.content_cols.saturating_sub(1));
+
+        if let Some(pt) = self.resolve_same_row_text_point_with_margin_check(col, row) {
+            return Some(pt);
+        }
+
+        // Step 3: Blank gap inside a column (matching Chromium paragraph-gap snapping).
+        if let Some(anchor_row) = prefer_line_end_when_below {
+            if row > anchor_row {
+                let nearest_above = self
+                    .text_lines
+                    .iter()
+                    .filter(|lb| lb.row < row && col >= lb.min_col && col < lb.max_col)
+                    .max_by_key(|lb| lb.row)
+                    .copied();
+                if let Some(lb) = nearest_above
+                    && let Some((_, _, _, right_pt)) =
+                        self.row_text_extremes(lb.row, Some(lb.dom_order))
+                {
+                    return Some(right_pt);
+                }
+            } else if row < anchor_row {
+                let nearest_below = self
+                    .text_lines
+                    .iter()
+                    .filter(|lb| lb.row > row && col >= lb.min_col && col < lb.max_col)
+                    .min_by_key(|lb| lb.row)
+                    .copied();
+                if let Some(lb) = nearest_below
+                    && let Some((_, left_pt, _, _)) =
+                        self.row_text_extremes(lb.row, Some(lb.dom_order))
+                {
+                    return Some(left_pt);
+                }
+            }
+        }
+
+        // Step 4: Fallback 2D nearest text cell (`dc + dr * 3`).
+        let mut best: Option<(u32, u16, bool, DomTextPoint)> = None;
+        for r in 0..max_row {
+            let row_offset = usize::from(r) * usize::from(self.cols);
+            for c in 0..self.content_cols {
+                let Some(meta) = self
+                    .cells
+                    .get(row_offset + usize::from(c))
+                    .and_then(|cell| cell.text_meta)
+                else {
+                    continue;
+                };
+                let dr = row.abs_diff(r);
+                let dc = col.abs_diff(c);
+                let cost = u32::from(dc) + u32::from(dr) * 3;
+                let candidate = (cost, dr, c > col, meta.point);
+                if best.is_none_or(|prev| candidate < prev) {
+                    best = Some(candidate);
+                }
+            }
+        }
+        best.map(|(_, _, _, point)| point)
+    }
+
+    pub fn resolve_same_row_text_point_at(&self, col: u16, row: u16) -> Option<DomTextPoint> {
+        self.resolve_same_row_text_point_with_margin_check(col, row)
+    }
+
+    fn collect_sorted_text_points(&self) -> Vec<(DomTextPoint, char, u16, u16)> {
+        let max_row = self.rows.saturating_sub(1);
+        let mut items = Vec::new();
+        for r in 0..max_row {
+            let row_offset = usize::from(r) * usize::from(self.cols);
+            for c in 0..self.content_cols {
+                let Some(cell) = self.cells.get(row_offset + usize::from(c)) else {
+                    continue;
+                };
+                if cell.continuation {
+                    continue;
+                }
+                if let Some(meta) = cell.text_meta {
+                    items.push((meta.point, cell.symbol, c, r));
+                }
+            }
+        }
+        items.sort_by_key(|(point, _, _, _)| *point);
+        items.dedup_by_key(|(point, _, _, _)| *point);
+        items
+    }
+
+    pub fn word_range_at(&self, point: DomTextPoint) -> Option<(DomTextPoint, DomTextPoint)> {
+        let points: Vec<(u32, char)> = self
+            .collect_sorted_text_points()
+            .into_iter()
+            .filter(|(p, _, _, _)| p.dom_order == point.dom_order)
+            .map(|(p, ch, _, _)| (p.char_offset, ch))
+            .collect();
+        let (start, end) = word_span_in_points(&points, point.char_offset)?;
+        Some((
+            DomTextPoint {
+                dom_order: point.dom_order,
+                char_offset: start,
+                node_id: point.node_id,
+            },
+            DomTextPoint {
+                dom_order: point.dom_order,
+                char_offset: end,
+                node_id: point.node_id,
+            },
+        ))
+    }
+
+    pub fn block_range_at(&self, dom_order: u32) -> Option<(DomTextPoint, DomTextPoint)> {
+        let mut points: Vec<(DomTextPoint, char)> = self
+            .collect_sorted_text_points()
+            .into_iter()
+            .filter(|(p, _, _, _)| p.dom_order == dom_order)
+            .map(|(p, ch, _, _)| (p, ch))
+            .collect();
+        trim_whitespace_edges(&mut points);
+        let first = points.first()?.0;
+        let last = points.last()?.0;
+        Some((first, last))
+    }
+
+    pub fn full_text_range(&self) -> Option<(DomTextPoint, DomTextPoint)> {
+        let mut points: Vec<(DomTextPoint, char)> = self
+            .collect_sorted_text_points()
+            .into_iter()
+            .map(|(p, ch, _, _)| (p, ch))
+            .collect();
+        trim_whitespace_edges(&mut points);
+        let first = points.first()?.0;
+        let last = points.last()?.0;
+        Some((first, last))
+    }
+
+    pub fn step_point_vertically(
+        &self,
+        point: DomTextPoint,
+        preferred_col: Option<u16>,
+        delta_rows: i32,
+    ) -> Option<(DomTextPoint, u16)> {
+        if delta_rows == 0 {
+            return None;
+        }
+        let max_row = self.rows.saturating_sub(1);
+        if self.content_cols == 0 || max_row == 0 {
+            return None;
+        }
+        let items = self.collect_sorted_text_points();
+        let (_, _, cur_col, cur_row) = items
+            .iter()
+            .find(|(p, _, _, _)| *p == point)
+            .or_else(|| {
+                items
+                    .iter()
+                    .filter(|(p, _, _, _)| p.dom_order == point.dom_order)
+                    .min_by_key(|(p, _, _, _)| p.char_offset.abs_diff(point.char_offset))
+            })
+            .copied()?;
+        let target_col = preferred_col.unwrap_or(cur_col).min(self.content_cols.saturating_sub(1));
+        let step_dir = delta_rows.signum();
+        let mut r = cur_row as i32 + delta_rows;
+        while r >= 0 && r < i32::from(max_row) {
+            if let Some(next_point) = self.resolve_same_row_text_point_with_margin_check(target_col, r as u16) {
+                return Some((next_point, target_col));
+            }
+            r += step_dir;
+        }
+        None
+    }
+
+    pub fn step_point_in_order(
+        &self,
+        point: DomTextPoint,
+        forward: bool,
+        by_word: bool,
+    ) -> Option<DomTextPoint> {
+        let items: Vec<(DomTextPoint, char)> = self
+            .collect_sorted_text_points()
+            .into_iter()
+            .map(|(p, ch, _, _)| (p, ch))
+            .collect();
+        step_points_in_order(&items, point, forward, by_word)
+    }
+
+    pub fn highlight_dom_text_range(&mut self, start: DomTextPoint, end: DomTextPoint) {
+        if start > end {
+            return;
+        }
+        const SELECTION_BG: Color = Color::Rgb {
+            r: 51,
+            g: 120,
+            b: 214,
+        };
+        const SELECTION_FG: Color = Color::Rgb {
+            r: 255,
+            g: 255,
+            b: 255,
+        };
+        let max_row = self.rows.saturating_sub(1);
+        let max_col = self.content_cols;
+        for row in 0..max_row {
+            let row_offset = usize::from(row) * usize::from(self.cols);
+            let mut col = 0u16;
+            while col < max_col {
+                let is_selected = self
+                    .cells
+                    .get(row_offset + usize::from(col))
+                    .and_then(|c| c.text_meta)
+                    .is_some_and(|meta| meta.point >= start && meta.point <= end);
+                if !is_selected {
+                    col += 1;
+                    continue;
+                }
+                let run_start = col;
+                while col < max_col
+                    && self
+                        .cells
+                        .get(row_offset + usize::from(col))
+                        .and_then(|c| c.text_meta)
+                        .is_some_and(|meta| meta.point >= start && meta.point <= end)
+                {
+                    col += 1;
+                }
+                let mut run_end = col;
+                while run_end > run_start {
+                    let cell = &self.cells[row_offset + usize::from(run_end - 1)];
+                    if cell.symbol.is_whitespace()
+                        && cell.grapheme_tail.is_none()
+                        && !cell.continuation
+                    {
+                        run_end -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                for highlight_col in run_start..run_end {
+                    if let Some(cell) = self.cells.get_mut(row_offset + usize::from(highlight_col)) {
+                        cell.background = SELECTION_BG;
+                        cell.foreground = SELECTION_FG;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn extract_dom_text_range(
+        &self,
+        start: DomTextPoint,
+        end: DomTextPoint,
+    ) -> Option<String> {
+        if start > end {
+            return None;
+        }
+        let max_row = self.rows.saturating_sub(1);
+        struct SelectedCell<'a> {
+            point: DomTextPoint,
+            row: u16,
+            col: u16,
+            width: u16,
+            symbol: char,
+            tail: Option<&'a str>,
+        }
+        let mut selected = Vec::new();
+        for r in 0..max_row {
+            let row_offset = usize::from(r) * usize::from(self.cols);
+            for c in 0..self.content_cols {
+                let Some(cell) = self.cells.get(row_offset + usize::from(c)) else {
+                    continue;
+                };
+                if cell.continuation {
+                    continue;
+                }
+                let Some(meta) = cell.text_meta else {
+                    continue;
+                };
+                if meta.point < start || meta.point > end {
+                    continue;
+                }
+                let width = u16::from(
+                    cell_index(self, c + 1, r)
+                        .and_then(|next_idx| self.cells.get(next_idx))
+                        .is_some_and(|next| next.continuation),
+                ) + 1;
+                selected.push(SelectedCell {
+                    point: meta.point,
+                    row: r,
+                    col: c,
+                    width,
+                    symbol: cell.symbol,
+                    tail: cell.grapheme_tail.as_deref(),
+                });
+            }
+        }
+        if selected.is_empty() {
+            return None;
+        }
+        selected.sort_by_key(|c| c.point);
+
+        let mut out = String::new();
+        let mut prev: Option<(u32, u16, u16)> = None;
+        for item in &selected {
+            if let Some((prev_block, prev_row, prev_end_col)) = prev {
+                if prev_block != item.point.dom_order {
+                    if prev_row == item.row && item.col >= prev_end_col {
+                        if !out.ends_with(char::is_whitespace) {
+                            out.push(' ');
+                        }
+                    } else {
+                        while out.ends_with([' ', '\t']) {
+                            out.pop();
+                        }
+                        if !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                    }
+                } else if prev_row != item.row {
+                    while out.ends_with([' ', '\t']) {
+                        out.pop();
+                    }
+                    if !out.is_empty() && !out.ends_with(['\n', '-']) {
+                        out.push(' ');
+                    }
+                } else if item.col > prev_end_col && !out.ends_with(char::is_whitespace) {
+                    out.push(' ');
+                }
+            }
+            if prev.is_some_and(|(_, prev_row, _)| prev_row != item.row)
+                && item.symbol == ' '
+                && item.tail.is_none()
+            {
+                // Trim leading space at wrapped visual line start.
+            } else {
+                out.push(item.symbol);
+                if let Some(tail) = item.tail {
+                    out.push_str(tail);
+                }
+            }
+            prev = Some((
+                item.point.dom_order,
+                item.row,
+                item.col.saturating_add(item.width),
+            ));
+        }
+        let trimmed = out.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    }
+
+    pub fn highlight_text_selection(
+        &mut self,
+        anchor_col: u16,
+        anchor_row: u16,
+        focus_col: u16,
+        focus_row: u16,
+    ) {
+        let Some(a) = self.resolve_text_point_at(anchor_col, anchor_row, None) else {
+            return;
+        };
+        let Some(b) = self.resolve_text_point_at(focus_col, focus_row, Some(anchor_row)) else {
+            return;
+        };
+        self.highlight_dom_text_range(a.min(b), a.max(b));
+    }
+
+    pub fn extract_text_selection(
+        &self,
+        anchor_col: u16,
+        anchor_row: u16,
+        focus_col: u16,
+        focus_row: u16,
+    ) -> Option<String> {
+        let a = self.resolve_text_point_at(anchor_col, anchor_row, None)?;
+        let b = self.resolve_text_point_at(focus_col, focus_row, Some(anchor_row))?;
+        self.extract_dom_text_range(a.min(b), a.max(b))
+    }
+
     pub fn button(&self) -> Option<CellRect> {
         self.button
     }
@@ -645,6 +1403,9 @@ impl Screen {
         combined.append(&mut self.cells);
         self.cells = combined;
         self.rows = self.rows.saturating_add(1);
+        for line in &mut self.text_lines {
+            line.row = line.row.saturating_add(1);
+        }
         if let Some(button) = self.button.as_mut() {
             button.y = button.y.saturating_add(1);
         }
@@ -715,6 +1476,7 @@ pub fn render_document_at_scroll_with_cache(
         rows,
         content_cols,
         cells: vec![Cell::default(); usize::from(cols) * usize::from(rows)],
+        text_lines: Vec::new(),
         button: None,
         scroll_target: None,
         status: status.into(),
@@ -733,6 +1495,7 @@ pub fn render_document_at_scroll_with_cache(
         },
         table_cell_row_shift: 0,
         scrollbar: None,
+        fallback_dom_order_counter: 1_000_000_000,
     };
     let root_id = document.root_node().id;
     let canvas_background = page_canvas_background(document);
@@ -780,6 +1543,7 @@ pub fn render_status_screen(cols: u16, rows: u16, status: impl Into<String>) -> 
         rows,
         content_cols: cols,
         cells: vec![Cell::default(); usize::from(cols) * usize::from(rows)],
+        text_lines: Vec::new(),
         button: None,
         scroll_target: None,
         status: status.into(),
@@ -798,9 +1562,595 @@ pub fn render_status_screen(cols: u16, rows: u16, status: impl Into<String>) -> 
         },
         table_cell_row_shift: 0,
         scrollbar: None,
+        fallback_dom_order_counter: 1_000_000_000,
     };
     draw_status(&mut screen);
     screen
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WordClass {
+    Word,
+    Space,
+    Punct(char),
+}
+
+fn classify_selection_char(ch: char) -> WordClass {
+    if ch.is_whitespace() {
+        WordClass::Space
+    } else if ch.is_alphanumeric() || ch == '_' {
+        WordClass::Word
+    } else {
+        WordClass::Punct(ch)
+    }
+}
+
+fn effective_char_class(points: &[(u32, char)], idx: usize) -> WordClass {
+    let ch = points[idx].1;
+    if matches!(ch, '\'' | '’')
+        && idx > 0
+        && idx + 1 < points.len()
+        && classify_selection_char(points[idx - 1].1) == WordClass::Word
+        && classify_selection_char(points[idx + 1].1) == WordClass::Word
+    {
+        return WordClass::Word;
+    }
+    classify_selection_char(ch)
+}
+
+fn word_span_in_points(points: &[(u32, char)], target_offset: u32) -> Option<(u32, u32)> {
+    if points.is_empty() {
+        return None;
+    }
+    let pos = match points.binary_search_by_key(&target_offset, |(offset, _)| *offset) {
+        Ok(i) => i,
+        Err(i) => i.min(points.len() - 1),
+    };
+    let target_class = effective_char_class(points, pos);
+    let mut start = pos;
+    while start > 0 && effective_char_class(points, start - 1) == target_class {
+        start -= 1;
+    }
+    let mut end = pos;
+    while end + 1 < points.len() && effective_char_class(points, end + 1) == target_class {
+        end += 1;
+    }
+    Some((points[start].0, points[end].0))
+}
+
+fn trim_whitespace_edges<T>(points: &mut Vec<(T, char)>) {
+    while points.last().is_some_and(|(_, ch)| ch.is_whitespace()) {
+        points.pop();
+    }
+    let first_non_ws = points
+        .iter()
+        .position(|(_, ch)| !ch.is_whitespace())
+        .unwrap_or(points.len());
+    if first_non_ws > 0 {
+        points.drain(..first_non_ws);
+    }
+}
+
+fn step_points_in_order(
+    items: &[(DomTextPoint, char)],
+    point: DomTextPoint,
+    forward: bool,
+    by_word: bool,
+) -> Option<DomTextPoint> {
+    if items.is_empty() {
+        return None;
+    }
+    let search = items.binary_search_by_key(&point, |(p, _)| *p);
+    if !by_word {
+        return match (search, forward) {
+            (Ok(idx), true) => items.get(idx + 1).map(|(p, _)| *p),
+            (Ok(idx), false) => idx.checked_sub(1).map(|i| items[i].0),
+            (Err(ins), true) => items.get(ins).map(|(p, _)| *p),
+            (Err(ins), false) => ins.checked_sub(1).map(|i| items[i].0),
+        };
+    }
+
+    if forward {
+        let mut cursor = match search {
+            Ok(idx) => idx + 1,
+            Err(ins) => ins,
+        };
+        while cursor < items.len() && items[cursor].1.is_whitespace() {
+            cursor += 1;
+        }
+        if cursor >= items.len() {
+            return None;
+        }
+        let target_dom = items[cursor].0.dom_order;
+        let block_points: Vec<(u32, char)> = items
+            .iter()
+            .filter(|(p, _)| p.dom_order == target_dom)
+            .map(|(p, ch)| (p.char_offset, *ch))
+            .collect();
+        let (_, end) = word_span_in_points(&block_points, items[cursor].0.char_offset)?;
+        return Some(DomTextPoint {
+            dom_order: target_dom,
+            char_offset: end,
+            node_id: items[cursor].0.node_id,
+        });
+    }
+
+    let mut cursor = match search {
+        Ok(idx) => idx.checked_sub(1)?,
+        Err(ins) => ins.checked_sub(1)?,
+    };
+    while cursor > 0 && items[cursor].1.is_whitespace() {
+        cursor -= 1;
+    }
+    let target_dom = items[cursor].0.dom_order;
+    let block_points: Vec<(u32, char)> = items
+        .iter()
+        .filter(|(p, _)| p.dom_order == target_dom)
+        .map(|(p, ch)| (p.char_offset, *ch))
+        .collect();
+    let (start, _) = word_span_in_points(&block_points, items[cursor].0.char_offset)?;
+    Some(DomTextPoint {
+        dom_order: target_dom,
+        char_offset: start,
+        node_id: items[cursor].0.node_id,
+    })
+}
+
+enum DocumentTextBlock<'a> {
+    Inline {
+        dom_order: u32,
+        node_id: NodeId,
+        text: &'a str,
+    },
+    Fallback {
+        dom_order: u32,
+        node_id: NodeId,
+        fallback: String,
+    },
+}
+
+impl DocumentTextBlock<'_> {
+    fn dom_order(&self) -> u32 {
+        match self {
+            Self::Inline { dom_order, .. } | Self::Fallback { dom_order, .. } => *dom_order,
+        }
+    }
+
+    fn node_id(&self) -> NodeId {
+        match self {
+            Self::Inline { node_id, .. } | Self::Fallback { node_id, .. } => *node_id,
+        }
+    }
+
+    fn collect_points(&self, document: &BaseDocument) -> Vec<(u32, char)> {
+        let mut points = Vec::new();
+        match self {
+            Self::Inline { text, .. } => {
+                let mut last_was_space = false;
+                for (byte_idx, grapheme) in text.grapheme_indices(true) {
+                    if grapheme.contains('\u{fffc}') || grapheme.chars().any(char::is_control) {
+                        continue;
+                    }
+                    let Some(first) = grapheme.chars().next() else {
+                        continue;
+                    };
+                    if first.is_whitespace() {
+                        if !points.is_empty() && !last_was_space {
+                            points.push((byte_idx as u32, ' '));
+                            last_was_space = true;
+                        }
+                    } else {
+                        points.push((byte_idx as u32, first));
+                        last_was_space = false;
+                    }
+                }
+                trim_whitespace_edges(&mut points);
+            }
+            Self::Fallback {
+                node_id, fallback, ..
+            } => {
+                let runs = inline_runs(document, *node_id);
+                let entries = collect_fallback_glyph_entries(&runs, fallback);
+                for (idx, (grapheme, is_br)) in entries.into_iter().enumerate() {
+                    if is_br {
+                        points.push((idx as u32, ' '));
+                    } else if let Some(first) = grapheme.chars().next() {
+                        points.push((idx as u32, first));
+                    }
+                }
+                trim_whitespace_edges(&mut points);
+            }
+        }
+        points
+    }
+}
+
+fn collect_document_text_blocks<'a>(
+    document: &'a BaseDocument,
+    cache: &mut RenderCache,
+) -> Vec<DocumentTextBlock<'a>> {
+    cache.prepare(document);
+    let ordered_nodes = cache.dom_nodes_in_order.clone();
+    let mut blocks = Vec::new();
+    for (dom_order, node_id) in ordered_nodes {
+        let Some(node) = document.get_node(node_id) else {
+            continue;
+        };
+        if node.try_layout_data().is_none() {
+            continue;
+        }
+        let style = cache.style_flags(document, node_id);
+        if style.hidden {
+            continue;
+        }
+        let Some(element) = node.element_data() else {
+            continue;
+        };
+        let tag = element.name.local.as_ref();
+        if matches!(
+            tag,
+            "html" | "head" | "script" | "style" | "meta" | "title" | "noscript" | "img"
+        ) {
+            continue;
+        }
+        if style.clips_overflow {
+            let size = node.final_layout().size;
+            if size.width <= 1.0 || size.height <= 1.0 {
+                continue;
+            }
+        }
+        let is_inline_span = matches!(style.display, DisplayMode::Inline | DisplayMode::InlineFlow);
+        let is_anonymous_inline_owner =
+            node.is_anonymous() && element.inline_layout_data.is_some();
+
+        if let Some(inline) = element.inline_layout_data.as_ref() {
+            if tag == "body" || !is_inline_span || is_anonymous_inline_owner {
+                blocks.push(DocumentTextBlock::Inline {
+                    dom_order,
+                    node_id,
+                    text: &inline.text,
+                });
+            }
+        } else if (tag == "button"
+            || (tag != "body"
+                && !is_inline_span
+                && anonymous_inline_owners(document, node_id).is_empty()))
+            && let Some(fallback) = inline_text(document, node)
+        {
+            blocks.push(DocumentTextBlock::Fallback {
+                dom_order,
+                node_id,
+                fallback,
+            });
+        }
+    }
+    blocks
+}
+
+pub fn extract_document_text_range(
+    document: &BaseDocument,
+    cache: &mut RenderCache,
+    start: DomTextPoint,
+    end: DomTextPoint,
+) -> Option<String> {
+    if start > end {
+        return None;
+    }
+    let blocks = collect_document_text_blocks(document, cache);
+    let mut out_blocks: Vec<String> = Vec::new();
+    for block in blocks {
+        let dom_order = block.dom_order();
+        if dom_order < start.dom_order || dom_order > end.dom_order {
+            continue;
+        }
+        let text = match block {
+            DocumentTextBlock::Inline { text, .. } => {
+                slice_inline_layout_text(text, dom_order, start, end)
+            }
+            DocumentTextBlock::Fallback {
+                node_id, fallback, ..
+            } => slice_fallback_node_text(document, node_id, &fallback, dom_order, start, end),
+        };
+        if let Some(block_text) = text {
+            let trimmed = block_text.trim();
+            if !trimmed.is_empty() {
+                out_blocks.push(trimmed.to_owned());
+            }
+        }
+    }
+    if out_blocks.is_empty() {
+        None
+    } else {
+        Some(out_blocks.join("\n"))
+    }
+}
+
+pub fn document_word_range(
+    document: &BaseDocument,
+    cache: &mut RenderCache,
+    point: DomTextPoint,
+) -> Option<(DomTextPoint, DomTextPoint)> {
+    let blocks = collect_document_text_blocks(document, cache);
+    let block = blocks.iter().find(|b| b.dom_order() == point.dom_order)?;
+    let node_id = Some(block.node_id());
+    let points = block.collect_points(document);
+    let (start, end) = word_span_in_points(&points, point.char_offset)?;
+    Some((
+        DomTextPoint {
+            dom_order: point.dom_order,
+            char_offset: start,
+            node_id,
+        },
+        DomTextPoint {
+            dom_order: point.dom_order,
+            char_offset: end,
+            node_id,
+        },
+    ))
+}
+
+pub fn document_block_range(
+    document: &BaseDocument,
+    cache: &mut RenderCache,
+    dom_order: u32,
+) -> Option<(DomTextPoint, DomTextPoint)> {
+    let blocks = collect_document_text_blocks(document, cache);
+    let block = blocks.iter().find(|b| b.dom_order() == dom_order)?;
+    let node_id = Some(block.node_id());
+    let points = block.collect_points(document);
+    let first = points.first()?.0;
+    let last = points.last()?.0;
+    Some((
+        DomTextPoint {
+            dom_order,
+            char_offset: first,
+            node_id,
+        },
+        DomTextPoint {
+            dom_order,
+            char_offset: last,
+            node_id,
+        },
+    ))
+}
+
+pub fn document_full_text_range(
+    document: &BaseDocument,
+    cache: &mut RenderCache,
+) -> Option<(DomTextPoint, DomTextPoint)> {
+    let blocks = collect_document_text_blocks(document, cache);
+    let first_point = blocks.iter().find_map(|block| {
+        let dom_order = block.dom_order();
+        let node_id = Some(block.node_id());
+        let points = block.collect_points(document);
+        points.first().map(|first| DomTextPoint {
+            dom_order,
+            char_offset: first.0,
+            node_id,
+        })
+    })?;
+    let last_point = blocks.iter().rev().find_map(|block| {
+        let dom_order = block.dom_order();
+        let node_id = Some(block.node_id());
+        let points = block.collect_points(document);
+        points.last().map(|last| DomTextPoint {
+            dom_order,
+            char_offset: last.0,
+            node_id,
+        })
+    })?;
+    Some((first_point, last_point))
+}
+
+fn push_block_points(
+    block: &DocumentTextBlock<'_>,
+    document: &BaseDocument,
+    items: &mut Vec<(DomTextPoint, char)>,
+) {
+    let dom_order = block.dom_order();
+    let node_id = Some(block.node_id());
+    for (char_offset, ch) in block.collect_points(document) {
+        items.push((
+            DomTextPoint {
+                dom_order,
+                char_offset,
+                node_id,
+            },
+            ch,
+        ));
+    }
+}
+
+pub fn step_document_text_point(
+    document: &BaseDocument,
+    cache: &mut RenderCache,
+    point: DomTextPoint,
+    forward: bool,
+    by_word: bool,
+) -> Option<DomTextPoint> {
+    let blocks = collect_document_text_blocks(document, cache);
+    if let Some(block_pos) = blocks.iter().position(|b| b.dom_order() == point.dom_order) {
+        let mut items = Vec::new();
+        push_block_points(&blocks[block_pos], document, &mut items);
+        if let Some(next) = step_points_in_order(&items, point, forward, by_word) {
+            return Some(next);
+        }
+        if forward {
+            for adj in &blocks[block_pos + 1..] {
+                let before = items.len();
+                push_block_points(adj, document, &mut items);
+                if items.len() > before {
+                    return step_points_in_order(&items, point, true, by_word);
+                }
+            }
+        } else {
+            for adj in blocks[..block_pos].iter().rev() {
+                let mut prev_items = Vec::new();
+                push_block_points(adj, document, &mut prev_items);
+                if !prev_items.is_empty() {
+                    prev_items.extend(items);
+                    return step_points_in_order(&prev_items, point, false, by_word);
+                }
+            }
+        }
+        return None;
+    }
+
+    let mut items = Vec::new();
+    for block in &blocks {
+        push_block_points(block, document, &mut items);
+    }
+    step_points_in_order(&items, point, forward, by_word)
+}
+
+fn clamp_char_boundary(text: &str, mut byte_idx: usize) -> usize {
+    byte_idx = byte_idx.min(text.len());
+    while byte_idx > 0 && !text.is_char_boundary(byte_idx) {
+        byte_idx -= 1;
+    }
+    byte_idx
+}
+
+fn slice_inline_layout_text(
+    text: &str,
+    dom_order: u32,
+    start: DomTextPoint,
+    end: DomTextPoint,
+) -> Option<String> {
+    let start_byte = if dom_order == start.dom_order {
+        clamp_char_boundary(text, start.char_offset as usize)
+    } else {
+        0
+    };
+    let end_byte = if dom_order == end.dom_order {
+        let pos = clamp_char_boundary(text, end.char_offset as usize);
+        if pos >= text.len() {
+            text.len()
+        } else {
+            text[pos..]
+                .graphemes(true)
+                .next()
+                .map_or(pos, |g| pos + g.len())
+        }
+    } else {
+        text.len()
+    };
+    if start_byte >= end_byte {
+        return None;
+    }
+    let slice = &text[start_byte..end_byte];
+    let mut lines = Vec::new();
+    for raw_line in slice.split('\n') {
+        let mut cleaned = String::new();
+        let mut last_was_space = false;
+        for ch in raw_line.chars() {
+            if ch == '\u{fffc}' || ch.is_control() {
+                continue;
+            }
+            if ch.is_whitespace() {
+                if !cleaned.is_empty() && !last_was_space {
+                    cleaned.push(' ');
+                    last_was_space = true;
+                }
+            } else {
+                cleaned.push(ch);
+                last_was_space = false;
+            }
+        }
+        let trimmed = cleaned.trim();
+        if !trimmed.is_empty() {
+            lines.push(trimmed.to_owned());
+        }
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join(" "))
+    }
+}
+
+fn slice_fallback_node_text(
+    document: &BaseDocument,
+    node_id: NodeId,
+    fallback: &str,
+    dom_order: u32,
+    start: DomTextPoint,
+    end: DomTextPoint,
+) -> Option<String> {
+    let runs = inline_runs(document, node_id);
+    let glyph_entries = collect_fallback_glyph_entries(&runs, fallback);
+    if glyph_entries.is_empty() {
+        return None;
+    }
+    let start_idx = if dom_order == start.dom_order {
+        start.char_offset as usize
+    } else {
+        0
+    };
+    let end_idx = if dom_order == end.dom_order {
+        end.char_offset as usize
+    } else {
+        glyph_entries.len().saturating_sub(1)
+    };
+    if start_idx > end_idx || start_idx >= glyph_entries.len() {
+        return None;
+    }
+    let end_idx = end_idx.min(glyph_entries.len() - 1);
+    let mut out = String::new();
+    for entry in &glyph_entries[start_idx..=end_idx] {
+        if entry.1 {
+            if !out.is_empty() && !out.ends_with(['\n', ' ']) {
+                out.push(' ');
+            }
+        } else {
+            out.push_str(&entry.0);
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn collect_fallback_glyph_entries(runs: &[TextRun], fallback: &str) -> Vec<(String, bool)> {
+    let mut glyphs: Vec<(String, bool)> = Vec::new();
+    let mut pending_space = false;
+    let fallback_runs;
+    let effective_runs = if runs.is_empty() {
+        fallback_runs = [TextRun {
+            text: fallback.to_string(),
+            color: Color::White,
+            background: None,
+            bold: false,
+            italic: false,
+            link: None,
+            line_break: false,
+        }];
+        &fallback_runs[..]
+    } else {
+        runs
+    };
+    for run in effective_runs {
+        if run.line_break {
+            glyphs.push((String::new(), true));
+            pending_space = false;
+            continue;
+        }
+        for grapheme in run.text.graphemes(true) {
+            if grapheme.chars().all(char::is_whitespace) {
+                pending_space = true;
+                continue;
+            }
+            if pending_space && glyphs.last().is_some_and(|(_, br)| !*br) {
+                glyphs.push((" ".to_owned(), false));
+            }
+            glyphs.push((grapheme.to_owned(), false));
+            pending_space = false;
+        }
+    }
+    glyphs
 }
 
 fn page_canvas_background(document: &BaseDocument) -> Color {
@@ -1000,7 +2350,10 @@ fn draw_subtree(
                 paint_box_background(screen, rect, background, false);
             }
             if element.inline_layout_data.is_some() {
-                draw_inline_layout(document, node_id, rect, screen);
+                let dom_order = cache
+                    .dom_order_for(node_id)
+                    .unwrap_or_else(|| screen.allocate_fallback_dom_order());
+                draw_inline_layout(document, node_id, rect, dom_order, screen);
             }
         }
         if !outside_viewport
@@ -1051,15 +2404,18 @@ fn draw_subtree(
                 let is_anonymous_inline_owner =
                     node.is_anonymous() && element.inline_layout_data.is_some();
                 if !is_inline_span || tag == "button" || is_anonymous_inline_owner {
+                    let dom_order = cache
+                        .dom_order_for(node_id)
+                        .unwrap_or_else(|| screen.allocate_fallback_dom_order());
                     if tag == "button" {
                         if let Some(text) = inline_text(document, node) {
-                            draw_text_in_box(document, node_id, rect, &text, screen);
+                            draw_text_in_box(document, node_id, rect, &text, dom_order, screen);
                         }
-                    } else if !draw_inline_layout(document, node_id, rect, screen)
+                    } else if !draw_inline_layout(document, node_id, rect, dom_order, screen)
                         && anonymous_inline_owners.is_empty()
                         && let Some(text) = inline_text(document, node)
                     {
-                        draw_text_in_box(document, node_id, rect, &text, screen);
+                        draw_text_in_box(document, node_id, rect, &text, dom_order, screen);
                     }
                 }
             }
@@ -1720,6 +3076,8 @@ fn paint_box_background(
                 cell.bold = false;
                 cell.italic = false;
                 cell.link = None;
+                cell.image = false;
+                cell.text_meta = None;
                 cell.background = background;
             }
         }
@@ -1731,6 +3089,7 @@ fn draw_text_in_box(
     node_id: NodeId,
     rect: BoxRect,
     text: &str,
+    dom_order: u32,
     screen: &mut Screen,
 ) {
     let node = document.get_node(node_id).unwrap();
@@ -1751,13 +3110,14 @@ fn draw_text_in_box(
         return;
     }
     let runs = inline_runs(document, node_id);
-    draw_text_runs(
+    draw_text_runs_with_order(
         document,
         node_id,
         rect,
         &runs,
         text,
         (x, y as isize),
+        Some(dom_order),
         screen,
     );
 }
@@ -1766,6 +3126,7 @@ fn draw_inline_layout(
     document: &BaseDocument,
     node_id: NodeId,
     rect: BoxRect,
+    dom_order: u32,
     screen: &mut Screen,
 ) -> bool {
     let Some(node) = document.get_node(node_id) else {
@@ -1870,6 +3231,7 @@ fn draw_inline_layout(
             };
             for cluster in glyph_run.run().visual_clusters() {
                 let range = cluster.text_range();
+                let base_offset = range.start as u32;
                 let Some(text) = inline.text.get(range.clone()) else {
                     continue;
                 };
@@ -1895,6 +3257,7 @@ fn draw_inline_layout(
                     bold,
                     italic,
                     terminal_cluster_width(text, cluster.advance(), scale),
+                    base_offset,
                 ));
             }
         }
@@ -1930,7 +3293,20 @@ fn draw_inline_layout(
         while index < clusters.len() {
             let is_space = clusters[index].0.chars().all(char::is_whitespace);
             if is_space {
-                let (text, color, background, link, bold, italic, width) = &clusters[index];
+                let (text, color, background, link, bold, italic, width, base_offset) =
+                    &clusters[index];
+                let next_word_width: isize = clusters[index + 1..]
+                    .iter()
+                    .take_while(|cluster| !cluster.0.chars().all(char::is_whitespace))
+                    .map(|cluster| cluster.6)
+                    .sum();
+                let next_word_wraps = next_word_width > 0
+                    && col + *width > line_min
+                    && col + *width + next_word_width > line_max;
+                let has_more_words = clusters[index + 1..]
+                    .iter()
+                    .any(|cluster| !cluster.0.chars().all(char::is_whitespace));
+                let selectable = col > line_min && has_more_words && !next_word_wraps;
                 if col < line_max {
                     draw_inline_run_text(
                         screen,
@@ -1944,6 +3320,11 @@ fn draw_inline_layout(
                         *link,
                         focused,
                         rect,
+                        selectable.then_some(DomTextPoint {
+                            dom_order,
+                            char_offset: *base_offset,
+                            node_id: Some(node_id),
+                        }),
                     );
                     col += *width;
                 }
@@ -1974,11 +3355,14 @@ fn draw_inline_layout(
             } else {
                 rect
             };
-            for (text, color, background, link, bold, italic, width) in &clusters[index..word_end] {
+            for (text, color, background, link, bold, italic, width, base_offset) in
+                &clusters[index..word_end]
+            {
                 if *width > 0 && col + *width > line_max && col > line_min && !word_overflows_line {
                     row += 1;
                     col = line_min;
                 }
+                let word_start_col = col;
                 if row >= clip_top && row < clip_bottom && row < screen.rows.saturating_sub(1) as isize {
                     draw_inline_run_text(
                         screen,
@@ -1992,7 +3376,22 @@ fn draw_inline_layout(
                         *link,
                         focused,
                         word_rect,
+                        Some(DomTextPoint {
+                            dom_order,
+                            char_offset: *base_offset,
+                            node_id: Some(node_id),
+                        }),
                     );
+                    if *width > 0 {
+                        screen.record_text_line_box(
+                            row,
+                            dom_order,
+                            word_start_col,
+                            word_start_col + *width,
+                            physical_min,
+                            physical_max,
+                        );
+                    }
                 }
                 col += *width;
             }
@@ -2063,6 +3462,7 @@ fn draw_inline_run_text(
     link: Option<NodeId>,
     focused: Option<NodeId>,
     rect: BoxRect,
+    base_point: Option<DomTextPoint>,
 ) {
     if row < 0 || row >= screen.rows.saturating_sub(1) as isize {
         return;
@@ -2070,10 +3470,15 @@ fn draw_inline_run_text(
     let row = row as u16;
     let min_col = (rect.x / CHAR_WIDTH_PX as f32).floor() as isize;
     let max_col = ((rect.x + rect.width) / CHAR_WIDTH_PX as f32).ceil() as isize;
-    for grapheme in text.graphemes(true) {
+    for (rel_byte, grapheme) in text.grapheme_indices(true) {
         if grapheme.contains('\u{fffc}') || grapheme.chars().any(char::is_control) {
             continue;
         }
+        let point = base_point.map(|base| DomTextPoint {
+            dom_order: base.dom_order,
+            char_offset: base.char_offset.saturating_add(rel_byte as u32),
+            node_id: base.node_id,
+        });
         let width = UnicodeWidthStr::width(grapheme);
         if width == 0 {
             if col > min_col {
@@ -2091,6 +3496,7 @@ fn draw_inline_run_text(
                     italic,
                     link,
                     focused,
+                    point,
                 );
             }
             continue;
@@ -2107,6 +3513,7 @@ fn draw_inline_run_text(
                 italic,
                 link,
                 focused,
+                point,
             );
         }
         col += width as isize;
@@ -2234,13 +3641,28 @@ fn collect_inline_runs(
     }
 }
 
+#[cfg(test)]
 fn draw_text_runs(
     document: &BaseDocument,
     node_id: NodeId,
     rect: BoxRect,
     runs: &[TextRun],
     fallback: &str,
+    pos: (f32, isize),
+    screen: &mut Screen,
+) {
+    draw_text_runs_with_order(document, node_id, rect, runs, fallback, pos, None, screen);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_runs_with_order(
+    document: &BaseDocument,
+    node_id: NodeId,
+    rect: BoxRect,
+    runs: &[TextRun],
+    fallback: &str,
     (mut col, mut row): (f32, isize),
+    explicit_dom_order: Option<u32>,
     screen: &mut Screen,
 ) {
     let layout = document.get_node(node_id).unwrap().final_layout();
@@ -2250,6 +3672,8 @@ fn draw_text_runs(
     let left = col as usize;
     let right = left.saturating_add(width);
     let focused = document.get_focussed_node_id();
+    let dom_order =
+        explicit_dom_order.unwrap_or_else(|| screen.allocate_fallback_dom_order());
     let runs = if runs.is_empty() {
         let (bold, italic) = resolved_text_emphasis(document, node_id);
         vec![TextRun {
@@ -2349,6 +3773,11 @@ fn draw_text_runs(
                 row += 1;
                 col = left as f32;
             } else if col > left as f32 {
+                let text_point = (next_word_width > 0).then_some(DomTextPoint {
+                    dom_order,
+                    char_offset: index as u32,
+                    node_id: Some(node_id),
+                });
                 write_styled_text_cell(
                     screen,
                     col as u16,
@@ -2360,6 +3789,7 @@ fn draw_text_runs(
                     glyph.italic,
                     glyph.link,
                     focused,
+                    text_point,
                 );
                 col += 1.0;
             }
@@ -2398,6 +3828,11 @@ fn draw_text_runs(
                     glyph.italic,
                     glyph.link,
                     focused,
+                    Some(DomTextPoint {
+                        dom_order,
+                        char_offset: index as u32,
+                        node_id: Some(node_id),
+                    }),
                 );
             }
             index += 1;
@@ -2407,6 +3842,7 @@ fn draw_text_runs(
             row += 1;
             col = left as f32;
         }
+        let start_col = col as isize;
         write_styled_text_cell(
             screen,
             col as u16,
@@ -2418,6 +3854,19 @@ fn draw_text_runs(
             glyph.italic,
             glyph.link,
             focused,
+            Some(DomTextPoint {
+                dom_order,
+                char_offset: index as u32,
+                node_id: Some(node_id),
+            }),
+        );
+        screen.record_text_line_box(
+            row,
+            dom_order,
+            start_col,
+            start_col + grapheme_width as isize,
+            left as isize,
+            right as isize,
         );
         col += grapheme_width as f32;
         let ends_word = index + 1 == glyphs.len()
@@ -2431,6 +3880,7 @@ fn draw_text_runs(
     let _ = rect;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_styled_text_cell(
     screen: &mut Screen,
     col: u16,
@@ -2442,6 +3892,7 @@ fn write_styled_text_cell(
     italic: bool,
     link: Option<NodeId>,
     focused: Option<NodeId>,
+    text_point: Option<DomTextPoint>,
 ) {
     let is_focused = link.is_some() && link == focused;
     let foreground = if is_focused {
@@ -2462,8 +3913,18 @@ fn write_styled_text_cell(
     } else {
         background
     };
+    let text_meta = text_point.map(|point| TextCellMeta { point });
     write_grapheme_cell(
-        screen, col, row, grapheme, foreground, background, bold, italic, link,
+        screen,
+        col,
+        row,
+        grapheme,
+        foreground,
+        background,
+        bold,
+        italic,
+        link,
+        text_meta,
     );
 }
 
@@ -2565,7 +4026,11 @@ fn draw_image_fallback_text(
                         false,
                         false,
                         None,
+                        None,
                     );
+                    if let Some(cell) = get_cell_mut(screen, cell_col, cell_row) {
+                        cell.image = true;
+                    }
                 }
                 continue;
             }
@@ -2604,7 +4069,13 @@ fn draw_image_fallback_text(
                 false,
                 false,
                 None,
+                None,
             );
+            for offset in 0..grapheme_width {
+                if let Some(cell) = get_cell_mut(screen, cell_col + offset as u16, cell_row) {
+                    cell.image = true;
+                }
+            }
             col += grapheme_width;
         }
         if row >= last_row {
@@ -2613,6 +4084,9 @@ fn draw_image_fallback_text(
         if col < last_col {
             if let (Ok(cell_col), Ok(cell_row)) = (u16::try_from(col), u16::try_from(row)) {
                 write_text_cell(screen, cell_col, cell_row, ' ', Color::White, None);
+                if let Some(cell) = get_cell_mut(screen, cell_col, cell_row) {
+                    cell.image = true;
+                }
             }
             col += 1;
         }
@@ -2704,6 +4178,8 @@ fn draw_raster_image(rect: BoxRect, image: &RasterImageData, screen: &mut Screen
                 cell.italic = false;
                 cell.continuation = false;
                 cell.link = None;
+                cell.image = true;
+                cell.text_meta = None;
             }
         }
     }
@@ -2930,6 +4406,7 @@ fn draw_status(screen: &mut Screen) {
             }),
             false,
             false,
+            None,
             None,
             false,
         );
@@ -3165,6 +4642,8 @@ fn set_symbol(
         cell.background = background;
         cell.bold = false;
         cell.italic = false;
+        cell.image = false;
+        cell.text_meta = None;
     }
 }
 
@@ -3191,6 +4670,8 @@ fn set_bar_cell(screen: &mut Screen, col: u16, row: u16, symbol: char, foregroun
         cell.italic = false;
         cell.continuation = false;
         cell.link = None;
+        cell.image = false;
+        cell.text_meta = None;
     }
 }
 
@@ -3297,9 +4778,11 @@ fn write_text_cell(
         false,
         false,
         None,
+        None,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_grapheme_cell(
     screen: &mut Screen,
     col: u16,
@@ -3310,6 +4793,7 @@ fn write_grapheme_cell(
     bold: bool,
     italic: bool,
     link: Option<NodeId>,
+    text_meta: Option<TextCellMeta>,
 ) {
     let Some(symbol) = grapheme.chars().next() else {
         return;
@@ -3330,9 +4814,11 @@ fn write_grapheme_cell(
         bold,
         italic,
         link,
+        text_meta,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_cell(
     screen: &mut Screen,
     col: u16,
@@ -3345,6 +4831,7 @@ fn write_cell(
     bold: bool,
     italic: bool,
     link: Option<NodeId>,
+    text_meta: Option<TextCellMeta>,
 ) {
     if get_cell_mut(screen, col, row).is_none() {
         return;
@@ -3361,10 +4848,12 @@ fn write_cell(
         bold,
         italic,
         link,
+        text_meta,
         true,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_screen_cell(
     screen: &mut Screen,
     col: u16,
@@ -3377,6 +4866,7 @@ fn write_screen_cell(
     bold: bool,
     italic: bool,
     link: Option<NodeId>,
+    text_meta: Option<TextCellMeta>,
     respect_clip: bool,
 ) {
     if cell_index(screen, col, row).is_none() {
@@ -3387,7 +4877,7 @@ fn write_screen_cell(
             let cell = &screen.cells[index];
             !cell.continuation && UnicodeWidthChar::width(cell.symbol).unwrap_or(0) == 0
         });
-    let (symbol, grapheme_tail) = if merge_leading_marks {
+    let (symbol, grapheme_tail, text_meta) = if merge_leading_marks {
         let index = cell_index(screen, col, row).unwrap();
         let existing = &screen.cells[index];
         let mut tail = existing.grapheme_tail.clone().unwrap_or_default();
@@ -3395,10 +4885,10 @@ fn write_screen_cell(
         if let Some(new_tail) = grapheme_tail {
             tail.push_str(&new_tail);
         }
-        (existing.symbol, Some(tail))
+        (existing.symbol, Some(tail), existing.text_meta.or(text_meta))
     } else {
         clear_text_cluster_at(screen, col, row);
-        (symbol, grapheme_tail)
+        (symbol, grapheme_tail, text_meta)
     };
     for offset in 1..width {
         let Some(next) = col.checked_add(offset as u16) else {
@@ -3423,6 +4913,8 @@ fn write_screen_cell(
         }
         cell.continuation = false;
         cell.link = link;
+        cell.image = false;
+        cell.text_meta = text_meta;
     }
 
     for offset in 1..width {
@@ -3450,6 +4942,8 @@ fn write_screen_cell(
             }
             cell.continuation = true;
             cell.link = link;
+            cell.image = false;
+            cell.text_meta = text_meta;
         }
     }
 }
@@ -3526,6 +5020,8 @@ fn clear_text_cluster_at(screen: &mut Screen, col: u16, row: u16) {
         cell.border_directions = 0;
         cell.continuation = false;
         cell.link = None;
+        cell.image = false;
+        cell.text_meta = None;
         cell.bold = false;
         cell.italic = false;
     }
@@ -4804,6 +6300,7 @@ mod tests {
             rows,
             content_cols: cols,
             cells: vec![Cell::default(); usize::from(cols) * usize::from(rows)],
+            text_lines: Vec::new(),
             button: None,
             scroll_target: None,
             status: String::new(),
@@ -4822,6 +6319,7 @@ mod tests {
             table_cell_row_shift: 0,
             page_scroll_y: 0.0,
             scrollbar: None,
+            fallback_dom_order_counter: 1_000_000_000,
         }
     }
 
@@ -4889,6 +6387,7 @@ mod tests {
             None,
             None,
             rect,
+            None,
         );
         let row = screen.row_text(0);
         assert!(row.starts_with(GRAPHEME_SAMPLE), "row text: {row:?}");
@@ -4919,6 +6418,7 @@ mod tests {
             Some(link),
             None,
             rect,
+            None,
         );
         assert_eq!(linked.link_at(0, 0), Some(link));
         assert_eq!(linked.link_at(1, 0), Some(link));
@@ -5013,6 +6513,7 @@ mod tests {
             Some(link),
             None,
             rect,
+            None,
         );
         draw_inline_run_text(
             &mut screen,
@@ -5026,6 +6527,7 @@ mod tests {
             None,
             None,
             rect,
+            None,
         );
 
         assert_eq!(screen.row_text(0), "x");
@@ -5064,6 +6566,7 @@ mod tests {
             Some(link),
             None,
             rect,
+            None,
         );
         assert!(inline.row_text(0).starts_with(text));
         assert_eq!(inline.cells[0].grapheme_tail.as_deref(), Some("a"));
@@ -5233,6 +6736,7 @@ mod tests {
             None,
             true,
             true,
+            None,
             None,
             None,
         );
@@ -6188,6 +7692,7 @@ mod tests {
             rows: 4,
             content_cols: 3,
             cells: vec![Cell::default(); 12],
+            text_lines: Vec::new(),
             button: None,
             scroll_target: None,
             status: String::new(),
@@ -6206,6 +7711,7 @@ mod tests {
             table_cell_row_shift: 0,
             page_scroll_y: 0.0,
             scrollbar: None,
+            fallback_dom_order_counter: 1_000_000_000,
         };
         let index = usize::from(screen.cols) + 2;
         screen.cells[index].symbol = '│';
@@ -8482,6 +9988,7 @@ mod tests {
             rows: 10,
             content_cols: 79,
             cells: vec![Cell::default(); 81 * 10],
+            text_lines: Vec::new(),
             button: None,
             scroll_target: None,
             status: "resize-test".into(),
@@ -8500,6 +10007,7 @@ mod tests {
             table_cell_row_shift: 0,
             page_scroll_y: 0.0,
             scrollbar: None,
+            fallback_dom_order_counter: 1_000_000_000,
         };
         screen.configure_scrollbar(1000.0, 200.0);
         let geometry = screen.scrollbar_geometry().expect("scrollbar must be configured");

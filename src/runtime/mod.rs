@@ -9,7 +9,32 @@ use blitz_traits::net::Url;
 use deno_core::{Extension, JsRuntime, OpDecl, RuntimeOptions};
 use std::borrow::Cow;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Instant;
+
+static V8_TOKIO_RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+
+fn shared_v8_tokio_runtime() -> anyhow::Result<&'static tokio::runtime::Runtime> {
+    let runtime = V8_TOKIO_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .thread_name("blitz-v8-tasks")
+            .build()
+            .map_err(|err| err.to_string())
+    });
+    match runtime {
+        Ok(rt) => Ok(rt),
+        Err(err) => anyhow::bail!("initialize V8 Tokio runtime: {err}"),
+    }
+}
+
+fn enter_v8_tokio_context() -> anyhow::Result<Option<tokio::runtime::EnterGuard<'static>>> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return Ok(None);
+    }
+    Ok(Some(shared_v8_tokio_runtime()?.enter()))
+}
 
 use dom_ops::{ConsoleBuffer, DOM_OPS, is_submit_control};
 use handles::{DomHandleRegistry, DomMutationTracker, register_node};
@@ -26,10 +51,13 @@ pub struct PageRuntime {
     document: SharedDocument,
     script_queue: Option<ScriptExecutionQueue>,
     errors: Vec<String>,
+    has_tokio_context: bool,
 }
 
 impl PageRuntime {
-    fn create_runtime(document: SharedDocument) -> anyhow::Result<JsRuntime> {
+    fn create_runtime(document: SharedDocument) -> anyhow::Result<(JsRuntime, bool)> {
+        let _tokio_guard = enter_v8_tokio_context()?;
+        let has_tokio_context = tokio::runtime::Handle::try_current().is_ok();
         let mut all_ops: Vec<OpDecl> = Vec::with_capacity(DOM_OPS.len() + TIMER_OPS.len());
         all_ops.extend_from_slice(DOM_OPS);
         all_ops.extend_from_slice(TIMER_OPS);
@@ -52,18 +80,20 @@ impl PageRuntime {
             state.put(ConsoleBuffer::default());
         }
         runtime.execute_script("blitz-dom-shim.js", DOM_SHIM)?;
-        Ok(runtime)
+        Ok((runtime, has_tokio_context))
     }
 
     /// Creates a runtime for the bundled demo page and executes its single inline script.
     pub fn new(document: SharedDocument, page_script: String) -> anyhow::Result<Self> {
-        let mut runtime = Self::create_runtime(document.clone())?;
+        let (mut runtime, has_tokio_context) = Self::create_runtime(document.clone())?;
+        let _tokio_guard = enter_v8_tokio_context()?;
         runtime.execute_script("page.js", page_script)?;
         Ok(Self {
             runtime,
             document,
             script_queue: None,
             errors: Vec::new(),
+            has_tokio_context,
         })
     }
 
@@ -75,7 +105,8 @@ impl PageRuntime {
         page_url: &Url,
         resource_root: Option<&Path>,
     ) -> anyhow::Result<Self> {
-        let mut runtime = Self::create_runtime(document.clone())?;
+        let (mut runtime, has_tokio_context) = Self::create_runtime(document.clone())?;
+        let _tokio_guard = enter_v8_tokio_context()?;
         Self::configure_location(&mut runtime, page_url)?;
         let collected = {
             let doc = document.borrow();
@@ -87,6 +118,7 @@ impl PageRuntime {
             document,
             script_queue: Some(queue),
             errors: Vec::new(),
+            has_tokio_context,
         };
         page_runtime.pump_scripts();
         Ok(page_runtime)
@@ -204,8 +236,10 @@ impl PageRuntime {
 
     /// Pumps pending external scripts and due timers, returning `true` if the DOM was mutated.
     pub fn poll(&mut self) -> bool {
+        let _tokio_guard = enter_v8_tokio_context().ok().flatten();
         self.pump_scripts();
         self.poll_timers();
+        self.runtime.v8_isolate().perform_microtask_checkpoint();
         self.take_dom_dirty()
     }
 
@@ -229,6 +263,12 @@ impl PageRuntime {
 
     pub fn recorded_errors(&self) -> &[String] {
         &self.errors
+    }
+
+    /// Returns true if this V8 isolate was created with an active Tokio runtime handle
+    /// so delayed V8 platform tasks can be scheduled without aborting.
+    pub fn has_tokio_runtime_context(&self) -> bool {
+        self.has_tokio_context
     }
 
     pub fn run_handler(&mut self, handler_source: &str) -> anyhow::Result<()> {

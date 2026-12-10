@@ -8,9 +8,11 @@ use std::sync::{Arc, LazyLock};
 use unicode_width::UnicodeWidthStr;
 
 pub mod chrome;
+pub mod diagnostics;
 pub mod reader;
 pub mod renderer;
 pub mod runtime;
+pub mod selection;
 
 pub const CHAR_WIDTH_PX: u32 = 8;
 pub const LINE_HEIGHT_PX: u32 = 20;

@@ -301,3 +301,24 @@ fn http_external_script_fetches_asynchronously_and_mutates_dom() {
     assert_eq!(text, "from-http-script");
     let _ = server.join();
 }
+
+#[test]
+fn page_runtime_enters_tokio_context_for_v8_delayed_tasks() {
+    let passed = thread::spawn(|| {
+        let document = page("<!doctype html><html><body><div id='x'>hi</div></body></html>");
+        let mut runtime = PageRuntime::new(
+            document,
+            "let arr = []; for (let i = 0; i < 2000; i++) arr.push('item-' + i);".into(),
+        )
+        .unwrap();
+        let has_ctx = runtime.has_tokio_runtime_context();
+        runtime.poll();
+        has_ctx
+    })
+    .join()
+    .expect("worker thread should not panic");
+    assert!(
+        passed,
+        "PageRuntime must enter a live Tokio runtime context before creating JsRuntime"
+    );
+}

@@ -144,6 +144,10 @@ impl BrowserChrome {
         self.editing
     }
 
+    pub fn edit_text(&self) -> &str {
+        &self.input
+    }
+
     pub fn current_url(&self) -> &str {
         &self.url
     }
