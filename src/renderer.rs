@@ -2639,8 +2639,8 @@ fn draw_raster_image(rect: BoxRect, image: &RasterImageData, screen: &mut Screen
             clear_text_cluster_at(screen, col, row);
             if let Some(cell) = get_cell_mut(screen, col, row) {
                 let underlay = rgb_channels(cell.background);
-                let quadrants = sample_image_quadrants(rect, image, bytes, col, row, underlay);
-                let (symbol, foreground, background) = fit_quadrant_colors(&quadrants);
+                let halves = sample_image_halves(rect, image, bytes, col, row, underlay);
+                let (symbol, foreground, background) = fit_half_block_cell(&halves);
                 cell.symbol = symbol;
                 cell.grapheme_tail = None;
                 cell.border_directions = 0;
@@ -2659,29 +2659,29 @@ fn raster_destination_rect(rect: BoxRect) -> BoxRect {
     ProjectedCellBox::from_css_rect(rect).to_snapped_box_rect(rect)
 }
 
-fn sample_image_quadrants(
+fn sample_image_halves(
     rect: BoxRect,
     image: &RasterImageData,
     bytes: &[u8],
     col: u16,
     row: u16,
     underlay: [f64; 3],
-) -> [[f64; 3]; 4] {
-    const SAMPLE_OFFSETS: [f32; 2] = [0.25, 0.75];
-    let mut sums = [[0.0; 3]; 4];
-    let mut counts = [0usize; 4];
+) -> [[f64; 3]; 2] {
+    const X_SAMPLE_OFFSETS: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
+    const Y_SAMPLE_OFFSETS: [f32; 2] = [0.25, 0.75];
+    let mut sums = [[0.0; 3]; 2];
+    let mut counts = [0usize; 2];
 
-    for quadrant in 0..4 {
-        let x_origin = if quadrant % 2 == 0 { 0.0 } else { 0.5 };
-        let y_origin = if quadrant < 2 { 0.0 } else { 0.5 };
-        for y_offset in SAMPLE_OFFSETS {
+    for half in 0..2 {
+        let y_origin = if half == 0 { 0.0 } else { 0.5 };
+        for y_offset in Y_SAMPLE_OFFSETS {
             let screen_y = (f32::from(row) + y_origin + y_offset * 0.5) * LINE_HEIGHT_PX as f32;
             if screen_y < rect.y || screen_y >= rect.y + rect.height {
                 continue;
             }
             let source_y = ((screen_y - rect.y) / rect.height * image.height as f32).floor() as u32;
-            for x_offset in SAMPLE_OFFSETS {
-                let screen_x = (f32::from(col) + x_origin + x_offset * 0.5) * CHAR_WIDTH_PX as f32;
+            for x_offset in X_SAMPLE_OFFSETS {
+                let screen_x = (f32::from(col) + x_offset) * CHAR_WIDTH_PX as f32;
                 if screen_x < rect.x || screen_x >= rect.x + rect.width {
                     continue;
                 }
@@ -2690,19 +2690,19 @@ fn sample_image_quadrants(
                 if let Some(color) = sample_image_color(image, bytes, source_x, source_y, underlay)
                 {
                     for channel in 0..3 {
-                        sums[quadrant][channel] += color[channel];
+                        sums[half][channel] += color[channel];
                     }
-                    counts[quadrant] += 1;
+                    counts[half] += 1;
                 }
             }
         }
     }
 
-    std::array::from_fn(|quadrant| {
-        if counts[quadrant] == 0 {
+    std::array::from_fn(|half| {
+        if counts[half] == 0 {
             underlay
         } else {
-            std::array::from_fn(|channel| sums[quadrant][channel] / counts[quadrant] as f64)
+            std::array::from_fn(|channel| sums[half][channel] / counts[half] as f64)
         }
     })
 }
@@ -2728,84 +2728,20 @@ fn sample_image_color(
     }))
 }
 
-fn fit_quadrant_colors(quadrants: &[[f64; 3]; 4]) -> (char, Color, Color) {
-    // Put the existing horizontal half-block first so flat cells and equal-error
-    // fits retain the previous output.
-    const PATTERNS: [(char, u8); 16] = [
-        ('▀', 0b0011),
-        ('▄', 0b1100),
-        ('▌', 0b0101),
-        ('▐', 0b1010),
-        ('▚', 0b1001),
-        ('▞', 0b0110),
-        ('▘', 0b0001),
-        ('▝', 0b0010),
-        ('▖', 0b0100),
-        ('▗', 0b1000),
-        ('▛', 0b0111),
-        ('▜', 0b1011),
-        ('▙', 0b1101),
-        ('▟', 0b1110),
-        ('█', 0b1111),
-        (' ', 0b0000),
-    ];
-    let mut best = ('▀', Color::Reset, Color::Reset);
-    let mut best_error = f64::INFINITY;
-
-    for (symbol, foreground_mask) in PATTERNS {
-        let mut foreground = [0.0; 3];
-        let mut background = [0.0; 3];
-        let mut foreground_count = 0usize;
-        let mut background_count = 0usize;
-        for (quadrant, color) in quadrants.iter().enumerate() {
-            let (sum, count) = if foreground_mask & (1 << quadrant) != 0 {
-                (&mut foreground, &mut foreground_count)
-            } else {
-                (&mut background, &mut background_count)
-            };
-            for channel in 0..3 {
-                sum[channel] += color[channel];
-            }
-            *count += 1;
-        }
-
-        if foreground_count > 0 {
-            for channel in &mut foreground {
-                *channel /= foreground_count as f64;
-            }
-        }
-        if background_count > 0 {
-            for channel in &mut background {
-                *channel /= background_count as f64;
-            }
-        }
-        if foreground_count == 0 {
-            foreground = background;
-        }
-        if background_count == 0 {
-            background = foreground;
-        }
-
-        let error = quadrants
-            .iter()
-            .enumerate()
-            .map(|(quadrant, color)| {
-                let mean = if foreground_mask & (1 << quadrant) != 0 {
-                    foreground
-                } else {
-                    background
-                };
-                (0..3)
-                    .map(|channel| (color[channel] - mean[channel]).powi(2))
-                    .sum::<f64>()
-            })
-            .sum::<f64>();
-        if error < best_error {
-            best_error = error;
-            best = (symbol, rgb_color(foreground), rgb_color(background));
-        }
+/// Encode a cell's top and bottom half colors using `' '` for solid cells and `'▄'`
+/// (lower half-block, `bg = top`, `fg = bottom`) for split cells.
+///
+/// Using `'▄'` instead of `'▀'` keeps `bg` continuous across any font top-leading padding
+/// above block glyphs, avoiding horizontal streaking on terminals whose fonts do not fill
+/// the top of the line box, while `' '` avoids foreground contrast shifts on solid fills.
+fn fit_half_block_cell(halves: &[[f64; 3]; 2]) -> (char, Color, Color) {
+    let top = rgb_color(halves[0]);
+    let bottom = rgb_color(halves[1]);
+    if top == bottom {
+        (' ', top, top)
+    } else {
+        ('▄', bottom, top)
     }
-    best
 }
 
 fn rgb_color(channels: [f64; 3]) -> Color {
@@ -4214,7 +4150,8 @@ mod tests {
     }
 
     fn has_raster_color(cell: &Cell, color: Color) -> bool {
-        cell.symbol == '▀' && (cell.foreground == color || cell.background == color)
+        (cell.symbol == '▄' && (cell.foreground == color || cell.background == color))
+            || (cell.symbol == ' ' && cell.background == color)
     }
 
     fn canvas_test_document(html: &str, color_scheme: ColorScheme) -> HtmlDocument {
@@ -6370,7 +6307,7 @@ mod tests {
     }
 
     #[test]
-    fn raster_image_uses_vertical_half_blocks_for_vertical_edges() {
+    fn raster_image_averages_horizontal_edges_into_half_blocks() {
         let image = quadrant_raster([
             [240, 20, 30, 255],
             [10, 30, 230, 255],
@@ -6378,39 +6315,29 @@ mod tests {
             [10, 30, 230, 255],
         ]);
         let cell = raster_cell(image, Color::Rgb { r: 0, g: 0, b: 0 });
-
-        assert_eq!(cell.symbol, '▌');
-        assert_eq!(
-            cell.foreground,
-            Color::Rgb {
-                r: 240,
-                g: 20,
-                b: 30
-            }
-        );
-        assert_eq!(
-            cell.background,
-            Color::Rgb {
-                r: 10,
-                g: 30,
-                b: 230
-            }
-        );
+        let blended = Color::Rgb {
+            r: 125,
+            g: 25,
+            b: 130,
+        };
+        assert_eq!(cell.symbol, ' ');
+        assert_eq!(cell.foreground, blended);
+        assert_eq!(cell.background, blended);
     }
 
     #[test]
-    fn raster_image_uses_quadrant_blocks_for_diagonal_edges() {
+    fn raster_image_uses_lower_half_block_for_vertical_color_transitions() {
         let image = quadrant_raster([
             [240, 20, 30, 255],
-            [10, 30, 230, 255],
-            [10, 30, 230, 255],
             [240, 20, 30, 255],
+            [10, 30, 230, 255],
+            [10, 30, 230, 255],
         ]);
         let cell = raster_cell(image, Color::Rgb { r: 0, g: 0, b: 0 });
 
-        assert_eq!(cell.symbol, '▚');
+        assert_eq!(cell.symbol, '▄');
         assert_eq!(
-            cell.foreground,
+            cell.background,
             Color::Rgb {
                 r: 240,
                 g: 20,
@@ -6418,7 +6345,7 @@ mod tests {
             }
         );
         assert_eq!(
-            cell.background,
+            cell.foreground,
             Color::Rgb {
                 r: 10,
                 g: 30,
@@ -6451,11 +6378,11 @@ mod tests {
     }
 
     #[test]
-    fn solid_raster_image_keeps_the_horizontal_half_block() {
+    fn solid_raster_image_uses_space_with_solid_background() {
         let image = quadrant_raster([[220, 20, 60, 255]; 4]);
         let cell = raster_cell(image, Color::Rgb { r: 0, g: 0, b: 0 });
 
-        assert_eq!(cell.symbol, '▀');
+        assert_eq!(cell.symbol, ' ');
         let red = Color::Rgb {
             r: 220,
             g: 20,
@@ -6607,8 +6534,8 @@ mod tests {
         assert!(image.y < caption.y + caption.height && caption.y < image.y + image.height);
         let start = usize::from(row) * usize::from(overlay.cols);
         assert_eq!(overlay.link_at(0, row), Some(link));
+        assert_eq!(overlay.cells[start].symbol, 'X');
         assert!(has_raster_color(&overlay.cells[start + 1], gray));
-        assert!(overlay.row_text(row).contains("X▀"));
     }
 
     #[test]
@@ -7677,8 +7604,13 @@ mod tests {
 
         let document = crate::reader::load_page(&page, 80, 25).unwrap();
         let screen = render_document(&document, 80, 25, "80×25");
+        let red = Color::Rgb {
+            r: 220,
+            g: 20,
+            b: 60,
+        };
         assert!(
-            (0..24).any(|row| screen.row_text(row).contains('▀')),
+            screen.cells.iter().any(|cell| has_raster_color(cell, red)),
             "loaded image should occupy visible color cells"
         );
     }
@@ -8512,6 +8444,63 @@ mod tests {
         assert!(
             ansi.contains("\x1b[1;81H"),
             "draw must explicitly move cursor to scrollbar column (row 1, col 81); ansi={ansi:?}"
+        );
+    }
+
+    #[test]
+    fn raster_image_uses_lower_half_blocks_and_spaces_for_solid_cells() {
+        let blue = Color::Rgb {
+            r: 0,
+            g: 56,
+            b: 168,
+        };
+        let white = Color::Rgb {
+            r: 255,
+            g: 255,
+            b: 255,
+        };
+        let red = Color::Rgb {
+            r: 206,
+            g: 17,
+            b: 38,
+        };
+
+        // Top half blue, bottom half white -> lower half-block '▄' with bg=top, fg=bottom.
+        let split = quadrant_raster([
+            [0, 56, 168, 255],
+            [0, 56, 168, 255],
+            [255, 255, 255, 255],
+            [255, 255, 255, 255],
+        ]);
+        let split_cell = raster_cell(split, Color::Rgb { r: 0, g: 0, b: 0 });
+        assert_eq!(
+            split_cell.symbol, '▄',
+            "split top/bottom cells must use lower half-block to avoid top-leading streaks"
+        );
+        assert_eq!(split_cell.background, blue, "top half maps to background");
+        assert_eq!(split_cell.foreground, white, "bottom half maps to foreground");
+
+        // Solid red cell -> space ' ' with solid background (no glyph).
+        let solid = quadrant_raster([[206, 17, 38, 255]; 4]);
+        let solid_cell = raster_cell(solid, Color::Rgb { r: 0, g: 0, b: 0 });
+        assert_eq!(
+            solid_cell.symbol, ' ',
+            "solid cells must emit space instead of a block glyph"
+        );
+        assert_eq!(solid_cell.background, red);
+
+        // Diagonal cell must also stay within {' ', '▄'} without emitting top-touching quadrants.
+        let diag = quadrant_raster([
+            [0, 56, 168, 255],
+            [255, 255, 255, 255],
+            [255, 255, 255, 255],
+            [206, 17, 38, 255],
+        ]);
+        let diag_cell = raster_cell(diag, Color::Rgb { r: 0, g: 0, b: 0 });
+        assert!(
+            matches!(diag_cell.symbol, '▄' | ' '),
+            "diagonal cells should render as half-blocks without top-leading quadrants, got {:?}",
+            diag_cell.symbol
         );
     }
 }
