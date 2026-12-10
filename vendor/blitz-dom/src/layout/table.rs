@@ -42,6 +42,7 @@ use super::resolve_calc_value;
 pub struct TableTreeWrapper<'a, 'doc> {
     pub(crate) doc: &'a mut LayoutPassState<'doc>,
     pub(crate) ctx: Arc<TableContext>,
+    pub(crate) override_style: Option<taffy::Style<Atom>>,
 }
 
 // Deliberately not `Clone`: `style` may hold raw pointers into `calc_values`.
@@ -59,6 +60,7 @@ pub struct TableContext {
     pub computed_grid_info: AtomicRefCell<Option<DetailedGridInfo<Atom>>>,
     pub border_style: Option<ServoArc<Border>>,
     pub border_collapse: BorderCollapse,
+    pub is_auto_table_layout: bool,
     /// Backing storage for `calc()` track sizes synthesised by the table layout code.
     /// Taffy stores calc values as raw pointers, so these must outlive the `style`.
     #[allow(dead_code)]
@@ -173,15 +175,41 @@ fn table_wm(doc: &BaseDocument, table_root_node_id: NodeId) -> WritingMode {
 }
 
 /// Convert a table part's style into the table's writing mode
-fn table_taffy_style(style: &ComputedValues, table_wm: WritingMode) -> taffy::Style<Atom> {
-    stylo_taffy::to_taffy_style_in(style, table_wm)
+fn table_taffy_style(
+    style: &ComputedValues,
+    table_wm: WritingMode,
+    policy: Option<super::terminal::TerminalLayoutPolicy>,
+) -> taffy::Style<Atom> {
+    let mut taffy_style = stylo_taffy::to_taffy_style_in(style, table_wm);
+    if let Some(policy) = policy.filter(|policy| policy.is_active()) {
+        super::terminal::quantize_table_style(&mut taffy_style, style, table_wm, policy);
+    }
+    taffy_style
 }
 
-fn side_width(width: app_units::Au, style: BorderStyle) -> f32 {
+fn side_width(
+    width: app_units::Au,
+    style: BorderStyle,
+    color: &style::values::computed::Color,
+    current_color: &style::color::AbsoluteColor,
+    terminal_cell_px: Option<f32>,
+) -> f32 {
     if style.none_or_hidden() {
-        0.0
-    } else {
-        width.to_f32_px()
+        return 0.0;
+    }
+    let px = width.to_f32_px();
+    if px <= 0.0 {
+        return 0.0;
+    }
+    match terminal_cell_px {
+        Some(cell_px) if cell_px > 0.0 => {
+            if color.resolve_to_absolute(current_color).alpha > 0.0 {
+                cell_px
+            } else {
+                0.0
+            }
+        }
+        _ => px,
     }
 }
 
@@ -349,13 +377,14 @@ pub(crate) fn build_table_context(
     let children = std::mem::take(&mut doc.nodes[table_root_node_id].children);
     let table_children = prepare_table_children(doc, table_root_node_id, &children);
 
+    let terminal_policy = doc.terminal_layout_policy;
     let root_node = &doc.nodes[table_root_node_id];
 
     let Some(stylo_styles) = root_node.primary_styles() else {
         panic!("Ignoring table because it has no styles");
     };
 
-    let mut style = table_taffy_style(&stylo_styles, wm);
+    let mut style = table_taffy_style(&stylo_styles, wm, terminal_policy);
     style.item_is_table = true;
     // Use `dense` row-flow so that each cell scans the row from its
     // leftmost column for the first free track. Without `dense`,
@@ -366,6 +395,7 @@ pub(crate) fn build_table_context(
     style.grid_auto_columns = Vec::new();
     style.grid_auto_rows = Vec::new();
 
+    let is_auto_table_layout = stylo_styles.clone_table_layout() == TableLayout::Auto;
     // The fixed table layout algorithm only applies when the table has a non-auto width
     let is_fixed = match stylo_styles.clone_table_layout() {
         TableLayout::Fixed => !style.size.width.is_auto(),
@@ -374,6 +404,19 @@ pub(crate) fn build_table_context(
 
     let border_collapse = stylo_styles.clone_border_collapse();
     let border_spacing = stylo_styles.clone_border_spacing().0;
+
+    if let Some(policy) = terminal_policy.filter(|p| p.is_active())
+        && is_auto_table_layout
+        && style.size.width.tag() == taffy::CompactLength::LENGTH_TAG
+    {
+        let raw_font_size = stylo_styles.get_font().font_size.used_size.0.px();
+        let normalized_width = policy.normalize_auto_table_width(
+            style.size.width.value(),
+            raw_font_size,
+            border_collapse == BorderCollapse::Collapse,
+        );
+        style.size.width = style_helpers::length(normalized_width);
+    }
 
     drop(stylo_styles);
 
@@ -390,7 +433,7 @@ pub(crate) fn build_table_context(
             }
         }
     }
-    let mut first_cell_border: Option<ServoArc<Border>> = None;
+    let mut first_cell_border: Option<(ServoArc<Border>, style::color::AbsoluteColor)> = None;
     // Percentage widths set on first-row cells: (column index, percentage, padding + border)
     let mut percent_columns: Vec<(u16, f32, f32)> = Vec::new();
     let mut calc_values: Vec<LengthPercentage> = Vec::new();
@@ -414,6 +457,7 @@ pub(crate) fn build_table_context(
                 doc,
                 child_id,
                 wm,
+                terminal_policy,
                 is_fixed,
                 border_collapse,
                 &mut row,
@@ -526,13 +570,39 @@ pub(crate) fn build_table_context(
         }
         BorderCollapse::Collapse => first_cell_border
             .as_ref()
-            .map(|border| {
-                let x = side_width(border.border_left_width.0, border.border_left_style).max(
-                    side_width(border.border_right_width.0, border.border_right_style),
-                );
-                let y = side_width(border.border_top_width.0, border.border_top_style).max(
-                    side_width(border.border_bottom_width.0, border.border_bottom_style),
-                );
+            .map(|(border, current_color)| {
+                let (cell_w, cell_h) = terminal_policy
+                    .filter(|p| p.is_active())
+                    .map(|p| (Some(p.cell_width_px), Some(p.cell_height_px)))
+                    .unwrap_or((None, None));
+                let x = side_width(
+                    border.border_left_width.0,
+                    border.border_left_style,
+                    &border.border_left_color,
+                    current_color,
+                    cell_w,
+                )
+                .max(side_width(
+                    border.border_right_width.0,
+                    border.border_right_style,
+                    &border.border_right_color,
+                    current_color,
+                    cell_w,
+                ));
+                let y = side_width(
+                    border.border_top_width.0,
+                    border.border_top_style,
+                    &border.border_top_color,
+                    current_color,
+                    cell_h,
+                )
+                .max(side_width(
+                    border.border_bottom_width.0,
+                    border.border_bottom_style,
+                    &border.border_bottom_color,
+                    current_color,
+                    cell_h,
+                ));
                 taffy::Size {
                     width: style_helpers::length(x),
                     height: style_helpers::length(y),
@@ -541,7 +611,7 @@ pub(crate) fn build_table_context(
             .unwrap_or(taffy::Size::ZERO.map(style_helpers::length)),
     };
 
-    if border_collapse == BorderCollapse::Collapse {
+    if border_collapse == BorderCollapse::Collapse && first_cell_border.is_some() {
         style.border = taffy::Rect {
             left: style.gap.width,
             right: style.gap.width,
@@ -568,7 +638,8 @@ pub(crate) fn build_table_context(
             columns,
             computed_grid_info: AtomicRefCell::new(None),
             border_collapse,
-            border_style: first_cell_border,
+            is_auto_table_layout,
+            border_style: first_cell_border.map(|(border, _)| border),
             calc_values,
         },
         layout_children,
@@ -606,7 +677,11 @@ fn collect_columns(
             }
         }
         DisplayInside::TableColumn => {
-            let style = table_taffy_style(&node.primary_styles().unwrap(), wm);
+            let style = table_taffy_style(
+                &node.primary_styles().unwrap(),
+                wm,
+                doc.terminal_layout_policy,
+            );
             let span: u16 = node
                 .attr(local_name!("span"))
                 .and_then(|val| val.parse::<u16>().ok())
@@ -656,6 +731,7 @@ fn collect_table_cells(
     doc: &mut BaseDocument,
     node_id: NodeId,
     wm: WritingMode,
+    terminal_policy: Option<super::terminal::TerminalLayoutPolicy>,
     is_fixed: bool,
     border_collapse: BorderCollapse,
     row: &mut u16,
@@ -665,7 +741,7 @@ fn collect_table_cells(
     oof_children: &mut Vec<(NodeId, taffy::Position)>,
     rows: &mut Vec<TableRow>,
     columns: &mut Vec<TrackSizingFunction>,
-    first_cell_border: &mut Option<ServoArc<Border>>,
+    first_cell_border: &mut Option<(ServoArc<Border>, style::color::AbsoluteColor)>,
     percent_columns: &mut Vec<(u16, f32, f32)>,
     anonymous_row: &mut Option<u16>,
     inside_row: bool,
@@ -696,7 +772,7 @@ fn collect_table_cells(
     }
 
     if display.outside() == DisplayOutside::TableCaption {
-        let style = table_taffy_style(&node.primary_styles().unwrap(), wm);
+        let style = table_taffy_style(&node.primary_styles().unwrap(), wm, terminal_policy);
         let is_top = node.primary_styles().unwrap().slow_clone_caption_side() == CaptionSide::Top;
         captions.push(TableCaption {
             node_id,
@@ -721,6 +797,7 @@ fn collect_table_cells(
                     doc,
                     child_id,
                     wm,
+                    terminal_policy,
                     is_fixed,
                     border_collapse,
                     row,
@@ -785,6 +862,7 @@ fn collect_table_cells(
                             doc,
                             anonymous_cell,
                             wm,
+                            terminal_policy,
                             is_fixed,
                             border_collapse,
                             row,
@@ -805,6 +883,7 @@ fn collect_table_cells(
                         doc,
                         child_id,
                         wm,
+                        terminal_policy,
                         is_fixed,
                         border_collapse,
                         row,
@@ -826,6 +905,7 @@ fn collect_table_cells(
                         doc,
                         child_id,
                         wm,
+                        terminal_policy,
                         is_fixed,
                         border_collapse,
                         row,
@@ -857,6 +937,7 @@ fn collect_table_cells(
                     doc,
                     anonymous_cell,
                     wm,
+                    terminal_policy,
                     is_fixed,
                     border_collapse,
                     row,
@@ -902,7 +983,7 @@ fn collect_table_cells(
                 .and_then(|val| val.parse::<u16>().ok())
                 .map(|v| v.clamp(1, 65534))
                 .unwrap_or(1);
-            let mut style = table_taffy_style(stylo_style, wm);
+            let mut style = table_taffy_style(stylo_style, wm, terminal_policy);
             let col = cursor.next_free();
 
             // In the collapsed borders model the borders are laid out as gutters between
@@ -912,7 +993,8 @@ fn collect_table_cells(
             }
 
             if first_cell_border.is_none() {
-                *first_cell_border = Some(stylo_style.clone_border());
+                *first_cell_border =
+                    Some((stylo_style.clone_border(), stylo_style.clone_color()));
             }
 
             // In the fixed table layout algorithm the widths of columns are not
@@ -1011,7 +1093,7 @@ fn collect_table_cells(
         | DisplayInside::Grid
         | DisplayInside::GridLanes => {
             // Non-table flow children participate through anonymous row/cell items.
-            let mut style = table_taffy_style(&node.primary_styles().unwrap(), wm);
+            let mut style = table_taffy_style(&node.primary_styles().unwrap(), wm, terminal_policy);
             if !inside_row && anonymous_row.is_none() {
                 *row = row.saturating_add(1).max(1);
                 cursor.start_row();
@@ -1104,7 +1186,7 @@ impl taffy::LayoutPartialTree for TableTreeWrapper<'_, '_> {
     type CustomIdent = Atom;
 
     fn get_core_container_style(&self, _node_id: taffy::NodeId) -> &taffy::Style<Atom> {
-        &self.ctx.style
+        self.override_style.as_ref().unwrap_or(&self.ctx.style)
     }
 
     fn resolve_calc_value(&self, calc: CalcHandle, parent_size: f32) -> f32 {
@@ -1123,7 +1205,16 @@ impl taffy::LayoutPartialTree for TableTreeWrapper<'_, '_> {
     ) -> taffy::LayoutOutput {
         let cell = &self.ctx.cells[usize::from(node_id)];
         let node_id = crate::taffy_node_id(cell.node_id);
-        self.doc.compute_child_layout(node_id, inputs)
+        let mut output = self.doc.compute_child_layout(node_id, inputs);
+        if (inputs.run_mode == taffy::RunMode::PerformLayout
+            || inputs.axis != taffy::RequestedAxis::Horizontal)
+            && output.size.height > 0.0
+            && let Some(policy) = self.doc.doc.terminal_layout_policy.filter(|p| p.is_active())
+        {
+            let cell_h = policy.cell_height_px;
+            output.size.height = (output.size.height / cell_h).ceil() * cell_h;
+        }
+        output
     }
 }
 

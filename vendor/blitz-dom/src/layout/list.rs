@@ -79,7 +79,11 @@ fn node_list_item_child(
     let position = match list_style_position {
         ListStylePosition::Inside => ListItemLayoutPosition::Inside,
         ListStylePosition::Outside => {
-            let mut parley_style = stylo_to_parley::style(child_id, &styles);
+            let mut parley_style = stylo_to_parley::style_with_terminal_policy(
+                child_id,
+                &styles,
+                doc.terminal_layout_policy,
+            );
             // The UA stylesheet gives `::marker` `white-space: pre` (CSS Lists 3
             // §3.1). Without it the tree builder collapses the trailing space of
             // "1. " away and an outside marker ends flush against the item text.

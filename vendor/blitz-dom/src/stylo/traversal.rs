@@ -38,6 +38,10 @@ static PARALLEL_TRAVERSAL_LOCK: Mutex<()> = Mutex::new(());
 
 impl crate::document::BaseDocument {
     pub fn resolve_stylist(&mut self, now: f64) {
+        let Some(root_element) = self.nodes[self.root_node_id].first_element_child() else {
+            return;
+        };
+
         style::thread_state::enter(ThreadState::LAYOUT);
 
         let guard = &self.guard;
@@ -46,7 +50,7 @@ impl crate::document::BaseDocument {
             ua_or_user: &guard.read(),
         };
 
-        let root = BlitzNode(self.nodes[self.root_node_id].first_element_child().unwrap());
+        let root = BlitzNode(root_element);
 
         self.stylist
             .flush(&guards)

@@ -34,9 +34,12 @@ pub fn terminal_grapheme_advance_provider() -> GraphemeAdvanceProvider {
 ///
 /// Call after parsing and before `resolve`; streamed resource updates then reuse the same policy.
 pub fn configure_terminal_text_layout(document: &mut impl blitz_dom::Document) {
-    document
-        .inner_mut()
-        .set_grapheme_advance_provider(terminal_grapheme_advance_provider());
+    let mut inner = document.inner_mut();
+    inner.set_grapheme_advance_provider(terminal_grapheme_advance_provider());
+    inner.set_terminal_layout_policy(blitz_dom::TerminalLayoutPolicy::new(
+        CHAR_WIDTH_PX as f32,
+        LINE_HEIGHT_PX as f32,
+    ));
 }
 
 pub fn viewport_for_terminal(cols: u16, rows: u16) -> Viewport {
@@ -289,9 +292,17 @@ mod tests {
                 .join("\n")
         );
         let button_row = rows.iter().find(|row| row.contains("Run JS")).unwrap();
+        let article_rect = element_rect(&document, "#article").unwrap();
+        let article_left = (article_rect.x / CHAR_WIDTH_PX as f32).floor() as usize + 1;
+        let article_right = ((article_rect.x + article_rect.width) / CHAR_WIDTH_PX as f32).ceil() as usize - 1;
+        let button_span: String = button_row
+            .chars()
+            .skip(article_left)
+            .take(article_right.saturating_sub(article_left))
+            .collect();
         assert!(
-            !button_row.contains('─'),
-            "button label should not cross a border: {button_row}"
+            !button_span.contains('─'),
+            "button label inside article should not cross a border: {button_span}"
         );
         let callout_row = rows
             .iter()

@@ -397,6 +397,7 @@ impl BaseDocument {
                         self.viewport.scale(),
                         task.node_id,
                         self.grapheme_advance_provider.clone(),
+                        self.terminal_layout_policy,
                     );
 
                     #[cfg(feature = "parallel-construct")]

@@ -62,6 +62,8 @@ bitflags! {
         const IS_IN_DOCUMENT = 0b00000100;
         /// Whether the node is an inline box whose in-flow content is block-level only
         const IS_INLINE_WITH_ONLY_BLOCK_CHILDREN = 0b00001000;
+        /// Whether laying out this block child places or contributes floats to an ancestor BFC
+        const CONTRIBUTES_BFC_FLOATS = 0b00010000;
     }
 }
 
@@ -86,6 +88,7 @@ impl NodeFlags {
         self.remove(Self::IS_INLINE_ROOT);
         self.remove(Self::IS_TABLE_ROOT);
         self.remove(Self::IS_INLINE_WITH_ONLY_BLOCK_CHILDREN);
+        self.remove(Self::CONTRIBUTES_BFC_FLOATS);
     }
 }
 

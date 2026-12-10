@@ -314,6 +314,8 @@ pub struct BaseDocument {
     pub(crate) layout_ctx: parley::LayoutContext<TextBrush>,
     /// Optional alternate advances supplied for each text grapheme.
     pub(crate) grapheme_advance_provider: Option<crate::GraphemeAdvanceProvider>,
+    /// Optional cell-grid layout normalization policy for terminal rendering.
+    pub(crate) terminal_layout_policy: Option<crate::TerminalLayoutPolicy>,
 
     /// The real (non-anonymous) node which is currently hovered (if any).
     /// This is never a layout-generated (anonymous) node, so it remains valid
@@ -558,6 +560,7 @@ impl BaseDocument {
             thread_font_contexts: ThreadLocal::new(),
             layout_ctx: parley::LayoutContext::new(),
             grapheme_advance_provider: None,
+            terminal_layout_policy: None,
 
             hover_node_id: None,
             drag_target_node_id: None,
@@ -649,6 +652,16 @@ impl BaseDocument {
         provider: crate::GraphemeAdvanceProvider,
     ) {
         self.grapheme_advance_provider = Some(provider);
+    }
+
+    /// Set a cell-grid layout normalization policy applied before Taffy and Parley layout.
+    pub fn set_terminal_layout_policy(&mut self, policy: crate::TerminalLayoutPolicy) {
+        self.terminal_layout_policy = Some(policy);
+    }
+
+    /// Return the configured terminal layout policy, if any.
+    pub fn terminal_layout_policy(&self) -> Option<crate::TerminalLayoutPolicy> {
+        self.terminal_layout_policy
     }
 
     /// Set the Document's navigation provider

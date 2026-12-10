@@ -905,11 +905,12 @@ fn collect_complex_layout_children(
 }
 
 fn create_text_editor(doc: &mut BaseDocument, input_element_id: NodeId, is_multiline: bool) {
+    let terminal_policy = doc.terminal_layout_policy;
     let node = &mut doc.nodes[input_element_id];
     let parley_style = node
         .primary_styles()
         .as_ref()
-        .map(|s| stylo_to_parley::style(node.id, s))
+        .map(|s| stylo_to_parley::style_with_terminal_policy(node.id, s, terminal_policy))
         .unwrap_or_default();
     let alignment = node
         .primary_styles()

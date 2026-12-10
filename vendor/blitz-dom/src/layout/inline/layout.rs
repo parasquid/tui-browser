@@ -214,7 +214,7 @@ impl LayoutPassState<'_> {
             run_mode,
             ..
         } = inputs;
-        let style = self.nodes[node_id].layout_style();
+        let style = self.node_layout_style(node_id);
 
         // Pull these out earlier to avoid borrowing issues
         let is_scroll_container =
@@ -370,7 +370,7 @@ impl LayoutPassState<'_> {
             .take_inline_layout()
             .unwrap();
 
-        let style = self.nodes[node_id].layout_style();
+        let style = self.node_layout_style(node_id);
 
         // Note: both horizontal and vertical percentage padding/borders are resolved against the container's inline size (i.e. width).
         // This is not a bug, but is how CSS is specified (see: https://developer.mozilla.org/en-US/docs/Web/CSS/padding#values)
@@ -1101,12 +1101,12 @@ impl LayoutPassState<'_> {
         }
         .maybe_max(container_pb.sum_axes().map(Some));
 
-        let container_direction = self.nodes[node_id].layout_style().direction();
+        let container_direction = self.node_layout_style(node_id).direction();
 
         // `align-content` aligns the line boxes (as a single unit) within the content box in
         // the block axis. Floats are positioned relative to the formatting context and are not
         // moved. The offset is stored on the text layout for painting and hit-testing.
-        let align_content = BlockContainerStyle::align_content(&self.nodes[node_id].layout_style());
+        let align_content = BlockContainerStyle::align_content(&self.node_layout_style(node_id));
         let block_offset = if align_content.keyword() == taffy::AlignContentKeyword::Normal {
             0.0
         } else {

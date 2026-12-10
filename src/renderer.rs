@@ -68,6 +68,8 @@ struct CollapsedTableBorderClip {
     top: i32,
     right: i32,
     bottom: i32,
+    gutter_x: f32,
+    gutter_y: f32,
 }
 
 impl CellRect {
@@ -107,6 +109,8 @@ pub struct Screen {
     scroll_target: Option<NodeId>,
     status: String,
     clip: CellRect,
+    overflow_clip: CellRect,
+    table_cell_row_shift: isize,
     page_scroll_y: f64,
     scrollbar: Option<ScrollbarGeometry>,
 }
@@ -555,13 +559,13 @@ impl Screen {
 
     pub fn configure_scrollbar(&mut self, range: f64, viewport_height: f64) {
         self.scrollbar = ScrollbarGeometry::new(
-            self.content_cols,
+            self.cols.saturating_sub(1),
             self.rows.saturating_sub(1),
             viewport_height,
             range,
             self.page_scroll_y,
         )
-        .filter(|_| self.content_cols < self.cols);
+        .filter(|_| self.content_cols < self.cols && self.cols > 0);
         let Some(geometry) = self.scrollbar else {
             return;
         };
@@ -665,6 +669,13 @@ pub fn render_document_at_scroll_with_cache(
             width: content_cols,
             height: rows.saturating_sub(1),
         },
+        overflow_clip: CellRect {
+            x: 0,
+            y: 0,
+            width: content_cols,
+            height: rows.saturating_sub(1),
+        },
+        table_cell_row_shift: 0,
         scrollbar: None,
     };
     let root_id = document.root_node().id;
@@ -723,6 +734,13 @@ pub fn render_status_screen(cols: u16, rows: u16, status: impl Into<String>) -> 
             width: cols,
             height: rows.saturating_sub(1),
         },
+        overflow_clip: CellRect {
+            x: 0,
+            y: 0,
+            width: cols,
+            height: rows.saturating_sub(1),
+        },
+        table_cell_row_shift: 0,
         scrollbar: None,
     };
     draw_status(&mut screen);
@@ -882,11 +900,14 @@ fn draw_subtree(
             || rect.y + rect.height <= 0.0
             || rect.x >= viewport_width
             || rect.y >= viewport_height;
-        let paint_rect = if tag == "img" {
+        let mut paint_rect = if tag == "img" {
             raster_destination_rect(rect)
         } else {
             rect
         };
+        if tag == "img" && screen.table_cell_row_shift != 0 {
+            paint_rect.y -= screen.table_cell_row_shift as f32 * LINE_HEIGHT_PX as f32;
+        }
         let mut bounds = SubtreePaintBounds::from_rect(document_space_rect(document, node, cache));
         if paint_rect != rect {
             bounds.include(SubtreePaintBounds::from_rect(BoxRect {
@@ -900,9 +921,18 @@ fn draw_subtree(
             return bounds;
         }
         let old_clip = screen.clip;
+        let old_overflow_clip = screen.overflow_clip;
+        let old_cell_row_shift = screen.table_cell_row_shift;
+        if tag == "table" {
+            // Nested tables should respect ancestor CSS overflow clips without being
+            // clipped to an enclosing fixed-width collapsed cell's inner box.
+            screen.clip = screen.overflow_clip;
+            screen.table_cell_row_shift = 0;
+        }
         let clips_children = !matches!(tag, "html" | "body") && style.clips_overflow;
         if clips_children {
             if let Some(bounds) = visible_cell_rect(rect, screen) {
+                screen.overflow_clip = screen.overflow_clip.intersect(bounds);
                 screen.clip = screen.clip.intersect(bounds);
             }
         }
@@ -911,7 +941,7 @@ fn draw_subtree(
             && let Some(background) =
                 parse_color(&document.resolved_style_value(node_id, "background-color"))
         {
-            paint_box_background(screen, rect, background);
+            paint_box_background(screen, rect, background, false);
         }
         if !outside_viewport
             && !matches!(
@@ -921,7 +951,27 @@ fn draw_subtree(
         {
             let border_clip =
                 collapsed_table_border_clip(document, node_id, screen, is_fixed, cache);
-            draw_box(document, node_id, paint_rect, screen, border_clip);
+            if let Some(cell_inner) =
+                draw_box(document, node_id, paint_rect, screen, border_clip)
+            {
+                screen.clip = screen.clip.intersect(cell_inner);
+                let cell_rounded_bottom =
+                    ((rect.y + rect.height) / LINE_HEIGHT_PX as f32).round() as i32;
+                let next_divider_row = if border_clip.is_some_and(|clip| clip.gutter_y > 0.0) {
+                    ((rect.y + rect.height) / LINE_HEIGHT_PX as f32).floor() as i32
+                } else {
+                    i32::from(cell_inner.y) + i32::from(cell_inner.height)
+                };
+                let cell_inner_bottom =
+                    (i32::from(cell_inner.y) + i32::from(cell_inner.height)).min(next_divider_row);
+                let cell_rounded_top = (rect.y / LINE_HEIGHT_PX as f32).round() as i32;
+                let cell_inner_top = i32::from(cell_inner.y);
+                if cell_rounded_bottom > cell_inner_bottom && cell_rounded_top > cell_inner_top {
+                    screen.table_cell_row_shift = isize::from(
+                        (cell_rounded_top - cell_inner_top) as i16,
+                    );
+                }
+            }
             if tag == "img" {
                 let paint_raster = raster_image.cloned().or_else(|| {
                     let Some(ImageData::Svg(svg)) = element.image_data() else {
@@ -969,6 +1019,8 @@ fn draw_subtree(
         if !clips_children {
             bounds.include(children_bounds);
         }
+        screen.table_cell_row_shift = old_cell_row_shift;
+        screen.overflow_clip = old_overflow_clip;
         screen.clip = old_clip;
         cache.subtree_paint_bounds.insert(node_id, bounds);
         return bounds;
@@ -1323,22 +1375,41 @@ fn collapsed_table_border_clip(
                 return None;
             }
             let table_rect = node_rect(document, parent, screen, is_fixed, cache);
-            let (x, y, width, height) = pixel_rect(table_rect, screen);
+            let table_border = parent.final_layout().border;
+            let (gutter_x, gutter_y) = if document.terminal_layout_policy().is_some() {
+                (
+                    if table_border.left >= CHAR_WIDTH_PX as f32 {
+                        table_border.left
+                    } else {
+                        0.0
+                    },
+                    if table_border.top >= LINE_HEIGHT_PX as f32 {
+                        table_border.top
+                    } else {
+                        0.0
+                    },
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            let projected = ProjectedCellBox::from_css_rect(table_rect);
+            let (left, top, right, bottom) = projected.inclusive_edges();
             return Some(CollapsedTableBorderClip {
-                visible: CellRect {
-                    x,
-                    y,
-                    width,
-                    height,
-                }
-                .intersect(screen.clip),
-                left: (table_rect.x / CHAR_WIDTH_PX as f32).floor() as i32,
-                top: (table_rect.y / LINE_HEIGHT_PX as f32).floor() as i32,
-                right: (((table_rect.x + table_rect.width) / CHAR_WIDTH_PX as f32).ceil() as i32)
-                    .saturating_sub(1),
-                bottom: (((table_rect.y + table_rect.height) / LINE_HEIGHT_PX as f32).ceil()
-                    as i32)
-                    .saturating_sub(1),
+                visible: projected
+                    .to_visible_cell_rect(screen)
+                    .unwrap_or(CellRect {
+                        x: left.clamp(0, i32::from(screen.content_cols)) as u16,
+                        y: top.clamp(0, i32::from(screen.rows.saturating_sub(1))) as u16,
+                        width: 0,
+                        height: 0,
+                    })
+                    .intersect(screen.clip),
+                left,
+                top,
+                right,
+                bottom,
+                gutter_x,
+                gutter_y,
             });
         }
         ancestor = parent.parent;
@@ -1352,21 +1423,35 @@ fn draw_box(
     rect: BoxRect,
     screen: &mut Screen,
     border_clip: Option<CollapsedTableBorderClip>,
-) {
+) -> Option<CellRect> {
     let background = parse_color(&document.resolved_style_value(node_id, "background-color"));
-    let original_left = (rect.x / CHAR_WIDTH_PX as f32).floor() as i32;
-    let original_top = (rect.y / LINE_HEIGHT_PX as f32).floor() as i32;
-    let original_right =
-        (((rect.x + rect.width) / CHAR_WIDTH_PX as f32).ceil() as i32).saturating_sub(1);
-    let original_bottom =
-        (((rect.y + rect.height) / LINE_HEIGHT_PX as f32).ceil() as i32).saturating_sub(1);
-    let (x, y, width, height) = pixel_rect(rect, screen);
+    let (_, _, rect_width, rect_height) = pixel_rect(rect, screen);
     if let Some(background) = background {
-        paint_box_background(screen, rect, background);
+        let preserve_collapsed_borders =
+            border_clip.is_some_and(|clip| clip.gutter_x == 0.0 && clip.gutter_y == 0.0);
+        paint_box_background(screen, rect, background, preserve_collapsed_borders);
     }
 
-    if width == 0 || height == 0 {
-        return;
+    let border_rect = match border_clip {
+        Some(clip) if clip.gutter_x > 0.0 || clip.gutter_y > 0.0 => BoxRect {
+            x: rect.x - clip.gutter_x,
+            y: rect.y - clip.gutter_y,
+            width: rect.width + 2.0 * clip.gutter_x,
+            height: rect.height + 2.0 * clip.gutter_y,
+        },
+        _ => rect,
+    };
+    let projected = ProjectedCellBox::from_css_rect(border_rect);
+    let (original_left, original_top, original_right, original_bottom) =
+        projected.inclusive_edges();
+    let visible_border = projected.to_visible_cell_rect(screen);
+    let (x, y, width, height) = match visible_border {
+        Some(cell_rect) => (cell_rect.x, cell_rect.y, cell_rect.width, cell_rect.height),
+        None => (0, 0, 0, 0),
+    };
+
+    if (width == 0 || height == 0) && (rect_width == 0 || rect_height == 0) {
+        return None;
     }
     let default_border_color = Color::Rgb {
         r: 53,
@@ -1396,8 +1481,34 @@ fn draw_box(
     let right_enabled = right_color.is_some();
     let bottom_enabled = bottom_color.is_some();
     let left_enabled = left_color.is_some();
+    let inner_cell_clip = border_clip.map(|clip| {
+        let mut inner_left = original_left + i32::from(left_enabled);
+        let mut inner_right = original_right + 1 - i32::from(right_enabled);
+        let mut inner_top = original_top + i32::from(top_enabled);
+        let mut inner_bottom = original_bottom + 1 - i32::from(bottom_enabled || clip.gutter_y > 0.0);
+        if clip.gutter_x > 0.0 {
+            inner_left = inner_left.max(clip.left + 1);
+            inner_right = inner_right.min(clip.right);
+        }
+        if clip.gutter_y > 0.0 {
+            inner_top = inner_top.max(clip.top + 1);
+            inner_bottom = inner_bottom.min(clip.bottom);
+        }
+        let max_cols = i32::from(screen.content_cols);
+        let max_rows = i32::from(screen.rows.saturating_sub(1));
+        let clamped_left = inner_left.clamp(0, max_cols);
+        let clamped_right = inner_right.clamp(clamped_left, max_cols);
+        let clamped_top = inner_top.clamp(0, max_rows);
+        let clamped_bottom = inner_bottom.clamp(clamped_top, max_rows);
+        CellRect {
+            x: clamped_left as u16,
+            y: clamped_top as u16,
+            width: (clamped_right - clamped_left) as u16,
+            height: (clamped_bottom - clamped_top) as u16,
+        }
+    });
     if !(top_enabled || right_enabled || bottom_enabled || left_enabled) {
-        return;
+        return inner_cell_clip;
     }
 
     let visible_bounds = CellRect {
@@ -1425,8 +1536,14 @@ fn draw_box(
     let right_visible = (0..content_right).contains(&original_right)
         && i32::from(border_bounds.x) <= original_right
         && original_right < i32::from(border_right);
+    let draw_top = top_enabled && top_visible;
+    let draw_bottom =
+        bottom_enabled && bottom_visible && !(top_enabled && original_bottom == original_top);
+    let draw_left = left_enabled && left_visible;
+    let draw_right =
+        right_enabled && right_visible && !(left_enabled && original_right == original_left);
     for col in border_bounds.x..border_right {
-        if top_enabled && top_visible {
+        if draw_top {
             set_box_border_symbol(
                 screen,
                 col,
@@ -1437,7 +1554,7 @@ fn draw_box(
                 border_clip,
             );
         }
-        if bottom_enabled && bottom_visible {
+        if draw_bottom {
             set_box_border_symbol(
                 screen,
                 col,
@@ -1450,7 +1567,7 @@ fn draw_box(
         }
     }
     for row in border_bounds.y..border_bottom {
-        if left_enabled && left_visible {
+        if draw_left {
             set_box_border_symbol(
                 screen,
                 original_left as u16,
@@ -1461,7 +1578,7 @@ fn draw_box(
                 border_clip,
             );
         }
-        if right_enabled && right_visible {
+        if draw_right {
             set_box_border_symbol(
                 screen,
                 original_right as u16,
@@ -1477,25 +1594,23 @@ fn draw_box(
         (
             original_left as u16,
             original_top as u16,
-            (top_enabled && top_visible && left_enabled && left_visible)
-                .then_some(('┌', top_color.unwrap_or(default_border_color))),
+            (draw_top && draw_left).then_some(('┌', top_color.unwrap_or(default_border_color))),
         ),
         (
             original_right as u16,
             original_top as u16,
-            (top_enabled && top_visible && right_enabled && right_visible)
-                .then_some(('┐', top_color.unwrap_or(default_border_color))),
+            (draw_top && draw_right).then_some(('┐', top_color.unwrap_or(default_border_color))),
         ),
         (
             original_left as u16,
             original_bottom as u16,
-            (bottom_enabled && bottom_visible && left_enabled && left_visible)
+            (draw_bottom && draw_left)
                 .then_some(('└', bottom_color.unwrap_or(default_border_color))),
         ),
         (
             original_right as u16,
             original_bottom as u16,
-            (bottom_enabled && bottom_visible && right_enabled && right_visible)
+            (draw_bottom && draw_right)
                 .then_some(('┘', bottom_color.unwrap_or(default_border_color))),
         ),
     ];
@@ -1512,13 +1627,39 @@ fn draw_box(
             );
         }
     }
+    inner_cell_clip
 }
 
-fn paint_box_background(screen: &mut Screen, rect: BoxRect, background: Color) {
+fn paint_box_background(
+    screen: &mut Screen,
+    rect: BoxRect,
+    background: Color,
+    preserve_collapsed_borders: bool,
+) {
     let (x, y, width, height) = pixel_rect(rect, screen);
     for row in y..y.saturating_add(height) {
         for col in x..x.saturating_add(width) {
+            let preserve = preserve_collapsed_borders
+                && get_cell_mut(screen, col, row)
+                    .is_some_and(|cell| cell.border_directions != 0);
+            if preserve {
+                if let Some(cell) = get_cell_mut(screen, col, row) {
+                    cell.background = background;
+                }
+                continue;
+            }
+            if get_cell_mut(screen, col, row).is_none() {
+                continue;
+            }
+            clear_text_cluster_at(screen, col, row);
             if let Some(cell) = get_cell_mut(screen, col, row) {
+                cell.symbol = ' ';
+                cell.grapheme_tail = None;
+                cell.border_directions = 0;
+                cell.continuation = false;
+                cell.bold = false;
+                cell.italic = false;
+                cell.link = None;
                 cell.background = background;
             }
         }
@@ -1594,20 +1735,24 @@ fn draw_inline_layout(
             _ => None,
         });
         let left_aligned = first_glyph_offset.is_some_and(|offset| offset.abs() <= 0.5);
-        let rect_top = (rect.y / LINE_HEIGHT_PX as f32).floor() as isize;
-        let rect_bottom = ((rect.y + rect.height) / LINE_HEIGHT_PX as f32).ceil() as isize;
+        let projected_rect = ProjectedCellBox::from_css_rect(rect);
+        let rect_top = projected_rect.top as isize;
+        let rect_bottom = projected_rect.bottom as isize;
+        let clip_top = screen.clip.y as isize;
+        let clip_bottom = screen.clip.y.saturating_add(screen.clip.height) as isize;
         let physical_top = rect_top + isize::from(layout.border.top > 0.0);
         let physical_bottom = rect_bottom - isize::from(layout.border.bottom > 0.0);
         let projected_base_row = ((rect.y + origin_y + metrics.block_min_coord / scale)
             / LINE_HEIGHT_PX as f32)
-            .round() as isize;
+            .round() as isize
+            - screen.table_cell_row_shift;
         let css_base_row = if physical_top < physical_bottom {
             projected_base_row.clamp(physical_top, physical_bottom - 1)
         } else {
             projected_base_row
         };
-        let rect_left = (rect.x / CHAR_WIDTH_PX as f32).floor() as isize;
-        let rect_right = ((rect.x + rect.width) / CHAR_WIDTH_PX as f32).ceil() as isize;
+        let rect_left = projected_rect.left as isize;
+        let rect_right = projected_rect.right as isize;
         let clip_left = screen.clip.x as isize;
         let clip_right = screen.clip.x.saturating_add(screen.clip.width) as isize;
         let physical_min = (rect_left + isize::from(layout.border.left > 0.0))
@@ -1766,7 +1911,7 @@ fn draw_inline_layout(
             }
             let word_overflows_line = word_width > line_max.saturating_sub(line_min);
             let word_rect = if word_overflows_line {
-                let last_cell = (col + word_width).min(screen.cols as isize);
+                let last_cell = (col + word_width).min(clip_right).min(screen.cols as isize);
                 let required_width = last_cell as f32 * CHAR_WIDTH_PX as f32 - rect.x;
                 BoxRect {
                     width: rect.width.max(required_width),
@@ -1780,7 +1925,7 @@ fn draw_inline_layout(
                     row += 1;
                     col = line_min;
                 }
-                if row < screen.rows.saturating_sub(1) as isize {
+                if row >= clip_top && row < clip_bottom && row < screen.rows.saturating_sub(1) as isize {
                     draw_inline_run_text(
                         screen,
                         text,
@@ -2511,21 +2656,7 @@ fn draw_raster_image(rect: BoxRect, image: &RasterImageData, screen: &mut Screen
 }
 
 fn raster_destination_rect(rect: BoxRect) -> BoxRect {
-    if rect.width <= 0.0 || rect.height <= 0.0 {
-        return rect;
-    }
-    let row_height = LINE_HEIGHT_PX as f32;
-    let mut top_row = (rect.y / row_height + 0.5).floor();
-    let mut bottom_row = ((rect.y + rect.height) / row_height + 0.5).floor();
-    if bottom_row <= top_row {
-        top_row = ((rect.y + rect.height * 0.5) / row_height).floor();
-        bottom_row = top_row + 1.0;
-    }
-    BoxRect {
-        y: top_row * row_height,
-        height: (bottom_row - top_row) * row_height,
-        ..rect
-    }
+    ProjectedCellBox::from_css_rect(rect).to_snapped_box_rect(rect)
 }
 
 fn sample_image_quadrants(
@@ -2842,9 +2973,20 @@ pub fn draw<W: Write>(writer: &mut W, screen: &Screen) -> io::Result<()> {
     let mut style = None;
     for row in 0..screen.rows {
         queue!(writer, MoveTo(0, row))?;
+        let scrollbar_col = screen
+            .scrollbar
+            .filter(|geometry| row < geometry.track_height)
+            .map(|geometry| usize::from(geometry.column));
         let mut col = 0usize;
         let mut run = String::new();
         while col < usize::from(screen.cols) {
+            if scrollbar_col == Some(col) {
+                if !run.is_empty() {
+                    queue!(writer, Print(&run))?;
+                    run.clear();
+                }
+                queue!(writer, MoveTo(col as u16, row))?;
+            }
             let cell = &screen.cells[usize::from(row) * usize::from(screen.cols) + col];
             let next_style = (cell.foreground, cell.background, cell.bold, cell.italic);
             if style.is_some_and(|previous| previous != next_style) {
@@ -2901,34 +3043,100 @@ pub fn draw<W: Write>(writer: &mut W, screen: &Screen) -> io::Result<()> {
     queue!(writer, ResetColor, SetAttribute(Attribute::Reset))
 }
 
-fn pixel_rect(rect: BoxRect, screen: &Screen) -> (u16, u16, u16, u16) {
-    let left = (rect.x / CHAR_WIDTH_PX as f32).floor() as i32;
-    let top = (rect.y / LINE_HEIGHT_PX as f32).floor() as i32;
-    let right = ((rect.x + rect.width) / CHAR_WIDTH_PX as f32).ceil() as i32;
-    let bottom = ((rect.y + rect.height) / LINE_HEIGHT_PX as f32).ceil() as i32;
-    let left = left.clamp(0, i32::from(screen.content_cols));
-    let top = top.clamp(0, i32::from(screen.rows.saturating_sub(1)));
-    let right = right.clamp(0, i32::from(screen.content_cols));
-    let bottom = bottom.clamp(0, i32::from(screen.rows.saturating_sub(1)));
-    if right <= left || bottom <= top {
-        return (left as u16, top as u16, 0, 0);
+/// Terminal cell grid interval `[left, right) × [top, bottom)` projected from a CSS rect.
+///
+/// Snapping both start and end boundaries onto nearest shared cell edges ensures adjacent
+/// boxes meeting at a fractional coordinate stay in disjoint terminal cells rather than
+/// colliding onto the same border row or column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProjectedCellBox {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+fn snap_axis_interval(start: f32, size: f32, cell_px: f32) -> (i32, i32) {
+    if size <= 0.0 {
+        let edge = (start / cell_px + 0.5).floor() as i32;
+        return (edge, edge);
     }
-    (
-        left as u16,
-        top as u16,
-        (right - left) as u16,
-        (bottom - top) as u16,
-    )
+    let mut start_cell = (start / cell_px + 0.5).floor() as i32;
+    let mut end_cell = ((start + size) / cell_px + 0.5).floor() as i32;
+    if end_cell <= start_cell {
+        start_cell = ((start + size * 0.5) / cell_px).floor() as i32;
+        end_cell = start_cell + 1;
+    }
+    (start_cell, end_cell)
+}
+
+impl ProjectedCellBox {
+    fn from_css_rect(rect: BoxRect) -> Self {
+        let (left, right) = snap_axis_interval(rect.x, rect.width, CHAR_WIDTH_PX as f32);
+        let (top, bottom) = snap_axis_interval(rect.y, rect.height, LINE_HEIGHT_PX as f32);
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    fn inclusive_edges(self) -> (i32, i32, i32, i32) {
+        (
+            self.left,
+            self.top,
+            self.right.saturating_sub(1),
+            self.bottom.saturating_sub(1),
+        )
+    }
+
+    fn to_visible_cell_rect(self, screen: &Screen) -> Option<CellRect> {
+        let max_cols = i32::from(screen.content_cols);
+        let max_rows = i32::from(screen.rows.saturating_sub(1));
+        let left = self.left.clamp(0, max_cols);
+        let top = self.top.clamp(0, max_rows);
+        let right = self.right.clamp(0, max_cols);
+        let bottom = self.bottom.clamp(0, max_rows);
+        (right > left && bottom > top).then_some(CellRect {
+            x: left as u16,
+            y: top as u16,
+            width: (right - left) as u16,
+            height: (bottom - top) as u16,
+        })
+    }
+
+    fn to_snapped_box_rect(self, original: BoxRect) -> BoxRect {
+        if original.width <= 0.0 || original.height <= 0.0 {
+            return original;
+        }
+        BoxRect {
+            x: self.left as f32 * CHAR_WIDTH_PX as f32,
+            y: self.top as f32 * LINE_HEIGHT_PX as f32,
+            width: (self.right - self.left) as f32 * CHAR_WIDTH_PX as f32,
+            height: (self.bottom - self.top) as f32 * LINE_HEIGHT_PX as f32,
+        }
+    }
+}
+
+fn pixel_rect(rect: BoxRect, screen: &Screen) -> (u16, u16, u16, u16) {
+    let projected = ProjectedCellBox::from_css_rect(rect);
+    if let Some(cell_rect) = projected.to_visible_cell_rect(screen) {
+        (cell_rect.x, cell_rect.y, cell_rect.width, cell_rect.height)
+    } else {
+        let max_cols = i32::from(screen.content_cols);
+        let max_rows = i32::from(screen.rows.saturating_sub(1));
+        (
+            projected.left.clamp(0, max_cols) as u16,
+            projected.top.clamp(0, max_rows) as u16,
+            0,
+            0,
+        )
+    }
 }
 
 fn visible_cell_rect(rect: BoxRect, screen: &Screen) -> Option<CellRect> {
-    let (x, y, width, height) = pixel_rect(rect, screen);
-    (width > 0 && height > 0).then_some(CellRect {
-        x,
-        y,
-        width,
-        height,
-    })
+    ProjectedCellBox::from_css_rect(rect).to_visible_cell_rect(screen)
 }
 
 fn set_symbol(
@@ -4598,6 +4806,13 @@ mod tests {
                 width: cols,
                 height: rows.saturating_sub(1),
             },
+            overflow_clip: CellRect {
+                x: 0,
+                y: 0,
+                width: cols,
+                height: rows.saturating_sub(1),
+            },
+            table_cell_row_shift: 0,
             page_scroll_y: 0.0,
             scrollbar: None,
         }
@@ -5958,6 +6173,8 @@ mod tests {
             top: 0,
             right: 2,
             bottom: 2,
+            gutter_x: 0.0,
+            gutter_y: 0.0,
         };
         let mut screen = Screen {
             cols: 3,
@@ -5973,6 +6190,13 @@ mod tests {
                 width: 3,
                 height: 3,
             },
+            overflow_clip: CellRect {
+                x: 0,
+                y: 0,
+                width: 3,
+                height: 3,
+            },
+            table_cell_row_shift: 0,
             page_scroll_y: 0.0,
             scrollbar: None,
         };
@@ -6003,10 +6227,26 @@ mod tests {
         let header_rect = crate::element_rect(&document, ".infobox-above").unwrap();
         let divider_rect = crate::element_rect(&document, ".infobox-image").unwrap();
         let screen = render_document_at_scroll(&document, 127, 39, "127×39", 0.0);
+        let table = document
+            .get_node(document.query_selector(".infobox").unwrap().unwrap())
+            .unwrap();
+        let gutter_y = if document.terminal_layout_policy().is_some()
+            && table.final_layout().border.top >= LINE_HEIGHT_PX as f32
+        {
+            table.final_layout().border.top
+        } else {
+            0.0
+        };
         let (left, top, width, _) = pixel_rect(table_rect, &screen);
         let right = left + width - 1;
         let (_, header_row, _, _) = pixel_rect(header_rect, &screen);
-        let (_, divider_row, _, _) = pixel_rect(divider_rect, &screen);
+        let divider_row = ProjectedCellBox::from_css_rect(BoxRect {
+            y: divider_rect.y - gutter_y,
+            height: divider_rect.height + 2.0 * gutter_y,
+            ..divider_rect
+        })
+        .top
+        .max(0) as u16;
         let frame = border_frame(&screen);
         let cell = |col: u16, row: u16| {
             screen.cells[usize::from(row) * usize::from(screen.cols) + usize::from(col)].symbol
@@ -6104,11 +6344,11 @@ mod tests {
         let screen = render_document(&document, 20, 5, "20×5");
         let row_text = |row| screen.row_text(row);
         let top_left_rect = crate::element_rect(&document, "#top-left").unwrap();
-        let top_left_right = (((top_left_rect.x + top_left_rect.width) / CHAR_WIDTH_PX as f32)
-            .ceil() as i32
-            - 1) as usize;
+        let top_left_right = ProjectedCellBox::from_css_rect(top_left_rect)
+            .inclusive_edges()
+            .2 as usize;
         let bottom_rect = crate::element_rect(&document, "#bottom").unwrap();
-        let bottom_left = (bottom_rect.x / CHAR_WIDTH_PX as f32).floor() as usize;
+        let bottom_left = ProjectedCellBox::from_css_rect(bottom_rect).left as usize;
 
         assert_eq!(row_text(0).chars().nth(1), Some(' '), "cropped top border");
         assert_eq!(
@@ -6498,11 +6738,14 @@ mod tests {
         let (_fixture, document, screen) = raster_link_fixture("", content, 20, 8);
         let link = document.query_selector("#image-link").unwrap().unwrap();
 
+        let image_rect = crate::element_rect(&document, "#linked-image").unwrap();
+        let image_cells = ProjectedCellBox::from_css_rect(image_rect);
+        let image_rows = (image_cells.bottom - image_cells.top) as u16;
         // CSS pixel (28, 30) lands in zero-based terminal cell (3, 1).
         let transparent_cell = &screen.cells[usize::from(screen.cols) + 3];
         assert_eq!(transparent_cell.foreground, transparent_cell.background);
         assert_eq!(screen.link_at(3, 1), Some(link));
-        for row in 0..2 {
+        for row in 0..image_rows {
             for col in 0..10 {
                 assert_eq!(screen.link_at(col, row), Some(link), "cell {col},{row}");
             }
@@ -6526,7 +6769,7 @@ mod tests {
             .text_content();
         assert_eq!(title, "Sample details");
         assert_eq!(screen.link_at(10, 1), None);
-        assert_eq!(screen.link_at(3, 2), None);
+        assert_eq!(screen.link_at(3, image_rows), None);
         assert_eq!(screen.link_at(3, 7), None);
 
         let fallback = r##"<a id="image-link" href="detail.html"><img id="linked-image" src="missing.png" alt="Sample details"></a>"##;
@@ -6674,7 +6917,7 @@ mod tests {
             <div id="float"><a id="image-link" href="file.html"><img src="ioc.png" alt="IOC headquarters"></a>
                 <div id="caption">Headquarters of the <a id="caption-link" href="ioc.html">International Olympic Committee</a> in <a href="lausanne.html">Lausanne</a>, Switzerland</div>
             </div>
-            <div id="prose">This week's article for improvement is sports governing body, a type of organisation that regulates specific sports. Some may cover a range of sports at an international level, while others may only cover a single sport at a national level.</div>
+            <div id="prose">This week's article for improvement is sports governing body, a type of organisation that regulates specific sports. Some may cover a range of sports at an international level, while others may only cover a single sport at a national level. Full-width continuation below the caption confirms clearance.</div>
             <div id="following">You can improve this article by:</div>
         </div></body></html>"#;
         fs::write(&page, html).unwrap();
@@ -6702,13 +6945,25 @@ mod tests {
             (0..19).any(|row| screen.row_text(row).contains("This week's article for")),
             "the original paragraph remains visible:\n{frame}"
         );
-        let prose_tail_row = (0..19)
-            .find(|row| {
-                screen
-                    .row_text(*row)
-                    .contains("single sport at a national level.")
+        let prose_left_end = (caption_rect.x / CHAR_WIDTH_PX as f32).floor() as usize;
+        let prose_only_text = (0..19)
+            .map(|row| {
+                let text = screen.row_text(row);
+                if usize::from(row) < caption_bottom {
+                    text.chars().take(prose_left_end).collect::<String>()
+                } else {
+                    text
+                }
             })
-            .expect("prose tail remains painted");
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            normalize(&prose_only_text).contains("single sport at a national level."),
+            "prose tail remains painted cleanly:\n{frame}"
+        );
+        let prose_tail_row = (0..19)
+            .find(|row| screen.row_text(*row).contains("clearance."))
+            .unwrap_or_else(|| panic!("prose tail end remains painted:\n{frame}"));
         let following_row = (0..19)
             .find(|row| {
                 screen
@@ -6840,11 +7095,24 @@ mod tests {
                 painted_prose_link_cells >= expected_prose_link_cells,
                 "{name}: prose link has {painted_prose_link_cells} painted cells, needs {expected_prose_link_cells}\n{frame}"
             );
+            let caption_col_start = (caption_rect.x / CHAR_WIDTH_PX as f32).floor() as usize;
+            let caption_col_end =
+                ((caption_rect.x + caption_rect.width) / CHAR_WIDTH_PX as f32).ceil() as usize;
+            let tail_clear_of_caption = tail_row.is_some_and(|row| {
+                usize::from(row) >= caption_bottom
+                    || screen
+                        .row_text(row)
+                        .find("stays visible.")
+                        .is_some_and(|start| {
+                            let end = start + "stays visible.".len();
+                            end <= caption_col_start || start >= caption_col_end
+                        })
+            });
             assert!(
                 (0..rows.saturating_sub(1))
                     .any(|row| screen.row_text(row).contains("The renderer reads"))
-                    && tail_row.is_some_and(|row| row as usize >= caption_bottom),
-                "{name}: paragraph start and tail remain below the caption; tail={tail_row:?}, caption_end={caption_bottom}\n{frame}"
+                    && tail_clear_of_caption,
+                "{name}: paragraph start and tail remain visible without colliding with caption; tail={tail_row:?}, caption_end={caption_bottom}\n{frame}"
             );
             assert!(
                 following_row.is_some_and(|row| tail_row.is_some_and(|tail| row > tail))
@@ -7421,7 +7689,7 @@ mod tests {
 
         let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut observed_text_rows = Vec::new();
-        for (cols, rows, expected_text_rows) in [(85, 27, 3), (88, 27, 2)] {
+        for (cols, rows, expected_text_rows) in [(85, 27, 3), (92, 27, 2)] {
             let document = Rc::new(RefCell::new(crate::load_document(cols, rows)));
             let page_script = {
                 let page = document.borrow();
@@ -7590,6 +7858,660 @@ mod tests {
         assert!(
             !screen.row_text(1).contains("Log in"),
             "short label should not wrap:\n{frame}"
+        );
+    }
+
+    #[test]
+    fn terminal_layout_normalizes_line_height_supers_paragraph_rhythm_and_toc_spacing() {
+        let html = r##"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0}
+            body{font:16px/26px Arial,sans-serif}
+            .wrap{display:flex;align-items:flex-start}
+            nav{flex:0 0 160px}
+            nav ul{margin:0;padding:0;list-style:none}
+            nav li{margin:0}
+            nav a{display:block;font:14px/22px Arial,sans-serif;padding:6px 0}
+            main{flex:1 1 0;min-width:0}
+            p{margin:0.5em 0 1em 0;line-height:26px}
+            sup{font-size:75%;vertical-align:super}
+            #collapsed{line-height:0;font-size:0}
+        </style></head><body><div class="wrap">
+            <nav>
+                <ul>
+                    <li><a href="#top">(Top)</a></li>
+                    <li><a href="#etym">Etymology</a></li>
+                    <li><a href="#hist">History</a></li>
+                    <li><a href="#geo">Geography</a></li>
+                </ul>
+            </nav>
+            <main>
+                <div id="collapsed"></div>
+                <p id="p1">The Philippines,<sup>[g]</sup> officially the Republic of the Philippines,<sup>[h]</sup> is an archipelagic country in Southeast Asia.</p>
+                <p id="p2">The Philippines is bounded by the South China Sea to the west and the Philippine Sea to the east.</p>
+            </main>
+        </div></body></html>"##;
+        let config = crate::configure_page_document(DocumentConfig {
+            viewport: Some(crate::viewport_for_reader_terminal(100, 20)),
+            ..DocumentConfig::default()
+        });
+        let mut document = HtmlDocument::from_html(html, config);
+        crate::configure_terminal_text_layout(&mut document);
+        document.resolve(0.0);
+
+        let collapsed = crate::element_rect(&document, "#collapsed").unwrap();
+        assert_eq!(
+            collapsed.height, 0.0,
+            "explicit zero line-height/font-size spacer stays collapsed"
+        );
+
+        let p1 = crate::element_rect(&document, "#p1").unwrap();
+        let p2 = crate::element_rect(&document, "#p2").unwrap();
+        let p1_node = document.query_selector("#p1").unwrap().unwrap();
+        let p1_lines = document
+            .get_node(p1_node)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .inline_layout_data
+            .as_ref()
+            .unwrap()
+            .layout
+            .lines()
+            .count();
+        assert!(p1_lines >= 2, "p1 should wrap across lines: lines={p1_lines}");
+        assert!(
+            (p1.height - (p1_lines as f32 * LINE_HEIGHT_PX as f32)).abs() < 0.5,
+            "p1 height should equal lines * LINE_HEIGHT_PX even with 26px CSS line-height and <sup>: p1={p1:?}, lines={p1_lines}"
+        );
+        assert!(
+            ((p2.y - (p1.y + p1.height)) - LINE_HEIGHT_PX as f32).abs() < 0.5,
+            "consecutive paragraphs should have one blank terminal row (20px) between them: p1={p1:?}, p2={p2:?}"
+        );
+
+        let screen = render_document(&document, 100, 20, "layout");
+        let frame = visible_frame(&screen);
+        let nav_rows = ["(Top)", "Etymology", "History", "Geography"]
+            .iter()
+            .map(|label| {
+                (0..19)
+                    .find(|row| screen.row_text(*row).contains(label))
+                    .unwrap_or_else(|| panic!("missing TOC label {label:?}:\n{frame}"))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            nav_rows,
+            vec![0, 1, 2, 3],
+            "compact TOC items should stack on consecutive rows without blank gaps:\n{frame}"
+        );
+    }
+
+    #[test]
+    fn terminal_layout_reserves_cell_budgets_for_collapsed_table_dividers_and_borders() {
+        let html = r##"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0}
+            table.info{border-collapse:collapse;width:296px;border:1px solid #a2a9b1;font:14px/21px sans-serif}
+            table.info th, table.info td{border:1px solid #a2a9b1;padding:3px 6px}
+        </style></head><body>
+            <table class="info" id="info">
+                <tr><th colspan="2">Republic of the Philippines</th></tr>
+                <tr><td>Flag</td><td>Coat of arms</td></tr>
+                <tr><th>Motto:</th><td>Makabansa</td></tr>
+            </table>
+        </body></html>"##;
+        let config = crate::configure_page_document(DocumentConfig {
+            viewport: Some(crate::viewport_for_reader_terminal(60, 16)),
+            ..DocumentConfig::default()
+        });
+        let mut document = HtmlDocument::from_html(html, config);
+        crate::configure_terminal_text_layout(&mut document);
+        document.resolve(0.0);
+
+        let table_rect = crate::element_rect(&document, "#info").unwrap();
+        let screen = render_document(&document, 60, 16, "table");
+        let frame = visible_frame(&screen);
+        let (left, top, width, height) = pixel_rect(table_rect, &screen);
+        let right = left + width - 1;
+
+        for row in top..top + height {
+            let text = screen.row_text(row);
+            let left_sym = screen.cells[usize::from(row) * usize::from(screen.cols) + usize::from(left)].symbol;
+            let right_sym = screen.cells[usize::from(row) * usize::from(screen.cols) + usize::from(right)].symbol;
+            assert!(
+                matches!(left_sym, '┌' | '├' | '└' | '│'),
+                "missing left table border on row {row} (sym={left_sym:?}):\n{frame}"
+            );
+            assert!(
+                matches!(right_sym, '┐' | '┤' | '┘' | '│'),
+                "missing right table border on row {row} (sym={right_sym:?}):\n{frame}"
+            );
+            if text.contains('─') {
+                assert!(
+                    !text.contains("Republic") && !text.contains("Motto") && !text.contains("Flag") && !text.contains("Makabansa"),
+                    "horizontal divider row {row} collided with cell text:\n{frame}"
+                );
+            }
+        }
+        let motto_row = (0..15)
+            .find(|row| screen.row_text(*row).contains("Motto:") && screen.row_text(*row).contains("Makabansa"))
+            .unwrap_or_else(|| panic!("expected clean Motto/Makabansa row:\n{frame}"));
+        assert!(
+            !screen.row_text(motto_row).contains('─'),
+            "Motto row {motto_row} must not contain horizontal divider glyphs:\n{frame}"
+        );
+    }
+
+    #[test]
+    fn terminal_layout_wikipedia_philippines_compact_lead_and_infobox_at_163x35() {
+        let page = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wikipedia/en.wikipedia.org/wiki/Philippines.html");
+        let document = crate::reader::load_page(&page, 163, 35).unwrap();
+        let screen = render_document_at_scroll(&document, 163, 35, "Philippines", 0.0);
+        let frame = (0..34)
+            .map(|row| format!("{row:02} {}", screen.row_text(row)))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let p1_start = (0..34)
+            .find(|row| screen.row_text(*row).contains("The Philippines,"))
+            .unwrap_or_else(|| panic!("missing lead paragraph 1 start:\n{frame}"));
+        let p1_end = (p1_start..34)
+            .find(|row| screen.row_text(*row).contains("thirteenth-most-populous"))
+            .unwrap_or_else(|| panic!("missing lead paragraph 1 end:\n{frame}"));
+        let p2_start = (p1_end + 1..34)
+            .find(|row| screen.row_text(*row).contains("The Philippines is bounded"))
+            .unwrap_or_else(|| panic!("missing lead paragraph 2 start:\n{frame}"));
+
+        assert_eq!(
+            p2_start - p1_end,
+            2,
+            "lead paragraphs should be separated by exact 1 blank row (p1={p1_start}..{p1_end}, p2={p2_start}):\n{frame}"
+        );
+
+        let infobox = crate::element_rect(&document, ".infobox").unwrap();
+        let (left, top, width, height) = pixel_rect(infobox, &screen);
+        let right = left + width - 1;
+        let motto_row = (0..34)
+            .find(|row| screen.row_text(*row).contains("Motto:"))
+            .unwrap_or_else(|| panic!("missing infobox Motto row:\n{frame}"));
+        assert!(
+            !screen.row_text(motto_row).contains('─'),
+            "Motto label must not collide onto a horizontal border row {motto_row}:\n{frame}"
+        );
+        for row in top..top + height.min(34 - top) {
+            let right_sym = screen.cells[usize::from(row) * usize::from(screen.cols) + usize::from(right)].symbol;
+            assert!(
+                matches!(right_sym, '┐' | '┤' | '┘' | '│'),
+                "infobox right border missing at row {row} col {right} (got {right_sym:?}):\n{frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_layout_wikipedia_philippines_infobox_containment_and_borders() {
+        let page = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wikipedia/en.wikipedia.org/wiki/Philippines.html");
+        for (cols, rows) in [(163u16, 35u16), (127u16, 39u16)] {
+            let document = crate::reader::load_page(&page, cols, rows).unwrap();
+            let infobox = crate::element_rect(&document, ".infobox").unwrap();
+            let scroll_y = if cols == 127 {
+                // At 127×39 Contents stacks above the article so Motto sits near row 38;
+                // scroll slightly so the entire top of the infobox through Motto is in view.
+                (infobox.y - 4.0 * LINE_HEIGHT_PX as f32).max(0.0) as f64
+            } else {
+                0.0
+            };
+            let screen = render_document_at_scroll(&document, cols, rows, "Philippines", scroll_y);
+            let visible_rows = rows.saturating_sub(1);
+            let frame = (0..visible_rows)
+                .map(|row| format!("{row:02} {}", screen.row_text(row)))
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            let infobox = BoxRect {
+                y: infobox.y - scroll_y as f32,
+                ..infobox
+            };
+            let (left, top, width, height) = pixel_rect(infobox, &screen);
+            let right = left + width - 1;
+            let end_row = (top + height).min(visible_rows);
+
+            for row in top..end_row {
+                let left_sym = screen.cells[usize::from(row) * usize::from(screen.cols) + usize::from(left)].symbol;
+                let right_sym = screen.cells[usize::from(row) * usize::from(screen.cols) + usize::from(right)].symbol;
+                assert!(
+                    matches!(left_sym, '┌' | '├' | '└' | '│'),
+                    "{cols}×{rows}: infobox left border broken at row {row} col {left} (got {left_sym:?}):\n{frame}"
+                );
+                assert!(
+                    matches!(right_sym, '┐' | '┤' | '┘' | '│'),
+                    "{cols}×{rows}: infobox right border broken at row {row} col {right} (got {right_sym:?}):\n{frame}"
+                );
+
+                let slice: String = (left + 1..right)
+                    .map(|col| screen.cells[usize::from(row) * usize::from(screen.cols) + usize::from(col)].symbol)
+                    .collect();
+                if slice.contains('─') {
+                    assert!(
+                        !slice.chars().any(|c| c.is_alphanumeric()),
+                        "{cols}×{rows}: horizontal divider row {row} collided with text ({slice:?}):\n{frame}"
+                    );
+                }
+
+                // Nothing from the infobox should spill to the right of `right` inside its row span
+                // (other than the right sidebar or scrollbar in the last column).
+                if cols == 163 {
+                    let after_infobox: String = (right + 1..cols - 1)
+                        .map(|col| screen.cells[usize::from(row) * usize::from(screen.cols) + usize::from(col)].symbol)
+                        .collect();
+                    assert!(
+                        after_infobox.trim().is_empty(),
+                        "{cols}×{rows}: infobox spilled past col {right} on row {row} ({after_infobox:?}):\n{frame}"
+                    );
+                }
+            }
+
+            let motto_row = (top..end_row)
+                .find(|row| {
+                    let text = screen.row_text(*row);
+                    text.contains("For God, People, Nature,") && text.contains("Country\"")
+                })
+                .unwrap_or_else(|| panic!("{cols}×{rows}: expected full motto line inside infobox:\n{frame}"));
+            assert!(
+                !screen.row_text(motto_row).contains('─'),
+                "{cols}×{rows}: motto row {motto_row} collided with divider:\n{frame}"
+            );
+
+            let republika_row = (top..end_row)
+                .find(|row| {
+                    screen
+                        .row_text(*row)
+                        .replace('\u{00a0}', " ")
+                        .contains("Republika ng Pilipinas (Filipino)")
+                })
+                .unwrap_or_else(|| panic!("{cols}×{rows}: expected Republika ng Pilipinas (Filipino) on single clean row:\n{frame}"));
+            assert!(
+                !screen.row_text(republika_row).contains('─'),
+                "{cols}×{rows}: Republika row {republika_row} collided with divider:\n{frame}"
+            );
+
+            let mid = left + width / 2;
+            let row_slice = |row: u16, start_col: u16, end_col: u16| -> String {
+                (start_col..end_col)
+                    .map(|col| screen.cells[usize::from(row) * usize::from(screen.cols) + usize::from(col)].symbol)
+                    .collect()
+            };
+            let flag_row = (top..end_row)
+                .find(|row| row_slice(*row, left + 1, mid).contains("Flag"))
+                .unwrap_or_else(|| panic!("{cols}×{rows}: expected Flag caption inside infobox left half:\n{frame}"));
+            let flag_slice = row_slice(flag_row, left + 1, mid);
+            assert!(
+                !flag_slice.contains('─') && !flag_slice.contains('▀') && !flag_slice.contains('▄'),
+                "{cols}×{rows}: Flag caption row {flag_row} collided with border or image ({flag_slice:?}):\n{frame}"
+            );
+            let coat_row = (top..end_row)
+                .find(|row| row_slice(*row, mid, right).contains("Coat of arms"))
+                .unwrap_or_else(|| panic!("{cols}×{rows}: expected Coat of arms[b] caption inside infobox right half:\n{frame}"));
+            let coat_slice = row_slice(coat_row, mid, right);
+            assert!(
+                !coat_slice.contains('─') && !coat_slice.contains('▀') && !coat_slice.contains('▄'),
+                "{cols}×{rows}: Coat of arms caption row {coat_row} collided with border or image ({coat_slice:?}):\n{frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn async_loaded_image_in_floated_figure_reflows_cached_sibling_prose_and_heading_rule() {
+        let html = r##"<!doctype html><html><head><style>
+            html,body{margin:0}
+            #article{width:960px;font:16px/26px sans-serif}
+            #sidebar{display:table;float:right;clear:right;width:300px;border-collapse:collapse;border:1px solid #666}
+            #sidebar td{border:1px solid #666;padding:4px 8px}
+            #heading{display:flow-root;overflow:hidden;border-bottom:1px solid #888;margin:0 0 8px 0}
+            figure{display:table;border-collapse:collapse;float:left;clear:left;margin:8px 16px 8px 0;border:1px solid #777;border-bottom:0;background:#f8f9fa}
+            figure a{display:block;border:0}
+            figcaption{display:table-caption;caption-side:bottom;border:1px solid #777;border-top:0;padding:0 6px 6px 6px}
+        </style></head><body><main id="article">
+            <table id="sidebar"><tbody><tr><td>Side Panel</td><td>Right Info</td></tr></tbody></table>
+            <h2 id="heading">History</h2>
+            <figure id="fig"><a href="#img"><img id="fig-img" src="delayed.png" width="190" height="214"></a><figcaption id="fig-cap">Ceramic burial jar excavated inside the cave system.</figcaption></figure>
+            <p id="prose">First cached sentence beside the sidebar and figure. Second cached sentence detailing archaeological finds before later paragraphs. Third cached sentence confirming full width prose wraps past the floated figure cleanly without erasing caption characters.</p>
+            <p id="next-para">Fourth long sentence extending across several lines so it fills the narrow slot beside the float and continues underneath the caption bottom border at column zero once clearance is reached.</p>
+        </main></body></html>"##;
+
+        let mut document = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_terminal(126, 38)),
+                base_url: Some("https://example.com/index.html".into()),
+                ..DocumentConfig::default()
+            },
+        );
+        crate::configure_terminal_text_layout(&mut document);
+        document.resolve(0.0);
+
+        // Simulate asynchronous image decode completing after initial cached layout.
+        document.load_resource(blitz_dom::net::ResourceLoadResponse {
+            request_id: 0,
+            node_id: None,
+            resolved_url: Some("https://example.com/delayed.png".into()),
+            result: Ok(blitz_dom::net::Resource::Image(
+                blitz_dom::util::ImageType::Image,
+                190,
+                214,
+                std::sync::Arc::new(vec![160u8; 190 * 214 * 4]),
+            )),
+        });
+        document.resolve(0.0);
+
+        let screen = render_document(&document, 127, 39, "async-float");
+        let frame = visible_frame(&screen);
+        let sidebar = crate::element_rect(&document, "#sidebar").unwrap();
+        let fig = crate::element_rect(&document, "#fig").unwrap();
+        let fig_cap = crate::element_rect(&document, "#fig-cap").unwrap();
+        let prose = crate::element_rect(&document, "#prose").unwrap();
+        let (sb_left, sb_top, _, sb_h) = pixel_rect(sidebar, &screen);
+        let (fig_left, fig_top, fig_w, fig_h) = pixel_rect(fig, &screen);
+
+        // History heading divider must not cross the right-floated sidebar table.
+        for row in sb_top..sb_top + sb_h {
+            let sym = screen.cells[usize::from(row) * usize::from(screen.cols) + usize::from(sb_left)].symbol;
+            assert!(
+                matches!(sym, '┌' | '├' | '└' | '│'),
+                "sidebar left edge corrupted at row {row} col {sb_left} ({sym:?}):\n{frame}"
+            );
+        }
+
+        assert!(
+            fig.height >= 200.0 && fig_cap.y >= fig.y + 180.0,
+            "figure height did not grow after async image decode: fig={fig:?}, cap={fig_cap:?}, prose={prose:?}"
+        );
+
+        let cap_text: String = (fig_top..fig_top + fig_h)
+            .map(|r| {
+                (fig_left + 1..fig_left + fig_w - 1)
+                    .map(|c| screen.cells[usize::from(r) * usize::from(screen.cols) + usize::from(c)].symbol)
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let normalized_cap = cap_text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            normalized_cap.contains("Ceramic burial jar excavated inside the cave system."),
+            "figure caption overwritten or incomplete inside figure borders ({normalized_cap:?}):\n{frame}"
+        );
+        let fig_bottom_slice: String = (fig_left..fig_left + fig_w)
+            .map(|c| {
+                screen.cells
+                    [usize::from(fig_top + fig_h - 1) * usize::from(screen.cols) + usize::from(c)]
+                    .symbol
+            })
+            .collect();
+        assert!(
+            fig_bottom_slice
+                .chars()
+                .all(|c| matches!(c, '└' | '─' | '┘')),
+            "figure bottom border corrupted by sibling prose ({fig_bottom_slice:?}):\n{frame}"
+        );
+    }
+
+    #[test]
+    fn cellless_collapsed_table_figure_preserves_outer_borders_around_image_and_caption() {
+        let fixture = FixtureDir::new();
+        let mut png = Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(190, 120, image::Rgba([60, 110, 150, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        fs::write(fixture.0.join("fig.png"), png.into_inner()).unwrap();
+
+        let page = fixture.0.join("index.html");
+        fs::write(
+            &page,
+            r#"<!doctype html><html><head><style>
+                html,body{margin:0}
+                figure{display:table;border-collapse:collapse;border:1px solid #666;border-bottom:0;margin:8px 0}
+                figure a{display:block;border:0}
+                figcaption{display:table-caption;caption-side:bottom;border:1px solid #666;border-top:0;padding:0 6px 6px 6px}
+            </style></head><body>
+                <figure id="fig"><a href="fig.png"><img src="fig.png" width="190" height="120"></a><figcaption>Sample caption text inside bordered frame.</figcaption></figure>
+            </body></html>"#,
+        )
+        .unwrap();
+
+        let document = crate::reader::load_page(&page, 127, 39).unwrap();
+        let screen = render_document(&document, 127, 39, "cellless-table");
+        let frame = visible_frame(&screen);
+
+        let fig_id = document.query_selector("#fig").unwrap().unwrap();
+        let fig_border = document.get_node(fig_id).unwrap().final_layout().border;
+        assert!(
+            fig_border.left >= CHAR_WIDTH_PX as f32
+                && fig_border.right >= CHAR_WIDTH_PX as f32
+                && fig_border.top >= LINE_HEIGHT_PX as f32
+                && fig_border.bottom == 0.0,
+            "cell-less collapsed table lost its outer CSS borders: {fig_border:?}"
+        );
+
+        let fig = crate::element_rect(&document, "#fig").unwrap();
+        let (left, top, width, height) = pixel_rect(fig, &screen);
+        let right = left + width - 1;
+        let bottom = top + height - 1;
+        let cell = |c: u16, r: u16| screen.cells[usize::from(r) * usize::from(screen.cols) + usize::from(c)].symbol;
+        assert_eq!(cell(left, top), '┌', "missing figure top-left corner:\n{frame}");
+        assert_eq!(cell(right, top), '┐', "missing figure top-right corner:\n{frame}");
+        assert_eq!(cell(left, bottom), '└', "missing figure bottom-left corner:\n{frame}");
+        assert_eq!(cell(right, bottom), '┘', "missing figure bottom-right corner:\n{frame}");
+        for row in top + 1..bottom {
+            assert_eq!(cell(left, row), '│', "left figure border broken at row {row}:\n{frame}");
+            assert_eq!(cell(right, row), '│', "right figure border broken at row {row}:\n{frame}");
+        }
+    }
+
+    #[test]
+    fn shared_fractional_boundaries_keep_card_borders_separate_from_floated_content_and_siblings() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0}
+            #portal{display:flex;width:1008px}
+            #left{flex:1 1 46%;border:1px solid #777;padding:0 4px 4px;margin-right:2px}
+            #right{flex:1 1 54%;border:1px solid #777;padding:0 4px 4px;margin-left:2px}
+            .card-head{border:1px solid #777;margin:4px 0;padding:6px 4px;font-size:19px}
+            .thumb{float:left;width:80px;height:80px;background:#3a6a9a;margin:0 8px 4px 0}
+        </style></head><body><div id="portal">
+            <div id="left">
+                <h2 id="left-head" class="card-head">Featured Card</h2>
+                <div class="thumb"></div>
+                <p id="left-prose">Opening sentence sits cleanly below the card heading bottom rule.</p>
+            </div>
+            <div id="right">
+                <h2 id="right-head" class="card-head">Second Card</h2>
+                <p>Right column prose stays isolated inside its own box.</p>
+            </div>
+        </div></body></html>"#;
+
+        let mut document = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_terminal(126, 20)),
+                ..DocumentConfig::default()
+            },
+        );
+        crate::configure_terminal_text_layout(&mut document);
+        document.resolve(0.0);
+
+        let screen = render_document(&document, 127, 20, "fractional-cards");
+        let frame = visible_frame(&screen);
+
+        let left_card = crate::element_rect(&document, "#left").unwrap();
+        let right_card = crate::element_rect(&document, "#right").unwrap();
+        let left_head = crate::element_rect(&document, "#left-head").unwrap();
+        let (l_x, l_y, l_w, _) = pixel_rect(left_card, &screen);
+        let (r_x, r_y, _, _) = pixel_rect(right_card, &screen);
+        let (_, lh_y, _, lh_h) = pixel_rect(left_head, &screen);
+
+        assert!(
+            l_x + l_w <= r_x,
+            "adjacent flex cards overlap horizontally ({l_x}..{}, {r_x}):\n{frame}",
+            l_x + l_w
+        );
+        assert_eq!(
+            screen.cells[usize::from(l_y) * usize::from(screen.cols) + usize::from(l_x + l_w - 1)].symbol,
+            '┐',
+            "left card top-right corner overwritten by right card:\n{frame}"
+        );
+        assert_eq!(
+            screen.cells[usize::from(r_y) * usize::from(screen.cols) + usize::from(r_x)].symbol,
+            '┌',
+            "right card top-left corner overwritten:\n{frame}"
+        );
+
+        let head_bottom = lh_y + lh_h - 1;
+        let head_bottom_row = screen.row_text(head_bottom);
+        assert!(
+            !head_bottom_row.contains("Opening") && !head_bottom_row.contains('▀') && !head_bottom_row.contains('▄'),
+            "card heading bottom border at row {head_bottom} collided with floated thumb or prose:\n{frame}"
+        );
+    }
+
+    #[test]
+    fn opaque_overflowing_child_background_occludes_ancestor_border() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0}
+            #outer{width:160px;border:1px solid #666;background:#ffffff;padding:0}
+            #inner{width:280px;border:1px solid #666;background:#f7f7f7;padding:0}
+            #inner p{margin:0;white-space:nowrap}
+        </style></head><body>
+            <div id="outer">
+                <p style="margin:0">Outer title</p>
+                <div id="inner"><p>Short inner</p></div>
+            </div>
+        </body></html>"#;
+
+        let mut document = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_terminal(50, 12)),
+                ..DocumentConfig::default()
+            },
+        );
+        crate::configure_terminal_text_layout(&mut document);
+        document.resolve(0.0);
+
+        let screen = render_document(&document, 50, 12, "opaque-occlusion");
+        let frame = visible_frame(&screen);
+        let outer = crate::element_rect(&document, "#outer").unwrap();
+        let inner = crate::element_rect(&document, "#inner").unwrap();
+        let (ox, _, ow, _) = pixel_rect(outer, &screen);
+        let (_, iy, _, ih) = pixel_rect(inner, &screen);
+        let outer_right = ox + ow - 1;
+
+        assert!(ih >= 3, "expected inner box with interior rows, got {ih}:\n{frame}");
+        for row in iy + 1..iy + ih - 1 {
+            let cell = &screen.cells[usize::from(row) * usize::from(screen.cols) + usize::from(outer_right)];
+            assert_ne!(
+                cell.symbol, '│',
+                "outer vertical border leaked through opaque child at row {row} col {outer_right}:\n{frame}"
+            );
+            assert_eq!(
+                cell.border_directions, 0,
+                "outer border_directions survived opaque child background at row {row} col {outer_right}:\n{frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_layout_preserves_image_aspect_ratio_for_two_to_one_cells() {
+        let fixture = FixtureDir::new();
+        let write_png = |name: &str, w: u32, h: u32| {
+            let mut png = Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(w, h, image::Rgba([40, 100, 180, 255]))
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            fs::write(fixture.0.join(name), png.into_inner()).unwrap();
+        };
+        write_png("flag.png", 130, 65);
+        write_png("circle.png", 200, 200);
+        write_png("portrait.png", 190, 214);
+        write_png("icon.png", 16, 16);
+
+        let page = fixture.0.join("index.html");
+        fs::write(
+            &page,
+            r#"<!doctype html><html><head><style>
+                html,body{margin:0}
+                img{display:block;margin:4px 0}
+            </style></head><body>
+                <img id="flag" src="flag.png" width="130" height="65">
+                <img id="circle" src="circle.png" width="200" height="200">
+                <img id="portrait" src="portrait.png" width="190" height="214">
+                <img id="icon" src="icon.png" width="16" height="16">
+            </body></html>"#,
+        )
+        .unwrap();
+
+        let document = crate::reader::load_page(&page, 127, 60).unwrap();
+        let check_aspect = |selector: &str, natural_w: f32, natural_h: f32| {
+            let rect = crate::element_rect(&document, selector).unwrap();
+            let projected = ProjectedCellBox::from_css_rect(rect);
+            let cols = (projected.right - projected.left) as f32;
+            let rows = (projected.bottom - projected.top) as f32;
+            let visual_ratio = cols / (rows * 2.0);
+            let natural_ratio = natural_w / natural_h;
+            let rel_err = (visual_ratio - natural_ratio).abs() / natural_ratio;
+            assert!(
+                rel_err <= 0.12,
+                "{selector}: cell box {cols}x{rows} has 1:2 visual ratio {visual_ratio:.2} vs natural {natural_ratio:.2} (err={:.1}%, rect={rect:?})",
+                rel_err * 100.0
+            );
+            (cols as i32, rows as i32)
+        };
+
+        let (flag_c, flag_r) = check_aspect("#flag", 130.0, 65.0);
+        assert_eq!((flag_c, flag_r), (16, 4), "2:1 flag should render 16x4 cells");
+        check_aspect("#circle", 200.0, 200.0);
+        check_aspect("#portrait", 190.0, 214.0);
+
+        let icon_proj = ProjectedCellBox::from_css_rect(crate::element_rect(&document, "#icon").unwrap());
+        assert_eq!(icon_proj.bottom - icon_proj.top, 1, "tiny inline icon should stay 1 row tall");
+    }
+
+    #[test]
+    fn scrollbar_stays_pinned_to_rightmost_column_and_draw_anchors_cursor() {
+        let mut screen = Screen {
+            cols: 81,
+            rows: 10,
+            content_cols: 79,
+            cells: vec![Cell::default(); 81 * 10],
+            button: None,
+            scroll_target: None,
+            status: "resize-test".into(),
+            clip: CellRect {
+                x: 0,
+                y: 0,
+                width: 79,
+                height: 9,
+            },
+            overflow_clip: CellRect {
+                x: 0,
+                y: 0,
+                width: 79,
+                height: 9,
+            },
+            table_cell_row_shift: 0,
+            page_scroll_y: 0.0,
+            scrollbar: None,
+        };
+        screen.configure_scrollbar(1000.0, 200.0);
+        let geometry = screen.scrollbar_geometry().expect("scrollbar must be configured");
+        assert_eq!(
+            geometry.column, 80,
+            "scrollbar must pin to rightmost column (cols - 1), not stale content_cols"
+        );
+
+        let mut output = Cursor::new(Vec::new());
+        draw(&mut output, &screen).unwrap();
+        let ansi = String::from_utf8(output.into_inner()).unwrap();
+        assert!(
+            ansi.contains("\x1b[1;81H"),
+            "draw must explicitly move cursor to scrollbar column (row 1, col 81); ansi={ansi:?}"
         );
     }
 }

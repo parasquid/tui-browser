@@ -102,7 +102,7 @@ impl LayoutPassState<'_> {
         let mirror_x = node_block_reversed && !parent_wm.is_vertical();
         let mirror_y = (node_block_reversed && parent_wm.is_vertical()) ^ parent_block_reversed;
         if mirror_x || mirror_y {
-            let style = self.nodes[dom_node_id(node_id)].layout_style_in(parent_wm);
+            let style = self.node_layout_style_in(dom_node_id(node_id), parent_wm);
             let border = style
                 .border()
                 .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
@@ -150,7 +150,7 @@ impl LayoutPassState<'_> {
                 .map(|parent| self.nodes[parent].taffy_display() == taffy::Display::Block)
                 .unwrap_or(true);
         if placed_by_block_container
-            && taffy::CoreStyle::size(&node.layout_style())
+            && taffy::CoreStyle::size(&self.node_layout_style(dom_node_id(node_id)))
                 .height
                 .is_auto()
         {
@@ -169,7 +169,7 @@ impl LayoutPassState<'_> {
             && !is_intrinsic_inline_measurement
         {
             let inline_size_is_auto =
-                taffy::CoreStyle::size(&self.nodes[dom_node_id(node_id)].layout_style())
+                taffy::CoreStyle::size(&self.node_layout_style(dom_node_id(node_id)))
                     .width
                     .is_auto();
             if inline_size_is_auto {

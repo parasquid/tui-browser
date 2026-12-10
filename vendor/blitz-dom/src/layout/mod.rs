@@ -4,7 +4,7 @@
 //! However, in Blitz, we do a style pass then a layout pass.
 //! This is slower, yes, but happens fast enough that it's not a huge issue.
 
-use crate::node::{ComputedStyleRef, ImageData, NodeData, SpecialElementData};
+use crate::node::{ImageData, NodeData, SpecialElementData};
 use crate::{document::BaseDocument, dom_node_id, node::Node, taffy_node_id};
 use blitz_traits::node_id::NodeId as DomNodeId;
 use markup5ever::{LocalName, local_name};
@@ -15,11 +15,10 @@ use style::Atom;
 use style::values::computed::CSSPixelLength;
 use style::values::computed::length_percentage::CalcLengthPercentage;
 use stylo_taffy::CopyStyleGetters;
-use stylo_taffy::TaffyStyloStyle;
 use taffy::{
     AxisStaticEdge, AxisStaticPosition, BlockContext, CalcHandle, CoreStyle as _,
     DetailedLayoutInfo, FlexDirection, LayoutContainingBlock, LayoutPartialTree, MaybeMath as _,
-    NodeId, OofCandidate, ResolveOrZero, RoundTree, RunMode, TraversePartialTree, TraverseTree,
+    MaybeResolve as _, NodeId, OofCandidate, ResolveOrZero, RoundTree, RunMode, TraversePartialTree, TraverseTree,
     compute_block_layout, compute_cached_layout, compute_flexbox_layout, compute_grid_layout,
     compute_leaf_layout, compute_oof_layout, prelude::*,
 };
@@ -31,9 +30,24 @@ pub(crate) mod list;
 pub(crate) mod paint_tree;
 pub(crate) mod replaced;
 pub(crate) mod table;
+pub(crate) mod terminal;
 pub(crate) mod text_transform;
 #[cfg(feature = "writing-mode")]
 pub(crate) mod writing_mode;
+
+use self::terminal::{TerminalLayoutPolicy, TerminalLayoutStyle};
+
+#[inline]
+fn wrap_node_style<'a>(
+    node: &'a Node,
+    policy: Option<TerminalLayoutPolicy>,
+) -> TerminalLayoutStyle<'a> {
+    let styles = node
+        .try_stylo_element_data()
+        .and_then(|stylo| stylo.computed_styles())
+        .expect("wrap_node_style() called on a node without computed styles");
+    TerminalLayoutStyle::new(node.layout_style(), &styles, policy)
+}
 
 use self::replaced::{
     IntrinsicSizes, ReplacedContext, compute_replaced_layout, is_replaced_element,
@@ -248,17 +262,134 @@ impl LayoutPassState<'_> {
     pub(crate) fn child_layout_style<'a>(
         &self,
         node: &'a Node,
-    ) -> stylo_taffy::TaffyStyloStyle<ComputedStyleRef<'a>> {
+    ) -> TerminalLayoutStyle<'a> {
+        let styles = node
+            .try_stylo_element_data()
+            .and_then(|stylo| stylo.computed_styles())
+            .expect("child_layout_style() called on a node without computed styles");
         #[cfg(feature = "writing-mode")]
         {
-            let mut style = node.layout_style_in(self.layout_wm);
-            style.align_axis_is_inline = self.current_align_axis_is_inline;
-            style
+            let mut inner = node.layout_style_in(self.layout_wm);
+            inner.align_axis_is_inline = self.current_align_axis_is_inline;
+            TerminalLayoutStyle::new(inner, &styles, self.doc.terminal_layout_policy)
         }
         #[cfg(not(feature = "writing-mode"))]
         {
-            node.layout_style()
+            TerminalLayoutStyle::new(node.layout_style(), &styles, self.doc.terminal_layout_policy)
         }
+    }
+
+    #[inline]
+    fn is_collapsed_table_cell(&self, dom_id: DomNodeId) -> bool {
+        let Some(display) = self.nodes[dom_id].display_style() else {
+            return false;
+        };
+        if display.inside() != style::values::specified::box_::DisplayInside::TableCell {
+            return false;
+        }
+        let mut parent = self.nodes[dom_id].parent;
+        while let Some(parent_id) = parent {
+            let parent_node = &self.nodes[parent_id];
+            if parent_node.display_style().is_some_and(|d| {
+                d.inside() == style::values::specified::box_::DisplayInside::Table
+            }) {
+                return parent_node.primary_styles().is_some_and(|s| {
+                    s.clone_border_collapse()
+                        == style::computed_values::border_collapse::T::Collapse
+                });
+            }
+            parent = parent_node.parent;
+        }
+        false
+    }
+
+    #[inline]
+    pub(crate) fn node_layout_style(&self, dom_id: DomNodeId) -> TerminalLayoutStyle<'_> {
+        let collapsed = self.is_collapsed_table_cell(dom_id);
+        let node = &self.nodes[dom_id];
+        let styles = node
+            .try_stylo_element_data()
+            .and_then(|stylo| stylo.computed_styles())
+            .expect("node_layout_style() called on a node without computed styles");
+        TerminalLayoutStyle::new_with_collapsed_cell(
+            node.layout_style(),
+            &styles,
+            self.doc.terminal_layout_policy,
+            collapsed,
+        )
+    }
+
+    #[inline]
+    #[cfg(feature = "writing-mode")]
+    pub(crate) fn node_layout_style_in(
+        &self,
+        dom_id: DomNodeId,
+        layout_wm: stylo_taffy::WritingMode,
+    ) -> TerminalLayoutStyle<'_> {
+        let collapsed = self.is_collapsed_table_cell(dom_id);
+        let node = &self.nodes[dom_id];
+        let styles = node
+            .try_stylo_element_data()
+            .and_then(|stylo| stylo.computed_styles())
+            .expect("node_layout_style_in() called on a node without computed styles");
+        TerminalLayoutStyle::new_with_collapsed_cell(
+            node.layout_style_in(layout_wm),
+            &styles,
+            self.doc.terminal_layout_policy,
+            collapsed,
+        )
+    }
+
+    /// Lay out a block container child while keeping shared BFC float state coherent.
+    ///
+    /// Taffy's layout cache keys solely on `LayoutInput`, omitting active floats in
+    /// `BlockContext` and floats a child places into `BlockContext`. Bypassing cache
+    /// whenever active floats are present or the child contributes BFC floats prevents
+    /// sibling prose/headings from reusing stale unfloated layouts after async image
+    /// loads or incremental streaming.
+    fn compute_block_child_with_floats(
+        &mut self,
+        node_id: NodeId,
+        inputs: taffy::LayoutInput,
+        ctx: &mut BlockContext<'_>,
+    ) -> taffy::LayoutOutput {
+        use crate::node::NodeFlags;
+
+        let active_floats = ctx.has_active_floats(0.0);
+        let contributes_floats = self
+            .node_from_id(node_id)
+            .flags
+            .contains(NodeFlags::CONTRIBUTES_BFC_FLOATS);
+        let mark = ctx.float_mark();
+        let before_contrib = ctx.floated_content_height_contribution();
+
+        if active_floats || contributes_floats {
+            self.node_from_id_mut(node_id).clear_layout_cache();
+            let output = self.compute_child_layout_internal(node_id, inputs, Some(ctx));
+            if inputs.run_mode == RunMode::PerformLayout {
+                let placed_floats = ctx.floats_placed_since(mark).next().is_some()
+                    || ctx.floated_content_height_contribution() > before_contrib;
+                self.node_from_id_mut(node_id)
+                    .flags
+                    .set(NodeFlags::CONTRIBUTES_BFC_FLOATS, placed_floats);
+            }
+            return output;
+        }
+
+        let mut ran_layout = false;
+        let output = compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
+            ran_layout = true;
+            tree.compute_child_layout_internal(node_id, inputs, Some(ctx))
+        });
+        if ran_layout
+            && (ctx.floats_placed_since(mark).next().is_some()
+                || ctx.floated_content_height_contribution() > before_contrib)
+        {
+            let node = self.node_from_id_mut(node_id);
+            node.flags.insert(NodeFlags::CONTRIBUTES_BFC_FLOATS);
+            node.clear_layout_cache();
+        }
+        output
     }
 
     fn dispatch_child_layout(
@@ -268,16 +399,23 @@ impl LayoutPassState<'_> {
         block_ctx: Option<&mut BlockContext<'_>>,
     ) -> taffy::tree::LayoutOutput {
         let orthogonal_percent_basis = self.orthogonal_percent_basis_of(dom_node_id(node_id));
+        let terminal_policy = self.doc.terminal_layout_policy;
         let node = &mut self.nodes[dom_node_id(node_id)];
 
         let font_styles = node.primary_styles().map(|style| {
             use style::values::computed::font::LineHeight;
 
             let font_size = style.slow_clone_font_size().used_size().px();
-            let line_height = match style.clone_line_height() {
+            let raw_line_height = match style.clone_line_height() {
                 LineHeight::Normal => font_size * 1.2,
                 LineHeight::Number(num) => font_size * num.0,
                 LineHeight::Length(value) => value.0.px(),
+            };
+            let line_height = match terminal_policy {
+                Some(policy) if policy.is_active() && raw_line_height > 0.0 => {
+                    policy.cell_height_px
+                }
+                _ => raw_line_height,
             };
 
             (font_size, line_height)
@@ -333,7 +471,7 @@ impl LayoutPassState<'_> {
 
                     let output = compute_leaf_layout(
                         inputs,
-                        &node.layout_style(),
+                        &wrap_node_style(node, terminal_policy),
                         resolve_calc_value,
                         |_known_size, _available_space| taffy::Size {
                             width: cols
@@ -344,7 +482,7 @@ impl LayoutPassState<'_> {
                     );
                     if inputs.run_mode == RunMode::PerformLayout {
                         let pb = {
-                            let style = node.layout_style();
+                            let style = wrap_node_style(node, terminal_policy);
                             style
                                 .padding()
                                 .resolve_or_zero(inputs.parent_size.width, resolve_calc_value)
@@ -378,12 +516,14 @@ impl LayoutPassState<'_> {
                             return taffy::LayoutOutput::HIDDEN;
                         }
                         Some("checkbox") => {
+                            let checkbox_style = wrap_node_style(node, terminal_policy);
+                            let checkbox_size = checkbox_style.size();
                             return compute_leaf_layout(
                                 inputs,
-                                &node.layout_style(),
+                                &checkbox_style,
                                 resolve_calc_value,
                                 |_known_size, _available_space| {
-                                    let size = node.layout_style().size();
+                                    let size = checkbox_size;
                                     let width = size.width.resolve_or_zero(
                                         inputs.parent_size.width,
                                         resolve_calc_value,
@@ -403,7 +543,7 @@ impl LayoutPassState<'_> {
                         None | Some("text" | "password" | "email" | "tel" | "url" | "search") => {
                             return compute_leaf_layout(
                                 inputs,
-                                &node.layout_style(),
+                                &wrap_node_style(node, terminal_policy),
                                 resolve_calc_value,
                                 |_known_size, _available_space| taffy::Size {
                                     width: match inputs.available_space.width {
@@ -537,14 +677,26 @@ impl LayoutPassState<'_> {
                         default_object_size,
                     };
 
-                    let mut style = node.layout_style();
+                    let is_img = *element_data.name.local == local_name!("img");
+                    let mut style = wrap_node_style(node, terminal_policy);
                     style.set_percent_basis(orthogonal_percent_basis);
-                    return compute_replaced_layout(
+                    let mut output = compute_replaced_layout(
                         inputs,
                         &style,
                         resolve_calc_value,
                         &replaced_context,
                     );
+                    if is_img
+                        && inputs.known_dimensions.height.is_none()
+                        && let Some(policy) = terminal_policy.filter(|p| p.is_active())
+                    {
+                        let normalized_h =
+                            policy.normalize_replaced_image_height(output.size.height);
+                        if normalized_h != output.size.height {
+                            output.size.height = normalized_h;
+                        }
+                    }
+                    return output;
                 }
 
                 if node.flags.is_table_root() {
@@ -554,8 +706,8 @@ impl LayoutPassState<'_> {
                     // (https://drafts.csswg.org/css-tables-3/#abspos).
                     let mut inputs = inputs;
                     if self.nodes[dom_node_id(node_id)].is_out_of_flow() {
-                        let margin = self.nodes[dom_node_id(node_id)]
-                            .layout_style()
+                        let margin = self
+                            .node_layout_style(dom_node_id(node_id))
                             .margin()
                             .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
                         let max_available_space = inputs
@@ -576,9 +728,59 @@ impl LayoutPassState<'_> {
                     };
                     let context = Arc::clone(context);
 
+                    let override_style = if context.is_auto_table_layout
+                        && !context.style.size.width.is_auto()
+                        && inputs.known_dimensions.width.is_none()
+                        && inputs.available_space.width != taffy::AvailableSpace::MinContent
+                    {
+                        let mut probe_style = context.style.clone();
+                        probe_style.size.width = taffy::Dimension::auto();
+                        let mut probe_wrapper = TableTreeWrapper {
+                            doc: self,
+                            ctx: Arc::clone(&context),
+                            override_style: Some(probe_style),
+                        };
+                        let probe_inputs = taffy::LayoutInput {
+                            run_mode: RunMode::ComputeSize,
+                            known_dimensions: taffy::Size {
+                                width: None,
+                                height: inputs.known_dimensions.height,
+                            },
+                            known_dimensions_are_definite: taffy::Size {
+                                width: false,
+                                height: inputs.known_dimensions_are_definite.height,
+                            },
+                            available_space: taffy::Size {
+                                width: taffy::AvailableSpace::MinContent,
+                                height: inputs.available_space.height,
+                            },
+                            ..inputs
+                        };
+                        let min_out = compute_grid_layout(&mut probe_wrapper, node_id, probe_inputs);
+                        let max_width = context
+                            .style
+                            .max_size
+                            .width
+                            .maybe_resolve(inputs.parent_size.width, resolve_calc_value);
+                        let min_floor = max_width
+                            .map_or(min_out.size.width, |max_w| min_out.size.width.min(max_w));
+                        let mut adjusted = context.style.clone();
+                        let existing_min = adjusted
+                            .min_size
+                            .width
+                            .maybe_resolve(inputs.parent_size.width, resolve_calc_value)
+                            .unwrap_or(0.0);
+                        adjusted.min_size.width =
+                            taffy::LengthPercentageAuto::length(min_floor.max(existing_min));
+                        Some(adjusted)
+                    } else {
+                        None
+                    };
+
                     let mut table_wrapper = TableTreeWrapper {
                         doc: self,
                         ctx: Arc::clone(&context),
+                        override_style,
                     };
                     let mut output = compute_grid_layout(&mut table_wrapper, node_id, inputs);
 
@@ -829,7 +1031,7 @@ impl TraverseTree for LayoutPassState<'_> {}
 
 impl LayoutPartialTree for LayoutPassState<'_> {
     type CoreContainerStyle<'a>
-        = TaffyStyloStyle<ComputedStyleRef<'a>>
+        = TerminalLayoutStyle<'a>
     where
         Self: 'a;
 
@@ -841,13 +1043,13 @@ impl LayoutPartialTree for LayoutPassState<'_> {
             // Container styles are read by the node's own algorithm (or, for the containing block
             // of an out-of-flow box, by that box's algorithm) and are expressed in the node's writing mode.
             let dom_id = dom_node_id(node_id);
-            let mut style = self.nodes[dom_id].layout_style_in(self.layout_wm_of(dom_id));
+            let mut style = self.node_layout_style_in(dom_id, self.layout_wm_of(dom_id));
             style.set_percent_basis(self.orthogonal_percent_basis_of(dom_id));
             style
         }
         #[cfg(not(feature = "writing-mode"))]
         {
-            self.node_from_id(node_id).layout_style()
+            self.node_layout_style(dom_node_id(node_id))
         }
     }
 
@@ -873,7 +1075,7 @@ impl LayoutPartialTree for LayoutPassState<'_> {
 
 impl LayoutContainingBlock for LayoutPassState<'_> {
     type OofItemStyle<'a>
-        = TaffyStyloStyle<ComputedStyleRef<'a>>
+        = TerminalLayoutStyle<'a>
     where
         Self: 'a;
 
@@ -939,12 +1141,12 @@ impl taffy::CacheTree for LayoutPassState<'_> {
 
 impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
     type BlockContainerStyle<'a>
-        = TaffyStyloStyle<ComputedStyleRef<'a>>
+        = TerminalLayoutStyle<'a>
     where
         Self: 'a;
 
     type BlockItemStyle<'a>
-        = TaffyStyloStyle<ComputedStyleRef<'a>>
+        = TerminalLayoutStyle<'a>
     where
         Self: 'a;
 
@@ -963,20 +1165,23 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
         inputs: taffy::LayoutInput,
         block_ctx: Option<&mut BlockContext<'_>>,
     ) -> taffy::LayoutOutput {
-        compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
-            tree.compute_child_layout_internal(node_id, inputs, block_ctx)
-        })
+        match block_ctx {
+            Some(ctx) => self.compute_block_child_with_floats(node_id, inputs, ctx),
+            None => compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
+                tree.compute_child_layout_internal(node_id, inputs, None)
+            }),
+        }
     }
 }
 
 impl taffy::LayoutFlexboxContainer for LayoutPassState<'_> {
     type FlexboxContainerStyle<'a>
-        = TaffyStyloStyle<ComputedStyleRef<'a>>
+        = TerminalLayoutStyle<'a>
     where
         Self: 'a;
 
     type FlexboxItemStyle<'a>
-        = TaffyStyloStyle<ComputedStyleRef<'a>>
+        = TerminalLayoutStyle<'a>
     where
         Self: 'a;
 
@@ -991,12 +1196,12 @@ impl taffy::LayoutFlexboxContainer for LayoutPassState<'_> {
 
 impl taffy::LayoutGridContainer for LayoutPassState<'_> {
     type GridContainerStyle<'a>
-        = TaffyStyloStyle<ComputedStyleRef<'a>>
+        = TerminalLayoutStyle<'a>
     where
         Self: 'a;
 
     type GridItemStyle<'a>
-        = TaffyStyloStyle<ComputedStyleRef<'a>>
+        = TerminalLayoutStyle<'a>
     where
         Self: 'a;
 

@@ -438,21 +438,42 @@ pub(crate) fn vertical_align(style: &stylo::ComputedValues) -> parley::VerticalA
     parley::VerticalAlign::new(alignment, shift)
 }
 
-pub(crate) fn style(
+pub(crate) fn style_with_terminal_policy(
     span_id: NodeId,
     style: &stylo::ComputedValues,
+    terminal_policy: Option<crate::TerminalLayoutPolicy>,
 ) -> parley::TextStyle<'static, 'static, TextBrush> {
     let font_styles = style.get_font();
     let itext_styles = style.get_inherited_text();
 
     // Convert font size and line height
-    let font_size = font_styles.font_size.used_size.0.px();
-    let line_height = match font_styles.line_height {
+    let raw_font_size = font_styles.font_size.used_size.0.px();
+    let raw_line_height = match font_styles.line_height {
         stylo::LineHeight::Normal => parley::LineHeight::NORMAL,
         stylo::LineHeight::Number(num) => parley::LineHeight::FontSizeRelative(num.0),
         stylo::LineHeight::Length(value) => parley::LineHeight::Absolute(value.0.px()),
     };
-    let vertical_align = self::vertical_align(style);
+    let (font_size, line_height, vertical_align) = match terminal_policy {
+        Some(policy) if policy.is_active() => {
+            let explicit_zero = match font_styles.line_height {
+                stylo::LineHeight::Length(value) => value.0.px() <= 0.0,
+                stylo::LineHeight::Number(num) => num.0 <= 0.0,
+                stylo::LineHeight::Normal => raw_font_size <= 0.0,
+            };
+            let normalized_font_size = if raw_font_size <= 0.0 {
+                0.0
+            } else {
+                policy.cell_height_px * 0.8
+            };
+            let normalized_lh = if explicit_zero {
+                parley::LineHeight::Absolute(0.0)
+            } else {
+                parley::LineHeight::Absolute(policy.cell_height_px)
+            };
+            (normalized_font_size, normalized_lh, parley::VerticalAlign::BASELINE)
+        }
+        _ => (raw_font_size, raw_line_height, self::vertical_align(style)),
+    };
 
     let letter_spacing = itext_styles
         .letter_spacing

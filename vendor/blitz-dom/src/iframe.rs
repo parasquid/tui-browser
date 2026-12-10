@@ -116,6 +116,9 @@ impl BaseDocument {
                 .inner_mut()
                 .set_grapheme_advance_provider(provider);
         }
+        if let Some(policy) = self.terminal_layout_policy {
+            sub_doc.inner_mut().set_terminal_layout_policy(policy);
+        }
         self.set_sub_document(node_id, sub_doc);
         self.shell_provider.request_redraw();
     }

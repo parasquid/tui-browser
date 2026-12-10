@@ -19,7 +19,8 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use crossterm::terminal::{
-    self, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+    enable_raw_mode,
 };
 use crossterm::{event::DisableMouseCapture, event::EnableMouseCapture};
 use std::io::{self, Write};
@@ -78,6 +79,7 @@ struct StreamingState {
     inflight: Option<InflightNavigation>,
     active_stream: Option<ActiveHtmlStream>,
     pending_scroll_restore: Option<(f64, Vec<(u64, f64)>)>,
+    pending_scroll_delta: f64,
     page_has_painted: bool,
     status_is_transient: bool,
 }
@@ -87,6 +89,7 @@ impl StreamingState {
         self.inflight = None;
         self.active_stream = None;
         self.pending_scroll_restore = None;
+        self.pending_scroll_delta = 0.0;
         self.page_has_painted = true;
         self.status_is_transient = false;
     }
@@ -99,6 +102,7 @@ impl StreamingState {
     ) -> Result<(), String> {
         self.inflight = None;
         self.active_stream = None;
+        self.pending_scroll_delta = 0.0;
         match PendingHttpNavigation::start(location) {
             Ok(pending) => {
                 self.inflight = Some(InflightNavigation {
@@ -126,7 +130,7 @@ fn main() -> anyhow::Result<()> {
     let mut observed_resource_generation = resource_completion_generation();
     let (cols, rows) = terminal::size().context("read terminal size")?;
     let target = parse_target()?;
-    let (mut document, mut history, mut runtime, mut status, mut streaming) =
+    let (document, history, runtime, status, streaming) =
         if let Some(location) = target {
             if location.resource_root.is_some() {
                 let (opened, effective_location) =
@@ -142,6 +146,7 @@ fn main() -> anyhow::Result<()> {
                         inflight: None,
                         active_stream: None,
                         pending_scroll_restore: None,
+                        pending_scroll_delta: 0.0,
                         page_has_painted: true,
                         status_is_transient: false,
                     },
@@ -152,6 +157,7 @@ fn main() -> anyhow::Result<()> {
                     inflight: None,
                     active_stream: None,
                     pending_scroll_restore: None,
+                    pending_scroll_delta: 0.0,
                     page_has_painted: false,
                     status_is_transient: true,
                 };
@@ -194,6 +200,7 @@ fn main() -> anyhow::Result<()> {
                     inflight: None,
                     active_stream: None,
                     pending_scroll_restore: None,
+                    pending_scroll_delta: 0.0,
                     page_has_painted: true,
                     status_is_transient: false,
                 },
@@ -201,24 +208,37 @@ fn main() -> anyhow::Result<()> {
         };
     let _terminal = TerminalGuard::enter()?;
     let mut stdout = io::stdout();
-    let mut cols = cols.max(1);
-    let mut rows = rows.max(1);
-    let mut dirty = true;
-    let mut rendered_generation = None;
-    let mut last_screen = None;
-    let mut page_scroll_y: Option<f64> = history.as_ref().map(|_| 0.0);
-    let mut scrollbar_drag: Option<u16> = None;
-    let mut pending_viewport_relayout = false;
-    let mut scroll_range_cache = ScrollRangeCache::default();
-    let mut render_cache = renderer::RenderCache::default();
     if streaming.page_has_painted {
         document.borrow_mut().resolve(0.0);
     }
-    let mut last_resource_resolve = Instant::now() - Duration::from_secs(1);
+    let mut state = BrowserLoopState {
+        document,
+        history,
+        runtime,
+        status,
+        streaming,
+        cols: cols.max(1),
+        rows: rows.max(1),
+        last_drawn_size: None,
+        dirty: true,
+        rendered_generation: None,
+        last_screen: None,
+        page_scroll_y: None,
+        scrollbar_drag: None,
+        pending_viewport_relayout: false,
+        scroll_range_cache: ScrollRangeCache::default(),
+        render_cache: renderer::RenderCache::default(),
+        last_resource_resolve: Instant::now() - Duration::from_secs(1),
+    };
+    state.page_scroll_y = state.history.as_ref().map(|_| 0.0);
 
     loop {
-        if let Some(inflight) = streaming.inflight.take() {
-            match inflight.pending.poll(cols, rows) {
+        if drain_pending_events(&mut state, None)? {
+            break;
+        }
+
+        if let Some(inflight) = state.streaming.inflight.take() {
+            match inflight.pending.poll(state.cols, state.rows) {
                 Ok(NavigationPoll::Ready {
                     document: next_document,
                     effective_location,
@@ -226,41 +246,41 @@ fn main() -> anyhow::Result<()> {
                 }) => {
                     match inflight.kind {
                         NavigationKind::Initial => {
-                            history = Some(BrowserHistory::new(effective_location.clone()));
+                            state.history = Some(BrowserHistory::new(effective_location.clone()));
                         }
                         NavigationKind::FollowLink => {
-                            if let Some(history) = history.as_mut() {
+                            if let Some(history) = state.history.as_mut() {
                                 save_scroll_position(
                                     history.current_mut(),
-                                    &document,
-                                    page_scroll_y,
+                                    &state.document,
+                                    state.page_scroll_y,
                                 );
                                 history.navigate(effective_location.clone());
                             }
                         }
                         NavigationKind::Reload | NavigationKind::History { .. } => {
-                            if let Some(history) = history.as_mut() {
+                            if let Some(history) = state.history.as_mut() {
                                 history.current_mut().location = effective_location.clone();
                             }
                         }
                     }
-                    document = next_document;
-                    page_scroll_y = Some(0.0);
-                    scroll_range_cache = ScrollRangeCache::default();
-                    render_cache = renderer::RenderCache::default();
-                    rendered_generation = None;
-                    pending_viewport_relayout = false;
-                    streaming.active_stream = Some(stream);
-                    streaming.pending_scroll_restore = inflight.restore_scroll;
-                    streaming.page_has_painted = false;
-                    streaming.status_is_transient = true;
-                    status = page_label(&document, &effective_location);
-                    last_resource_resolve = Instant::now() - Duration::from_secs(1);
-                    dirty = true;
+                    state.document = next_document;
+                    state.page_scroll_y = Some(0.0);
+                    state.scroll_range_cache = ScrollRangeCache::default();
+                    state.render_cache = renderer::RenderCache::default();
+                    state.rendered_generation = None;
+                    state.pending_viewport_relayout = false;
+                    state.streaming.active_stream = Some(stream);
+                    state.streaming.pending_scroll_restore = inflight.restore_scroll;
+                    state.streaming.page_has_painted = false;
+                    state.streaming.status_is_transient = true;
+                    state.status = page_label(&state.document, &effective_location);
+                    state.last_resource_resolve = Instant::now() - Duration::from_secs(1);
+                    state.dirty = true;
                 }
                 Ok(NavigationPoll::Error(error)) => {
                     if let NavigationKind::History { backward } = inflight.kind
-                        && let Some(history) = history.as_mut()
+                        && let Some(history) = state.history.as_mut()
                     {
                         if backward {
                             history.forward();
@@ -268,12 +288,12 @@ fn main() -> anyhow::Result<()> {
                             history.back();
                         }
                     }
-                    streaming.status_is_transient = false;
-                    status = format!("Could not open page: {error}");
-                    dirty = true;
+                    state.streaming.status_is_transient = false;
+                    state.status = format!("Could not open page: {error}");
+                    state.dirty = true;
                 }
                 Err(pending) => {
-                    streaming.inflight = Some(InflightNavigation {
+                    state.streaming.inflight = Some(InflightNavigation {
                         pending,
                         kind: inflight.kind,
                         restore_scroll: inflight.restore_scroll,
@@ -282,48 +302,52 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
-        if let Some(stream) = streaming.active_stream.as_mut() {
+        if let Some(stream) = state.streaming.active_stream.as_mut() {
             let batch = stream.poll_batch();
             if batch.changed {
                 resolve_after_resource_change(
-                    &mut document.borrow_mut(),
-                    &mut pending_viewport_relayout,
+                    &mut state.document.borrow_mut(),
+                    &mut state.pending_viewport_relayout,
                 );
-                if streaming.status_is_transient
-                    && let Some(history) = history.as_ref()
+                if state.streaming.status_is_transient
+                    && let Some(history) = state.history.as_ref()
                 {
-                    status = page_label(&document, &history.current().location);
+                    state.status = page_label(&state.document, &history.current().location);
                 }
-                dirty = true;
+                state.dirty = true;
             }
             if let Some(error) = batch.error {
-                streaming.status_is_transient = false;
-                status = format!("Stream error: {error}");
-                dirty = true;
+                state.streaming.status_is_transient = false;
+                state.status = format!("Stream error: {error}");
+                state.dirty = true;
             }
             if batch.finished {
-                streaming.active_stream = None;
+                state.streaming.active_stream = None;
             }
         }
 
         let resource_generation = resource_completion_generation();
-        let has_pending_critical = document.borrow().has_pending_critical_resources();
+        let has_pending_critical = state.document.borrow().has_pending_critical_resources();
         if resource_generation != observed_resource_generation
             && (has_pending_critical
-                || !streaming.page_has_painted
-                || last_resource_resolve.elapsed() >= Duration::from_millis(50))
+                || !state.streaming.page_has_painted
+                || state.last_resource_resolve.elapsed() >= Duration::from_millis(50))
         {
             resolve_after_resource_change(
-                &mut document.borrow_mut(),
-                &mut pending_viewport_relayout,
+                &mut state.document.borrow_mut(),
+                &mut state.pending_viewport_relayout,
             );
             observed_resource_generation = resource_generation;
-            last_resource_resolve = Instant::now();
-            dirty = true;
+            state.last_resource_resolve = Instant::now();
+            state.dirty = true;
+        }
+
+        if drain_pending_events(&mut state, None)? {
+            break;
         }
 
         let (geometry_generation, stylesheet_generation, has_pending_critical, has_resolved_layout) = {
-            let page = document.borrow();
+            let page = state.document.borrow();
             (
                 page.tree().geometry_generation(),
                 page.stylesheet_generation(),
@@ -331,14 +355,18 @@ fn main() -> anyhow::Result<()> {
                 document_has_resolved_layout(&page),
             )
         };
-        let ready_to_paint =
-            !has_pending_critical && (streaming.page_has_painted || has_resolved_layout || history.is_none());
+        let ready_to_paint = !has_pending_critical
+            && (state.streaming.page_has_painted
+                || has_resolved_layout
+                || state.history.is_none());
 
-        if has_resolved_layout && let Some((target_y, scroll_nodes)) = streaming.pending_scroll_restore.as_ref() {
+        if has_resolved_layout
+            && let Some((target_y, scroll_nodes)) = state.streaming.pending_scroll_restore.as_ref()
+        {
             let target_y = *target_y;
             let scroll_nodes = scroll_nodes.clone();
             {
-                let mut page = document.borrow_mut();
+                let mut page = state.document.borrow_mut();
                 let mut scrolled = false;
                 for &(raw_id, y) in &scroll_nodes {
                     let id = NodeId::from_u64(raw_id);
@@ -353,57 +381,94 @@ fn main() -> anyhow::Result<()> {
                 if scrolled {
                     page.resolve(0.0);
                 }
-                scroll_range_cache.refresh(&page);
+                state.scroll_range_cache.refresh(&page);
             }
-            page_scroll_y = Some(target_y.clamp(0.0, scroll_range_cache.range()));
-            if streaming.active_stream.is_none() || scroll_range_cache.range() >= target_y {
-                streaming.pending_scroll_restore = None;
+            state.page_scroll_y = Some(target_y.clamp(0.0, state.scroll_range_cache.range()));
+            if state.streaming.active_stream.is_none() || state.scroll_range_cache.range() >= target_y
+            {
+                state.streaming.pending_scroll_restore = None;
             }
-            dirty = true;
+            state.dirty = true;
+        }
+
+        if has_resolved_layout {
+            apply_pending_early_scroll(&mut state);
         }
 
         let generation = (geometry_generation, stylesheet_generation);
-        if dirty || (ready_to_paint && rendered_generation != Some(generation)) {
-            if ready_to_paint {
-                let page = document.borrow();
-                scroll_range_cache.refresh(&page);
-                if let Some(scroll_y) = page_scroll_y.as_mut() {
-                    *scroll_y = (*scroll_y).clamp(0.0, scroll_range_cache.range());
+        if let Ok((live_cols, live_rows)) = terminal::size() {
+            let live_cols = live_cols.max(1);
+            let live_rows = live_rows.max(1);
+            if (live_cols, live_rows) != (state.cols, state.rows) {
+                state.cols = live_cols;
+                state.rows = live_rows;
+                if let Some(stream) = state.streaming.active_stream.as_mut() {
+                    stream.set_terminal_size(state.cols, state.rows);
                 }
-                let scroll_y = page_scroll_y.unwrap_or_else(|| page.viewport_scroll().y);
+                resize_for_terminal_mode(
+                    &mut state.document.borrow_mut(),
+                    state.cols,
+                    state.rows,
+                    &mut state.pending_viewport_relayout,
+                    state.history.is_some(),
+                );
+                state.dirty = true;
+            }
+        }
+
+        if state.dirty || (ready_to_paint && state.rendered_generation != Some(generation)) {
+            if ready_to_paint {
+                let page = state.document.borrow();
+                state.scroll_range_cache.refresh(&page);
+                if let Some(scroll_y) = state.page_scroll_y.as_mut() {
+                    *scroll_y = (*scroll_y).clamp(0.0, state.scroll_range_cache.range());
+                }
+                let scroll_y = state
+                    .page_scroll_y
+                    .unwrap_or_else(|| page.viewport_scroll().y);
                 let mut screen = renderer::render_document_at_scroll_with_cache(
                     &page,
-                    cols,
-                    rows,
-                    &status,
+                    state.cols,
+                    state.rows,
+                    &state.status,
                     scroll_y,
-                    &mut render_cache,
+                    &mut state.render_cache,
                 );
-                if page_scroll_y.is_some() {
+                if state.page_scroll_y.is_some() {
                     let scale = page.viewport().scale() as f64;
                     screen.configure_scrollbar(
-                        scroll_range_cache.range(),
+                        state.scroll_range_cache.range(),
                         f64::from(page.viewport().window_size.1) / scale,
                     );
                 }
                 drop(page);
-                renderer::draw(&mut stdout, &screen)?;
-                stdout.flush()?;
-                last_screen = Some(screen);
-                rendered_generation = Some(generation);
-                streaming.page_has_painted = true;
-                dirty = false;
+                present_screen(
+                    &mut stdout,
+                    &screen,
+                    &mut state.last_drawn_size,
+                    state.cols,
+                    state.rows,
+                )?;
+                state.last_screen = Some(screen);
+                state.rendered_generation = Some(generation);
+                state.streaming.page_has_painted = true;
+                state.dirty = false;
             } else {
-                let screen = renderer::render_status_screen(cols, rows, &status);
-                renderer::draw(&mut stdout, &screen)?;
-                stdout.flush()?;
-                last_screen = Some(screen);
-                dirty = false;
+                let screen = renderer::render_status_screen(state.cols, state.rows, &state.status);
+                present_screen(
+                    &mut stdout,
+                    &screen,
+                    &mut state.last_drawn_size,
+                    state.cols,
+                    state.rows,
+                )?;
+                state.last_screen = Some(screen);
+                state.dirty = false;
             }
         }
 
-        let poll_timeout = if streaming.inflight.is_some()
-            || streaming.active_stream.is_some()
+        let poll_timeout = if state.streaming.inflight.is_some()
+            || state.streaming.active_stream.is_some()
             || has_pending_critical
         {
             Duration::from_millis(10)
@@ -413,353 +478,450 @@ fn main() -> anyhow::Result<()> {
         if !event::poll(poll_timeout)? {
             continue;
         }
-        match event::read()? {
-            Event::Resize(new_cols, new_rows) => {
-                cols = new_cols.max(1);
-                rows = new_rows.max(1);
-                if let Some(stream) = streaming.active_stream.as_mut() {
-                    stream.set_terminal_size(cols, rows);
-                }
-                resize_for_terminal_mode(
-                    &mut document.borrow_mut(),
-                    cols,
-                    rows,
-                    &mut pending_viewport_relayout,
-                    history.is_some(),
-                );
-                if history.is_none() {
-                    status = format!("{cols}×{rows}");
-                } else if streaming.page_has_painted
-                    && let Some(history) = history.as_ref()
-                {
-                    status = page_label(&document, &history.current().location);
-                }
-                dirty = true;
-            }
-            Event::Key(key) if key.kind != KeyEventKind::Release => {
-                match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') => break,
-                    KeyCode::Tab => {
-                        if streaming.page_has_painted {
-                            document.borrow_mut().focus_next_node();
-                            document.borrow_mut().resolve(0.0);
-                            reveal_focused(&document, &mut page_scroll_y);
-                        }
-                    }
-                    KeyCode::PageDown => {
-                        if streaming.page_has_painted {
-                            scroll_reading_by(
-                                &document,
-                                -f64::from(rows.saturating_sub(2))
-                                    * f64::from(blitz_tui_browser::LINE_HEIGHT_PX),
-                                &mut page_scroll_y,
-                                last_screen
-                                    .as_ref()
-                                    .and_then(|screen| screen.scroll_target()),
-                                &mut scroll_range_cache,
-                                &mut render_cache,
-                            );
-                        }
-                    }
-                    KeyCode::PageUp => {
-                        if streaming.page_has_painted {
-                            scroll_reading_by(
-                                &document,
-                                f64::from(rows.saturating_sub(2))
-                                    * f64::from(blitz_tui_browser::LINE_HEIGHT_PX),
-                                &mut page_scroll_y,
-                                last_screen
-                                    .as_ref()
-                                    .and_then(|screen| screen.scroll_target()),
-                                &mut scroll_range_cache,
-                                &mut render_cache,
-                            );
-                        }
-                    }
-                    KeyCode::Down => {
-                        if streaming.page_has_painted {
-                            scroll_reading_by(
-                                &document,
-                                -40.0,
-                                &mut page_scroll_y,
-                                last_screen
-                                    .as_ref()
-                                    .and_then(|screen| screen.scroll_target()),
-                                &mut scroll_range_cache,
-                                &mut render_cache,
-                            );
-                        }
-                    }
-                    KeyCode::Up => {
-                        if streaming.page_has_painted {
-                            scroll_reading_by(
-                                &document,
-                                40.0,
-                                &mut page_scroll_y,
-                                last_screen
-                                    .as_ref()
-                                    .and_then(|screen| screen.scroll_target()),
-                                &mut scroll_range_cache,
-                                &mut render_cache,
-                            );
-                        }
-                    }
-                    KeyCode::Backspace | KeyCode::Char('b')
-                        if key.modifiers.is_empty() || key.code == KeyCode::Backspace =>
-                    {
-                        status = navigate_history_progressive(
-                            &mut history,
-                            &document,
-                            &mut page_scroll_y,
-                            &mut scroll_range_cache,
-                            &mut render_cache,
-                            &mut streaming,
-                            true,
-                            cols,
-                            rows,
-                        );
-                    }
-                    KeyCode::Char('f') if key.modifiers.is_empty() => {
-                        status = navigate_history_progressive(
-                            &mut history,
-                            &document,
-                            &mut page_scroll_y,
-                            &mut scroll_range_cache,
-                            &mut render_cache,
-                            &mut streaming,
-                            false,
-                            cols,
-                            rows,
-                        );
-                    }
-                    KeyCode::Char('r') if key.modifiers.is_empty() => {
-                        status = reload_current_progressive(
-                            &history,
-                            &document,
-                            page_scroll_y,
-                            &mut streaming,
-                            cols,
-                            rows,
-                        );
-                    }
-                    KeyCode::Enter | KeyCode::Char(' ') => {
-                        let focused_link = focused_link(&document);
-                        if let Some((id, _)) = focused_link {
-                            status = follow_link_progressive(
-                                id,
-                                &mut history,
-                                &document,
-                                &mut page_scroll_y,
-                                &mut scroll_range_cache,
-                                &mut render_cache,
-                                &mut streaming,
-                                cols,
-                                rows,
-                            );
-                        } else if focused_button(&document) {
-                            status = if let Some(runtime) = runtime.as_mut() {
-                                run_page_script(runtime, &document)
-                            } else {
-                                "Scripts are disabled for saved pages".into()
-                            };
-                        }
-                    }
-                    KeyCode::Left if key.modifiers.contains(KeyModifiers::ALT) => {
-                        status = navigate_history_progressive(
-                            &mut history,
-                            &document,
-                            &mut page_scroll_y,
-                            &mut scroll_range_cache,
-                            &mut render_cache,
-                            &mut streaming,
-                            true,
-                            cols,
-                            rows,
-                        );
-                    }
-                    KeyCode::Right if key.modifiers.contains(KeyModifiers::ALT) => {
-                        status = navigate_history_progressive(
-                            &mut history,
-                            &document,
-                            &mut page_scroll_y,
-                            &mut scroll_range_cache,
-                            &mut render_cache,
-                            &mut streaming,
-                            false,
-                            cols,
-                            rows,
-                        );
-                    }
-                    KeyCode::Char('R') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        status = reload_current_progressive(
-                            &history,
-                            &document,
-                            page_scroll_y,
-                            &mut streaming,
-                            cols,
-                            rows,
-                        );
-                    }
-                    KeyCode::Char('B') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        status = navigate_history_progressive(
-                            &mut history,
-                            &document,
-                            &mut page_scroll_y,
-                            &mut scroll_range_cache,
-                            &mut render_cache,
-                            &mut streaming,
-                            true,
-                            cols,
-                            rows,
-                        );
-                    }
-                    KeyCode::Char('F') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        status = navigate_history_progressive(
-                            &mut history,
-                            &document,
-                            &mut page_scroll_y,
-                            &mut scroll_range_cache,
-                            &mut render_cache,
-                            &mut streaming,
-                            false,
-                            cols,
-                            rows,
-                        );
-                    }
-                    _ => {}
-                }
-                dirty = true;
-            }
-            Event::Mouse(mouse)
-                if mouse.kind == MouseEventKind::Down(MouseButton::Left)
-                    && last_screen.as_ref().is_some_and(|screen| {
-                        screen.scrollbar_geometry().is_some_and(|geometry| {
-                            mouse.column == geometry.column && mouse.row < geometry.track_height
-                        })
-                    }) =>
-            {
-                if let Some(geometry) = last_screen
-                    .as_ref()
-                    .and_then(renderer::Screen::scrollbar_geometry)
-                {
-                    if geometry.thumb_contains(mouse.row) {
-                        scrollbar_drag = Some(mouse.row.saturating_sub(geometry.thumb_top));
-                    } else {
-                        scrollbar_drag = None;
-                        set_page_scroll_position(
-                            &document,
-                            geometry.track_click_scroll(mouse.row, page_scroll_y.unwrap_or(0.0)),
-                            &mut page_scroll_y,
-                            &mut scroll_range_cache,
-                            &mut render_cache,
-                        );
-                    }
-                }
-                dirty = true;
-            }
-            Event::Mouse(mouse)
-                if mouse.kind == MouseEventKind::Drag(MouseButton::Left)
-                    && scrollbar_drag.is_some() =>
-            {
-                if let (Some(offset), Some(geometry)) = (
-                    scrollbar_drag,
-                    last_screen
-                        .as_ref()
-                        .and_then(renderer::Screen::scrollbar_geometry),
-                ) {
-                    set_page_scroll_position(
-                        &document,
-                        geometry.drag_scroll(mouse.row, offset),
-                        &mut page_scroll_y,
-                        &mut scroll_range_cache,
-                        &mut render_cache,
-                    );
-                }
-                dirty = true;
-            }
-            Event::Mouse(mouse)
-                if mouse.kind == MouseEventKind::Up(MouseButton::Left)
-                    && scrollbar_drag.is_some() =>
-            {
-                scrollbar_drag = None;
-            }
-            Event::Mouse(mouse)
-                if mouse.kind == MouseEventKind::Down(MouseButton::Left)
-                    && last_screen
-                        .as_ref()
-                        .and_then(|screen| screen.link_at(mouse.column, mouse.row))
-                        .is_some() =>
-            {
-                if let Some(link_id) = last_screen
-                    .as_ref()
-                    .and_then(|screen| screen.link_at(mouse.column, mouse.row))
-                {
-                    status = follow_link_progressive(
-                        link_id,
-                        &mut history,
-                        &document,
-                        &mut page_scroll_y,
-                        &mut scroll_range_cache,
-                        &mut render_cache,
-                        &mut streaming,
-                        cols,
-                        rows,
-                    );
-                }
-                dirty = true;
-            }
-            Event::Mouse(mouse)
-                if mouse.kind == MouseEventKind::Down(MouseButton::Left)
-                    && last_screen
-                        .as_ref()
-                        .is_some_and(|screen| screen.button_contains(mouse.column, mouse.row)) =>
-            {
-                let button_id = { document.borrow().query_selector("button").ok().flatten() };
-                if let Some(button_id) = button_id {
-                    document.borrow_mut().set_focus_to(button_id);
-                    document.borrow_mut().resolve(0.0);
-                    if let Some(runtime) = runtime.as_mut() {
-                        status = run_page_script(runtime, &document);
-                    } else {
-                        status = "Scripts are disabled for saved pages".into();
-                    }
-                }
-                dirty = true;
-            }
-            Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollDown => {
-                if streaming.page_has_painted {
-                    scroll_reading_by(
-                        &document,
-                        -80.0,
-                        &mut page_scroll_y,
-                        last_screen
-                            .as_ref()
-                            .and_then(|screen| screen.scroll_target()),
-                        &mut scroll_range_cache,
-                        &mut render_cache,
-                    );
-                    dirty = true;
-                }
-            }
-            Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollUp => {
-                if streaming.page_has_painted {
-                    scroll_reading_by(
-                        &document,
-                        80.0,
-                        &mut page_scroll_y,
-                        last_screen
-                            .as_ref()
-                            .and_then(|screen| screen.scroll_target()),
-                        &mut scroll_range_cache,
-                        &mut render_cache,
-                    );
-                    dirty = true;
-                }
-            }
-            _ => {}
+        let first = event::read()?;
+        if drain_pending_events(&mut state, Some(first))? {
+            break;
         }
     }
     Ok(())
+}
+
+fn present_screen(
+    stdout: &mut io::Stdout,
+    screen: &renderer::Screen,
+    last_drawn_size: &mut Option<(u16, u16)>,
+    cols: u16,
+    rows: u16,
+) -> io::Result<()> {
+    if *last_drawn_size != Some((cols, rows)) {
+        execute!(stdout, Clear(ClearType::All))?;
+        *last_drawn_size = Some((cols, rows));
+    }
+    renderer::draw(stdout, screen)?;
+    stdout.flush()
+}
+
+struct BrowserLoopState {
+    document: SharedDocument,
+    history: Option<BrowserHistory>,
+    runtime: Option<PageRuntime>,
+    status: String,
+    streaming: StreamingState,
+    cols: u16,
+    rows: u16,
+    last_drawn_size: Option<(u16, u16)>,
+    dirty: bool,
+    rendered_generation: Option<(u64, u64)>,
+    last_screen: Option<renderer::Screen>,
+    page_scroll_y: Option<f64>,
+    scrollbar_drag: Option<u16>,
+    pending_viewport_relayout: bool,
+    scroll_range_cache: ScrollRangeCache,
+    render_cache: renderer::RenderCache,
+    last_resource_resolve: Instant,
+}
+
+fn drain_pending_events(state: &mut BrowserLoopState, first: Option<Event>) -> anyhow::Result<bool> {
+    let mut events = Vec::new();
+    if let Some(event) = first {
+        events.push(event);
+    }
+    while event::poll(Duration::ZERO)? {
+        events.push(event::read()?);
+    }
+    if events.is_empty() {
+        return Ok(false);
+    }
+    Ok(process_event_batch(state, events))
+}
+
+fn coalesce_event_batch(events: Vec<Event>) -> Vec<Event> {
+    let mut coalesced = Vec::with_capacity(events.len());
+    for (index, event) in events.iter().enumerate() {
+        if matches!(event, Event::Resize(_, _)) {
+            let mut has_later_resize_before_action = false;
+            for later in &events[index + 1..] {
+                match later {
+                    Event::Resize(_, _) => {
+                        has_later_resize_before_action = true;
+                        break;
+                    }
+                    Event::Mouse(mouse)
+                        if !matches!(
+                            mouse.kind,
+                            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
+                        ) =>
+                    {
+                        break;
+                    }
+                    Event::Key(key)
+                        if !matches!(
+                            key.code,
+                            KeyCode::PageDown | KeyCode::PageUp | KeyCode::Down | KeyCode::Up
+                        ) =>
+                    {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if has_later_resize_before_action {
+                continue;
+            }
+        }
+        coalesced.push(event.clone());
+    }
+    coalesced
+}
+
+fn scroll_or_queue(state: &mut BrowserLoopState, content_delta: f64) {
+    if state.streaming.page_has_painted {
+        scroll_reading_by(
+            &state.document,
+            content_delta,
+            &mut state.page_scroll_y,
+            state
+                .last_screen
+                .as_ref()
+                .and_then(|screen| screen.scroll_target()),
+            &mut state.scroll_range_cache,
+            &mut state.render_cache,
+        );
+        state.dirty = true;
+    } else {
+        state.streaming.pending_scroll_delta += content_delta;
+    }
+}
+
+fn apply_pending_early_scroll(state: &mut BrowserLoopState) {
+    if state.streaming.pending_scroll_delta.abs() <= f64::EPSILON {
+        return;
+    }
+    let page_range = {
+        let page = state.document.borrow();
+        state.scroll_range_cache.refresh(&page);
+        state.scroll_range_cache.range()
+    };
+    if page_range > 0.0 || state.streaming.active_stream.is_none() {
+        let delta = std::mem::take(&mut state.streaming.pending_scroll_delta);
+        state.streaming.pending_scroll_restore = None;
+        scroll_reading_by(
+            &state.document,
+            delta,
+            &mut state.page_scroll_y,
+            state
+                .last_screen
+                .as_ref()
+                .and_then(|screen| screen.scroll_target()),
+            &mut state.scroll_range_cache,
+            &mut state.render_cache,
+        );
+        state.dirty = true;
+    }
+}
+
+fn process_event_batch(state: &mut BrowserLoopState, events: Vec<Event>) -> bool {
+    for event in coalesce_event_batch(events) {
+        if handle_terminal_event(state, event) {
+            return true;
+        }
+    }
+    false
+}
+
+fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
+    match event {
+        Event::Resize(new_cols, new_rows) => {
+            state.cols = new_cols.max(1);
+            state.rows = new_rows.max(1);
+            if let Some(stream) = state.streaming.active_stream.as_mut() {
+                stream.set_terminal_size(state.cols, state.rows);
+            }
+            resize_for_terminal_mode(
+                &mut state.document.borrow_mut(),
+                state.cols,
+                state.rows,
+                &mut state.pending_viewport_relayout,
+                state.history.is_some(),
+            );
+            if state.history.is_none() {
+                state.status = format!("{}×{}", state.cols, state.rows);
+            } else if state.streaming.page_has_painted
+                && let Some(history) = state.history.as_ref()
+            {
+                state.status = page_label(&state.document, &history.current().location);
+            }
+            state.dirty = true;
+        }
+        Event::Key(key) if key.kind != KeyEventKind::Release => {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => return true,
+                KeyCode::Tab => {
+                    if state.streaming.page_has_painted {
+                        state.document.borrow_mut().focus_next_node();
+                        state.document.borrow_mut().resolve(0.0);
+                        reveal_focused(&state.document, &mut state.page_scroll_y);
+                    }
+                }
+                KeyCode::PageDown => {
+                    let page_delta = -f64::from(state.rows.saturating_sub(2))
+                        * f64::from(blitz_tui_browser::LINE_HEIGHT_PX);
+                    scroll_or_queue(state, page_delta);
+                }
+                KeyCode::PageUp => {
+                    let page_delta = f64::from(state.rows.saturating_sub(2))
+                        * f64::from(blitz_tui_browser::LINE_HEIGHT_PX);
+                    scroll_or_queue(state, page_delta);
+                }
+                KeyCode::Down => {
+                    scroll_or_queue(state, -40.0);
+                }
+                KeyCode::Up => {
+                    scroll_or_queue(state, 40.0);
+                }
+                KeyCode::Backspace | KeyCode::Char('b')
+                    if key.modifiers.is_empty() || key.code == KeyCode::Backspace =>
+                {
+                    state.status = navigate_history_progressive(
+                        &mut state.history,
+                        &state.document,
+                        &mut state.page_scroll_y,
+                        &mut state.scroll_range_cache,
+                        &mut state.render_cache,
+                        &mut state.streaming,
+                        true,
+                        state.cols,
+                        state.rows,
+                    );
+                }
+                KeyCode::Char('f') if key.modifiers.is_empty() => {
+                    state.status = navigate_history_progressive(
+                        &mut state.history,
+                        &state.document,
+                        &mut state.page_scroll_y,
+                        &mut state.scroll_range_cache,
+                        &mut state.render_cache,
+                        &mut state.streaming,
+                        false,
+                        state.cols,
+                        state.rows,
+                    );
+                }
+                KeyCode::Char('r') if key.modifiers.is_empty() => {
+                    state.status = reload_current_progressive(
+                        &state.history,
+                        &state.document,
+                        state.page_scroll_y,
+                        &mut state.streaming,
+                        state.cols,
+                        state.rows,
+                    );
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    let focused_link = focused_link(&state.document);
+                    if let Some((id, _)) = focused_link {
+                        state.status = follow_link_progressive(
+                            id,
+                            &mut state.history,
+                            &state.document,
+                            &mut state.page_scroll_y,
+                            &mut state.scroll_range_cache,
+                            &mut state.render_cache,
+                            &mut state.streaming,
+                            state.cols,
+                            state.rows,
+                        );
+                    } else if focused_button(&state.document) {
+                        state.status = if let Some(runtime) = state.runtime.as_mut() {
+                            run_page_script(runtime, &state.document)
+                        } else {
+                            "Scripts are disabled for saved pages".into()
+                        };
+                    }
+                }
+                KeyCode::Left if key.modifiers.contains(KeyModifiers::ALT) => {
+                    state.status = navigate_history_progressive(
+                        &mut state.history,
+                        &state.document,
+                        &mut state.page_scroll_y,
+                        &mut state.scroll_range_cache,
+                        &mut state.render_cache,
+                        &mut state.streaming,
+                        true,
+                        state.cols,
+                        state.rows,
+                    );
+                }
+                KeyCode::Right if key.modifiers.contains(KeyModifiers::ALT) => {
+                    state.status = navigate_history_progressive(
+                        &mut state.history,
+                        &state.document,
+                        &mut state.page_scroll_y,
+                        &mut state.scroll_range_cache,
+                        &mut state.render_cache,
+                        &mut state.streaming,
+                        false,
+                        state.cols,
+                        state.rows,
+                    );
+                }
+                KeyCode::Char('R') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    state.status = reload_current_progressive(
+                        &state.history,
+                        &state.document,
+                        state.page_scroll_y,
+                        &mut state.streaming,
+                        state.cols,
+                        state.rows,
+                    );
+                }
+                KeyCode::Char('B') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    state.status = navigate_history_progressive(
+                        &mut state.history,
+                        &state.document,
+                        &mut state.page_scroll_y,
+                        &mut state.scroll_range_cache,
+                        &mut state.render_cache,
+                        &mut state.streaming,
+                        true,
+                        state.cols,
+                        state.rows,
+                    );
+                }
+                KeyCode::Char('F') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    state.status = navigate_history_progressive(
+                        &mut state.history,
+                        &state.document,
+                        &mut state.page_scroll_y,
+                        &mut state.scroll_range_cache,
+                        &mut state.render_cache,
+                        &mut state.streaming,
+                        false,
+                        state.cols,
+                        state.rows,
+                    );
+                }
+                _ => {}
+            }
+            state.dirty = true;
+        }
+        Event::Mouse(mouse)
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && state.last_screen.as_ref().is_some_and(|screen| {
+                    screen.scrollbar_geometry().is_some_and(|geometry| {
+                        mouse.column == geometry.column && mouse.row < geometry.track_height
+                    })
+                }) =>
+        {
+            if let Some(geometry) = state
+                .last_screen
+                .as_ref()
+                .and_then(renderer::Screen::scrollbar_geometry)
+            {
+                if geometry.thumb_contains(mouse.row) {
+                    state.scrollbar_drag = Some(mouse.row.saturating_sub(geometry.thumb_top));
+                } else {
+                    state.scrollbar_drag = None;
+                    set_page_scroll_position(
+                        &state.document,
+                        geometry.track_click_scroll(mouse.row, state.page_scroll_y.unwrap_or(0.0)),
+                        &mut state.page_scroll_y,
+                        &mut state.scroll_range_cache,
+                        &mut state.render_cache,
+                    );
+                }
+            }
+            state.dirty = true;
+        }
+        Event::Mouse(mouse)
+            if mouse.kind == MouseEventKind::Drag(MouseButton::Left)
+                && state.scrollbar_drag.is_some() =>
+        {
+            if let (Some(offset), Some(geometry)) = (
+                state.scrollbar_drag,
+                state
+                    .last_screen
+                    .as_ref()
+                    .and_then(renderer::Screen::scrollbar_geometry),
+            ) {
+                set_page_scroll_position(
+                    &state.document,
+                    geometry.drag_scroll(mouse.row, offset),
+                    &mut state.page_scroll_y,
+                    &mut state.scroll_range_cache,
+                    &mut state.render_cache,
+                );
+            }
+            state.dirty = true;
+        }
+        Event::Mouse(mouse)
+            if mouse.kind == MouseEventKind::Up(MouseButton::Left)
+                && state.scrollbar_drag.is_some() =>
+        {
+            state.scrollbar_drag = None;
+        }
+        Event::Mouse(mouse)
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && state
+                    .last_screen
+                    .as_ref()
+                    .and_then(|screen| screen.link_at(mouse.column, mouse.row))
+                    .is_some() =>
+        {
+            if let Some(link_id) = state
+                .last_screen
+                .as_ref()
+                .and_then(|screen| screen.link_at(mouse.column, mouse.row))
+            {
+                state.status = follow_link_progressive(
+                    link_id,
+                    &mut state.history,
+                    &state.document,
+                    &mut state.page_scroll_y,
+                    &mut state.scroll_range_cache,
+                    &mut state.render_cache,
+                    &mut state.streaming,
+                    state.cols,
+                    state.rows,
+                );
+            }
+            state.dirty = true;
+        }
+        Event::Mouse(mouse)
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && state
+                    .last_screen
+                    .as_ref()
+                    .is_some_and(|screen| screen.button_contains(mouse.column, mouse.row)) =>
+        {
+            let button_id = {
+                state
+                    .document
+                    .borrow()
+                    .query_selector("button")
+                    .ok()
+                    .flatten()
+            };
+            if let Some(button_id) = button_id {
+                state.document.borrow_mut().set_focus_to(button_id);
+                state.document.borrow_mut().resolve(0.0);
+                if let Some(runtime) = state.runtime.as_mut() {
+                    state.status = run_page_script(runtime, &state.document);
+                } else {
+                    state.status = "Scripts are disabled for saved pages".into();
+                }
+            }
+            state.dirty = true;
+        }
+        Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollDown => {
+            scroll_or_queue(state, -80.0);
+        }
+        Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollUp => {
+            scroll_or_queue(state, 80.0);
+        }
+        _ => {}
+    }
+    false
 }
 
 #[cfg(test)]
@@ -866,7 +1028,8 @@ fn resolve_after_resource_change(
 
 fn resolve_viewport_relayout(document: &mut HtmlDocument, pending_viewport_relayout: &mut bool) {
     document.handle_messages();
-    if document.has_pending_critical_resources() {
+    if document.try_root_element().is_none() || document.has_pending_critical_resources() {
+        *pending_viewport_relayout = true;
         return;
     }
     {
@@ -1405,6 +1568,8 @@ fn scroll_reading_by(
             .scroll_node_by(target, 0.0, content_delta);
         render_cache.invalidate_positions();
     } else if let Some(scroll_y) = page_scroll_y.as_mut() {
+        let page = document.borrow();
+        scroll_range_cache.refresh(&page);
         *scroll_y = (*scroll_y - content_delta).clamp(0.0, scroll_range_cache.range());
     } else {
         document.borrow_mut().scroll_viewport_by(0.0, content_delta);
@@ -1422,8 +1587,9 @@ fn set_page_scroll_position(
     render_cache: &mut renderer::RenderCache,
 ) {
     if let Some(scroll_y) = page_scroll_y.as_mut() {
-        *scroll_y = target.clamp(0.0, scroll_range_cache.range());
         let page = document.borrow();
+        scroll_range_cache.refresh(&page);
+        *scroll_y = target.clamp(0.0, scroll_range_cache.range());
         render_cache.note_scroll(&page);
         scroll_range_cache.note_scroll(&page);
     }
@@ -1436,9 +1602,12 @@ fn page_scroll_range(document: &SharedDocument) -> f64 {
 
 fn page_scroll_range_for(document: &HtmlDocument) -> f64 {
     let page = document;
+    let Some(root_element) = page.try_root_element() else {
+        return 0.0;
+    };
     let scale = page.viewport().scale() as f64;
     let viewport_height = page.viewport().window_size.1 as f64 / scale;
-    let root_id = page.root_element().id;
+    let root_id = root_element.id;
     let root_height = page
         .get_node(root_id)
         .map(|root| f64::from(root.scroll_height()))
@@ -3155,6 +3324,199 @@ mod reader_scroll_tests {
         assert_eq!(
             resized_row, fresh_row,
             "resized {name} keeps the same terminal row as a fresh wide layout"
+        );
+    }
+
+    #[test]
+    fn resize_during_empty_loading_placeholder_does_not_panic_and_keeps_pending_relayout() {
+        let url =
+            blitz_traits::net::Url::parse("https://en.wikipedia.org/wiki/Philippines").unwrap();
+        let location = PageLocation::from_url(url).unwrap();
+        let mut document = empty_reader_document(&location, 163, 35).unwrap();
+        assert!(document.try_root_element().is_none());
+
+        // Must not panic when BaseDocument::resolve_stylist is called before HTML arrives.
+        document.resolve_stylist(0.0);
+        assert_eq!(page_scroll_range_for(&document), 0.0);
+
+        let mut pending_viewport_relayout = false;
+        resize_for_terminal_mode(&mut document, 70, 35, &mut pending_viewport_relayout, true);
+        assert!(
+            pending_viewport_relayout,
+            "resizing an empty loading document must preserve pending_viewport_relayout"
+        );
+        assert_eq!(document.viewport().window_size.0, 69 * 8);
+        assert_eq!(document.viewport().window_size.1, 34 * 20);
+    }
+
+    #[test]
+    fn scroll_reading_by_and_set_page_scroll_position_refresh_stale_scroll_range_cache() {
+        let short_html = "<!doctype html><html><body style='margin:0'><p>Short</p></body></html>";
+        let config = blitz_tui_browser::viewport_for_reader_terminal(80, 12);
+        let mut doc = HtmlDocument::from_html(
+            short_html,
+            DocumentConfig {
+                viewport: Some(config),
+                ..DocumentConfig::default()
+            },
+        );
+        blitz_tui_browser::configure_terminal_text_layout(&mut doc);
+        doc.resolve(0.0);
+
+        let mut scroll_range_cache = ScrollRangeCache::default();
+        scroll_range_cache.refresh(&doc);
+        assert_eq!(scroll_range_cache.range(), 0.0);
+
+        // Simulate streaming growth: append tall content and resolve WITHOUT refreshing cache.
+        let body_id = doc.query_selector("body").unwrap().unwrap();
+        let p_ids = (0..40)
+            .map(|i| {
+                let mut m = doc.mutate();
+                let p = m.create_element(
+                    blitz_dom::QualName::new(
+                        None,
+                        blitz_dom::ns!(html),
+                        blitz_dom::local_name!("p"),
+                    ),
+                    Vec::new(),
+                );
+                let txt = m.create_text_node(&format!("Line {i}"));
+                m.append_children(p, &[txt]);
+                p
+            })
+            .collect::<Vec<_>>();
+        doc.mutate().append_children(body_id, &p_ids);
+        doc.resolve(0.0);
+
+        let shared = Rc::new(RefCell::new(doc));
+        let mut page_scroll_y = Some(0.0);
+        let mut render_cache = renderer::RenderCache::default();
+
+        scroll_reading_by(
+            &shared,
+            -200.0,
+            &mut page_scroll_y,
+            None,
+            &mut scroll_range_cache,
+            &mut render_cache,
+        );
+        assert_eq!(
+            page_scroll_y,
+            Some(200.0),
+            "scroll_reading_by must refresh stale scroll_range_cache before clamping"
+        );
+
+        // Grow further and verify set_page_scroll_position refreshes cache too.
+        let more_ids = (40..80)
+            .map(|i| {
+                let mut doc_ref = shared.borrow_mut();
+                let mut m = doc_ref.mutate();
+                let p = m.create_element(
+                    blitz_dom::QualName::new(
+                        None,
+                        blitz_dom::ns!(html),
+                        blitz_dom::local_name!("p"),
+                    ),
+                    Vec::new(),
+                );
+                let txt = m.create_text_node(&format!("Line {i}"));
+                m.append_children(p, &[txt]);
+                p
+            })
+            .collect::<Vec<_>>();
+        shared.borrow_mut().mutate().append_children(body_id, &more_ids);
+        shared.borrow_mut().resolve(0.0);
+
+        let target = page_scroll_range(&shared);
+        assert!(target > scroll_range_cache.range());
+        set_page_scroll_position(
+            &shared,
+            target,
+            &mut page_scroll_y,
+            &mut scroll_range_cache,
+            &mut render_cache,
+        );
+        assert_eq!(
+            page_scroll_y,
+            Some(target),
+            "set_page_scroll_position must refresh stale scroll_range_cache before clamping"
+        );
+    }
+
+    #[test]
+    fn early_scroll_queues_before_paint_and_coalesces_resize_bursts() {
+        let mut html = String::from("<!doctype html><html><body style='margin:0'>");
+        for i in 0..80 {
+            html.push_str(&format!("<p style='margin:0'>Line {i}</p>"));
+        }
+        html.push_str("</body></html>");
+        let url = blitz_traits::net::Url::parse("https://example.test/page").unwrap();
+        let location = PageLocation::from_url(url).unwrap();
+        let mut doc = HtmlDocument::from_html(
+            &html,
+            DocumentConfig {
+                viewport: Some(blitz_tui_browser::viewport_for_reader_terminal(120, 20)),
+                ..DocumentConfig::default()
+            },
+        );
+        blitz_tui_browser::configure_terminal_text_layout(&mut doc);
+        doc.resolve(0.0);
+
+        let mut state = BrowserLoopState {
+            document: Rc::new(RefCell::new(doc)),
+            history: Some(BrowserHistory::new(location)),
+            runtime: None,
+            status: "Loading...".into(),
+            streaming: StreamingState {
+                inflight: None,
+                active_stream: None,
+                pending_scroll_restore: None,
+                pending_scroll_delta: 0.0,
+                page_has_painted: false,
+                status_is_transient: true,
+            },
+            cols: 120,
+            rows: 20,
+            last_drawn_size: None,
+            dirty: false,
+            rendered_generation: None,
+            last_screen: None,
+            page_scroll_y: Some(0.0),
+            scrollbar_drag: None,
+            pending_viewport_relayout: false,
+            scroll_range_cache: ScrollRangeCache::default(),
+            render_cache: renderer::RenderCache::default(),
+            last_resource_resolve: Instant::now(),
+        };
+
+        let batch = vec![
+            Event::Resize(100, 20),
+            Event::Resize(90, 20),
+            Event::Resize(80, 20),
+            Event::Key(crossterm::event::KeyEvent::from(KeyCode::PageDown)),
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            }),
+        ];
+        assert_eq!(coalesce_event_batch(batch.clone()).len(), 3);
+        assert!(!process_event_batch(&mut state, batch));
+        assert_eq!(state.cols, 80);
+        assert_eq!(state.rows, 20);
+        assert!(
+            state.streaming.pending_scroll_delta < 0.0,
+            "pre-paint scroll inputs must queue instead of being dropped"
+        );
+        assert_eq!(state.page_scroll_y, Some(0.0));
+
+        apply_pending_early_scroll(&mut state);
+        assert_eq!(state.streaming.pending_scroll_delta, 0.0);
+        assert!(
+            state.page_scroll_y.unwrap() > 300.0,
+            "queued early scroll inputs must apply once layout is resolved: {:?}",
+            state.page_scroll_y
         );
     }
 }

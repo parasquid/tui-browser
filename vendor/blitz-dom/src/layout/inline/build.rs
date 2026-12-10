@@ -30,6 +30,7 @@ pub(crate) fn build_inline_layout_into(
     scale: f32,
     inline_context_root_node_id: NodeId,
     grapheme_advance_provider: Option<crate::GraphemeAdvanceProvider>,
+    terminal_policy: Option<crate::TerminalLayoutPolicy>,
 ) {
     // Get the inline context's root node's text styles
     let root_node = &nodes[inline_context_root_node_id];
@@ -41,7 +42,13 @@ pub(crate) fn build_inline_layout_into(
 
     let parley_style = root_node_style
         .as_ref()
-        .map(|s| stylo_to_parley::style(inline_context_root_node_id, s))
+        .map(|s| {
+            stylo_to_parley::style_with_terminal_policy(
+                inline_context_root_node_id,
+                s,
+                terminal_policy,
+            )
+        })
         .unwrap_or_else(|| parley::TextStyle {
             white_space_collapse: WhiteSpaceCollapse::Collapse,
             ..Default::default()
@@ -101,6 +108,7 @@ pub(crate) fn build_inline_layout_into(
             nodes,
             before_id,
             &text_transform,
+            terminal_policy,
         );
     }
     for child_id in root_node.children.iter().copied() {
@@ -110,6 +118,7 @@ pub(crate) fn build_inline_layout_into(
             nodes,
             child_id,
             &text_transform,
+            terminal_policy,
         );
     }
     if let Some(after_id) = root_node.after() {
@@ -119,6 +128,7 @@ pub(crate) fn build_inline_layout_into(
             nodes,
             after_id,
             &text_transform,
+            terminal_policy,
         );
     }
 
@@ -131,6 +141,7 @@ pub(crate) fn build_inline_layout_into(
         nodes: &crate::NodeTree,
         node_id: NodeId,
         parent_text_transform: &CaseTransform,
+        terminal_policy: Option<crate::TerminalLayoutPolicy>,
     ) {
         let node = &nodes[node_id];
 
@@ -192,6 +203,7 @@ pub(crate) fn build_inline_layout_into(
                                 nodes,
                                 before_id,
                                 &text_transform,
+                                terminal_policy,
                             );
                         }
                         for child_id in node.children.iter().copied() {
@@ -202,6 +214,7 @@ pub(crate) fn build_inline_layout_into(
                                 nodes,
                                 child_id,
                                 &text_transform,
+                                terminal_policy,
                             );
                         }
                         if let Some(after_id) = node.after() {
@@ -211,6 +224,7 @@ pub(crate) fn build_inline_layout_into(
                                 nodes,
                                 after_id,
                                 &text_transform,
+                                terminal_policy,
                             );
                         }
                         builder.pop_style_span();
@@ -251,7 +265,13 @@ pub(crate) fn build_inline_layout_into(
                             // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                             let style = node
                                 .primary_styles()
-                                .map(|s| stylo_to_parley::style(node.id, &s))
+                                .map(|s| {
+                                    stylo_to_parley::style_with_terminal_policy(
+                                        node.id,
+                                        &s,
+                                        terminal_policy,
+                                    )
+                                })
                                 .unwrap_or_else(|| parley::TextStyle {
                                     white_space_collapse: WhiteSpaceCollapse::Collapse,
                                     ..Default::default()
@@ -266,6 +286,7 @@ pub(crate) fn build_inline_layout_into(
                                     nodes,
                                     before_id,
                                     &text_transform,
+                                    terminal_policy,
                                 );
                             }
 
@@ -276,6 +297,7 @@ pub(crate) fn build_inline_layout_into(
                                     nodes,
                                     child_id,
                                     &text_transform,
+                                    terminal_policy,
                                 );
                             }
                             if let Some(after_id) = node.after() {
@@ -285,6 +307,7 @@ pub(crate) fn build_inline_layout_into(
                                     nodes,
                                     after_id,
                                     &text_transform,
+                                    terminal_policy,
                                 );
                             }
 
