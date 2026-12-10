@@ -4,7 +4,12 @@ use blitz_html::HtmlDocument;
 #[cfg(test)]
 use blitz_tui_browser::element_rect;
 use blitz_tui_browser::{
-    SharedDocument, layout_position, load_document,
+    SharedDocument,
+    chrome::{
+        AddressBarAction, BrowserChrome, CHROME_BAR_ROWS, ChromeLayout, ChromeTarget,
+        resolve_address_input,
+    },
+    layout_position, load_document,
     reader::{
         ActiveHtmlStream, BrowserHistory, LinkTarget, NavigationPoll, PageLocation,
         PendingHttpNavigation, document_has_resolved_layout, empty_reader_document, load_location,
@@ -132,9 +137,10 @@ fn main() -> anyhow::Result<()> {
     let target = parse_target()?;
     let (document, history, runtime, status, streaming) =
         if let Some(location) = target {
+            let content_rows = content_rows_for(rows, true);
             if location.resource_root.is_some() {
                 let (opened, effective_location) =
-                    load_location_with_final_url(&location, cols, rows)?;
+                    load_location_with_final_url(&location, cols, content_rows)?;
                 let document = Rc::new(RefCell::new(opened));
                 let runtime = attach_page_runtime(&document, &effective_location);
                 let status = page_label(&document, &effective_location);
@@ -153,7 +159,8 @@ fn main() -> anyhow::Result<()> {
                     },
                 )
             } else {
-                let placeholder = Rc::new(RefCell::new(empty_reader_document(&location, cols, rows)?));
+                let placeholder =
+                    Rc::new(RefCell::new(empty_reader_document(&location, cols, content_rows)?));
                 let mut streaming = StreamingState {
                     inflight: None,
                     active_stream: None,
@@ -213,11 +220,15 @@ fn main() -> anyhow::Result<()> {
         document.borrow_mut().resolve(0.0);
     }
     let runtime_document_id = runtime.as_ref().map(|_| document.borrow().id());
+    let chrome = history
+        .as_ref()
+        .map(|h| BrowserChrome::new(h.current().location.url.as_str()));
     let mut state = BrowserLoopState {
         document,
         history,
         runtime,
         runtime_document_id,
+        chrome,
         status,
         streaming,
         cols: cols.max(1),
@@ -244,7 +255,8 @@ fn main() -> anyhow::Result<()> {
         }
 
         if let Some(inflight) = state.streaming.inflight.take() {
-            match inflight.pending.poll(state.cols, state.rows) {
+            let content_rows = content_rows_for(state.rows, state.chrome.is_some());
+            match inflight.pending.poll(state.cols, content_rows) {
                 Ok(NavigationPoll::Ready {
                     document: next_document,
                     effective_location,
@@ -413,13 +425,14 @@ fn main() -> anyhow::Result<()> {
             if (live_cols, live_rows) != (state.cols, state.rows) {
                 state.cols = live_cols;
                 state.rows = live_rows;
+                let content_rows = content_rows_for(state.rows, state.chrome.is_some());
                 if let Some(stream) = state.streaming.active_stream.as_mut() {
-                    stream.set_terminal_size(state.cols, state.rows);
+                    stream.set_terminal_size(state.cols, content_rows);
                 }
                 resize_for_terminal_mode(
                     &mut state.document.borrow_mut(),
                     state.cols,
-                    state.rows,
+                    content_rows,
                     &mut state.pending_viewport_relayout,
                     state.history.is_some(),
                 );
@@ -428,6 +441,8 @@ fn main() -> anyhow::Result<()> {
         }
 
         if state.dirty || (ready_to_paint && state.rendered_generation != Some(generation)) {
+            sync_chrome_state(&mut state);
+            let content_rows = content_rows_for(state.rows, state.chrome.is_some());
             if ready_to_paint {
                 let page = state.document.borrow();
                 state.scroll_range_cache.refresh(&page);
@@ -440,7 +455,7 @@ fn main() -> anyhow::Result<()> {
                 let mut screen = renderer::render_document_at_scroll_with_cache(
                     &page,
                     state.cols,
-                    state.rows,
+                    content_rows,
                     &state.status,
                     scroll_y,
                     &mut state.render_cache,
@@ -453,6 +468,9 @@ fn main() -> anyhow::Result<()> {
                     );
                 }
                 drop(page);
+                if let Some(chrome) = state.chrome.as_ref() {
+                    screen.prepend_chrome_row(chrome.render_cells(state.cols));
+                }
                 present_screen(
                     &mut stdout,
                     &screen,
@@ -465,7 +483,10 @@ fn main() -> anyhow::Result<()> {
                 state.streaming.page_has_painted = true;
                 state.dirty = false;
             } else {
-                let screen = renderer::render_status_screen(state.cols, state.rows, &state.status);
+                let mut screen = renderer::render_status_screen(state.cols, content_rows, &state.status);
+                if let Some(chrome) = state.chrome.as_ref() {
+                    screen.prepend_chrome_row(chrome.render_cells(state.cols));
+                }
                 present_screen(
                     &mut stdout,
                     &screen,
@@ -531,6 +552,7 @@ struct BrowserLoopState {
     history: Option<BrowserHistory>,
     runtime: Option<PageRuntime>,
     runtime_document_id: Option<usize>,
+    chrome: Option<BrowserChrome>,
     status: String,
     streaming: StreamingState,
     cols: u16,
@@ -660,13 +682,14 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
         Event::Resize(new_cols, new_rows) => {
             state.cols = new_cols.max(1);
             state.rows = new_rows.max(1);
+            let content_rows = content_rows_for(state.rows, state.chrome.is_some());
             if let Some(stream) = state.streaming.active_stream.as_mut() {
-                stream.set_terminal_size(state.cols, state.rows);
+                stream.set_terminal_size(state.cols, content_rows);
             }
             resize_for_terminal_mode(
                 &mut state.document.borrow_mut(),
                 state.cols,
-                state.rows,
+                content_rows,
                 &mut state.pending_viewport_relayout,
                 state.history.is_some(),
             );
@@ -680,8 +703,39 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
             state.dirty = true;
         }
         Event::Key(key) if key.kind != KeyEventKind::Release => {
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('c' | 'C'))
+            {
+                return true;
+            }
+            if state.chrome.as_ref().is_some_and(BrowserChrome::is_editing) {
+                let action = state
+                    .chrome
+                    .as_mut()
+                    .map_or(AddressBarAction::None, |chrome| chrome.handle_key(key));
+                match action {
+                    AddressBarAction::Submit(raw) => match resolve_address_input(&raw) {
+                        Ok(location) => navigate_to_location_progressive(state, location),
+                        Err(err) => {
+                            state.streaming.status_is_transient = false;
+                            state.status = err;
+                        }
+                    },
+                    AddressBarAction::Changed | AddressBarAction::Cancelled => {}
+                    AddressBarAction::None => {}
+                }
+                state.dirty = true;
+                return false;
+            }
+            let content_rows = content_rows_for(state.rows, state.chrome.is_some());
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => return true,
+                KeyCode::Char('l' | 'L') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    sync_chrome_state(state);
+                    if let Some(chrome) = state.chrome.as_mut() {
+                        chrome.focus_address_bar();
+                    }
+                }
                 KeyCode::Tab => {
                     if state.streaming.page_has_painted {
                         state.document.borrow_mut().focus_next_node();
@@ -690,12 +744,12 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
                     }
                 }
                 KeyCode::PageDown => {
-                    let page_delta = -f64::from(state.rows.saturating_sub(2))
+                    let page_delta = -f64::from(content_rows.saturating_sub(2))
                         * f64::from(blitz_tui_browser::LINE_HEIGHT_PX);
                     scroll_or_queue(state, page_delta);
                 }
                 KeyCode::PageUp => {
-                    let page_delta = f64::from(state.rows.saturating_sub(2))
+                    let page_delta = f64::from(content_rows.saturating_sub(2))
                         * f64::from(blitz_tui_browser::LINE_HEIGHT_PX);
                     scroll_or_queue(state, page_delta);
                 }
@@ -717,7 +771,7 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
                         &mut state.streaming,
                         true,
                         state.cols,
-                        state.rows,
+                        content_rows,
                     );
                 }
                 KeyCode::Char('f') if key.modifiers.is_empty() => {
@@ -730,7 +784,7 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
                         &mut state.streaming,
                         false,
                         state.cols,
-                        state.rows,
+                        content_rows,
                     );
                 }
                 KeyCode::Char('r') if key.modifiers.is_empty() => {
@@ -740,7 +794,7 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
                         state.page_scroll_y,
                         &mut state.streaming,
                         state.cols,
-                        state.rows,
+                        content_rows,
                     );
                 }
                 KeyCode::Enter | KeyCode::Char(' ') => {
@@ -761,7 +815,7 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
                         &mut state.streaming,
                         true,
                         state.cols,
-                        state.rows,
+                        content_rows,
                     );
                 }
                 KeyCode::Right if key.modifiers.contains(KeyModifiers::ALT) => {
@@ -774,20 +828,20 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
                         &mut state.streaming,
                         false,
                         state.cols,
-                        state.rows,
+                        content_rows,
                     );
                 }
-                KeyCode::Char('R') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char('r' | 'R') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     state.status = reload_current_progressive(
                         &state.history,
                         &state.document,
                         state.page_scroll_y,
                         &mut state.streaming,
                         state.cols,
-                        state.rows,
+                        content_rows,
                     );
                 }
-                KeyCode::Char('B') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char('b' | 'B') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     state.status = navigate_history_progressive(
                         &mut state.history,
                         &state.document,
@@ -797,10 +851,10 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
                         &mut state.streaming,
                         true,
                         state.cols,
-                        state.rows,
+                        content_rows,
                     );
                 }
-                KeyCode::Char('F') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char('f' | 'F') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     state.status = navigate_history_progressive(
                         &mut state.history,
                         &state.document,
@@ -810,7 +864,7 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
                         &mut state.streaming,
                         false,
                         state.cols,
-                        state.rows,
+                        content_rows,
                     );
                 }
                 _ => {}
@@ -819,12 +873,23 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
         }
         Event::Mouse(mouse)
             if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && state.chrome.is_some()
+                && mouse.row == 0 =>
+        {
+            handle_chrome_click(state, mouse.column);
+            state.dirty = true;
+        }
+        Event::Mouse(mouse)
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
                 && state.last_screen.as_ref().is_some_and(|screen| {
                     screen.scrollbar_geometry().is_some_and(|geometry| {
-                        mouse.column == geometry.column && mouse.row < geometry.track_height
+                        mouse.column == geometry.column && geometry.contains_track_row(mouse.row)
                     })
                 }) =>
         {
+            if let Some(chrome) = state.chrome.as_mut() {
+                chrome.cancel_edit();
+            }
             if let Some(geometry) = state
                 .last_screen
                 .as_ref()
@@ -885,6 +950,9 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
                 .as_ref()
                 .and_then(|screen| screen.link_at(mouse.column, mouse.row))
             {
+                if let Some(chrome) = state.chrome.as_mut() {
+                    chrome.cancel_edit();
+                }
                 activate_link(state, link_id);
             }
             state.dirty = true;
@@ -1926,6 +1994,7 @@ fn activate_link(state: &mut BrowserLoopState, link_id: blitz_dom::NodeId) {
             return;
         }
     }
+    let content_rows = content_rows_for(state.rows, state.chrome.is_some());
     state.status = follow_link_progressive(
         link_id,
         &mut state.history,
@@ -1935,8 +2004,139 @@ fn activate_link(state: &mut BrowserLoopState, link_id: blitz_dom::NodeId) {
         &mut state.render_cache,
         &mut state.streaming,
         state.cols,
-        state.rows,
+        content_rows,
     );
+}
+
+fn content_rows_for(rows: u16, has_chrome: bool) -> u16 {
+    if has_chrome {
+        rows.saturating_sub(CHROME_BAR_ROWS).max(2)
+    } else {
+        rows
+    }
+}
+
+fn sync_chrome_state(state: &mut BrowserLoopState) {
+    let Some(chrome) = state.chrome.as_mut() else {
+        return;
+    };
+    let is_loading = state.streaming.inflight.is_some() || state.streaming.active_stream.is_some();
+    if let Some(history) = state.history.as_ref() {
+        chrome.sync(
+            history.current().location.url.as_str(),
+            history.can_go_back(),
+            history.can_go_forward(),
+            is_loading,
+        );
+    }
+}
+
+fn stop_active_navigation(state: &mut BrowserLoopState) {
+    state.streaming.inflight = None;
+    state.streaming.active_stream = None;
+    state.streaming.status_is_transient = false;
+    state.status = "Stopped".into();
+}
+
+fn navigate_to_location_progressive(state: &mut BrowserLoopState, location: PageLocation) {
+    let content_rows = content_rows_for(state.rows, state.chrome.is_some());
+    if location.resource_root.is_none() {
+        state.streaming.status_is_transient = false;
+        state.status = match state.streaming.start_http_navigation(
+            location.clone(),
+            NavigationKind::FollowLink,
+            None,
+        ) {
+            Ok(()) => loading_status_label(&location),
+            Err(error) => format!("Could not open page: {error}"),
+        };
+        return;
+    }
+    state.streaming.reset_for_synchronous_document();
+    match load_location_with_final_url(&location, state.cols, content_rows) {
+        Ok((opened, effective_location)) => {
+            if let Some(history) = state.history.as_mut() {
+                save_scroll_position(history.current_mut(), &state.document, state.page_scroll_y);
+                history.navigate(effective_location.clone());
+            } else {
+                state.history = Some(BrowserHistory::new(effective_location.clone()));
+            }
+            *state.document.borrow_mut() = opened;
+            state.page_scroll_y = Some(0.0);
+            state.scroll_range_cache = ScrollRangeCache::default();
+            state.render_cache = renderer::RenderCache::default();
+            state.status = page_label(&state.document, &effective_location);
+        }
+        Err(error) => {
+            state.status = format!("Could not open page: {}", error.root_cause());
+        }
+    }
+}
+
+fn handle_chrome_click(state: &mut BrowserLoopState, col: u16) {
+    sync_chrome_state(state);
+    let content_rows = content_rows_for(state.rows, state.chrome.is_some());
+    match ChromeLayout::compute(state.cols).hit_test(col, 0) {
+        Some(ChromeTarget::Back) => {
+            if let Some(chrome) = state.chrome.as_mut() {
+                chrome.cancel_edit();
+            }
+            state.status = navigate_history_progressive(
+                &mut state.history,
+                &state.document,
+                &mut state.page_scroll_y,
+                &mut state.scroll_range_cache,
+                &mut state.render_cache,
+                &mut state.streaming,
+                true,
+                state.cols,
+                content_rows,
+            );
+        }
+        Some(ChromeTarget::Forward) => {
+            if let Some(chrome) = state.chrome.as_mut() {
+                chrome.cancel_edit();
+            }
+            state.status = navigate_history_progressive(
+                &mut state.history,
+                &state.document,
+                &mut state.page_scroll_y,
+                &mut state.scroll_range_cache,
+                &mut state.render_cache,
+                &mut state.streaming,
+                false,
+                state.cols,
+                content_rows,
+            );
+        }
+        Some(ChromeTarget::ReloadOrStop) => {
+            if let Some(chrome) = state.chrome.as_mut() {
+                chrome.cancel_edit();
+            }
+            if state.streaming.inflight.is_some() || state.streaming.active_stream.is_some() {
+                stop_active_navigation(state);
+            } else {
+                state.status = reload_current_progressive(
+                    &state.history,
+                    &state.document,
+                    state.page_scroll_y,
+                    &mut state.streaming,
+                    state.cols,
+                    content_rows,
+                );
+            }
+        }
+        Some(ChromeTarget::AddressBar) => {
+            if let Some(chrome) = state.chrome.as_mut() {
+                chrome.focus_address_bar();
+            }
+        }
+        None => {
+            if let Some(chrome) = state.chrome.as_mut() {
+                chrome.cancel_edit();
+            }
+        }
+    }
 }
 
 fn activate_button(state: &mut BrowserLoopState, button_id: blitz_dom::NodeId) {
@@ -3582,6 +3782,7 @@ mod reader_scroll_tests {
             history: Some(BrowserHistory::new(location)),
             runtime: None,
             runtime_document_id: None,
+            chrome: None,
             status: "Loading...".into(),
             streaming: StreamingState {
                 inflight: None,
@@ -3680,6 +3881,7 @@ mod reader_scroll_tests {
             history: Some(BrowserHistory::new(effective)),
             runtime: None,
             runtime_document_id: None,
+            chrome: None,
             status: "Page 1".into(),
             streaming: StreamingState {
                 inflight: None,
@@ -3741,6 +3943,7 @@ mod reader_scroll_tests {
             history: Some(BrowserHistory::new(placeholder_loc)),
             runtime: None,
             runtime_document_id: None,
+            chrome: None,
             status: "Loading...".into(),
             streaming: StreamingState {
                 inflight: None,
@@ -3765,6 +3968,133 @@ mod reader_scroll_tests {
         };
         sync_page_runtime(&mut placeholder_state);
         assert!(placeholder_state.runtime.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browser_chrome_bar_navigates_reloads_and_supports_ctrl_shortcuts() {
+        let dir = std::env::temp_dir().join(format!(
+            "blitz-chrome-nav-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let page1 = dir.join("one.html");
+        let page2 = dir.join("two.html");
+        std::fs::write(
+            &page1,
+            "<!doctype html><html><head><title>Page One</title></head><body><p>First body</p></body></html>",
+        )
+        .unwrap();
+        std::fs::write(
+            &page2,
+            "<!doctype html><html><head><title>Page Two</title></head><body><p>Second body</p></body></html>",
+        )
+        .unwrap();
+
+        let location = PageLocation::from_path(&page1).unwrap();
+        let (opened, effective) = load_location_with_final_url(&location, 80, 19).unwrap();
+        let mut state = BrowserLoopState {
+            document: Rc::new(RefCell::new(opened)),
+            history: Some(BrowserHistory::new(effective.clone())),
+            runtime: None,
+            runtime_document_id: None,
+            chrome: Some(BrowserChrome::new(effective.url.as_str())),
+            status: "Page One".into(),
+            streaming: StreamingState {
+                inflight: None,
+                active_stream: None,
+                pending_scroll_restore: None,
+                pending_scroll_delta: 0.0,
+                page_has_painted: true,
+                status_is_transient: false,
+            },
+            cols: 80,
+            rows: 20,
+            last_drawn_size: None,
+            dirty: false,
+            rendered_generation: None,
+            last_screen: None,
+            page_scroll_y: Some(0.0),
+            scrollbar_drag: None,
+            pending_viewport_relayout: false,
+            scroll_range_cache: ScrollRangeCache::default(),
+            render_cache: renderer::RenderCache::default(),
+            last_resource_resolve: Instant::now(),
+        };
+
+        // Ctrl-L focuses address bar, Ctrl-U clears, typing page2 path + Enter navigates.
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('l'),
+                KeyModifiers::CONTROL,
+            ))
+        ));
+        assert!(state.chrome.as_ref().unwrap().is_editing());
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('u'),
+                KeyModifiers::CONTROL,
+            ))
+        ));
+        for ch in page2.to_str().unwrap().chars() {
+            assert!(
+                !handle_terminal_event(
+                    &mut state,
+                    Event::Key(crossterm::event::KeyEvent::from(KeyCode::Char(ch)))
+                ),
+                "typing {ch:?} in URL bar must not quit browser"
+            );
+        }
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Key(crossterm::event::KeyEvent::from(KeyCode::Enter))
+        ));
+        assert!(!state.chrome.as_ref().unwrap().is_editing());
+        assert_eq!(state.status, "Page Two");
+
+        // Clicking Back (col 1, row 0) returns to Page One.
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 1,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            })
+        ));
+        assert_eq!(state.status, "Page One");
+
+        // Lowercase Ctrl-F moves forward to Page Two, Ctrl-B back to Page One, Ctrl-R reloads.
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('f'),
+                KeyModifiers::CONTROL,
+            ))
+        ));
+        assert_eq!(state.status, "Page Two");
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('b'),
+                KeyModifiers::CONTROL,
+            ))
+        ));
+        assert_eq!(state.status, "Page One");
+        assert!(!handle_terminal_event(
+            &mut state,
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('r'),
+                KeyModifiers::CONTROL,
+            ))
+        ));
+        assert_eq!(state.status, "Page One");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

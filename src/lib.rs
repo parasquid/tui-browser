@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 use unicode_width::UnicodeWidthStr;
 
+pub mod chrome;
 pub mod reader;
 pub mod renderer;
 pub mod runtime;

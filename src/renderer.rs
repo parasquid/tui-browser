@@ -17,7 +17,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Clone, Debug)]
-struct Cell {
+pub struct Cell {
     symbol: char,
     grapheme_tail: Option<String>,
     foreground: Color,
@@ -27,6 +27,30 @@ struct Cell {
     border_directions: u8,
     continuation: bool,
     link: Option<NodeId>,
+}
+
+impl Cell {
+    pub fn chrome(symbol: char, foreground: Color, background: Color, bold: bool) -> Self {
+        Self {
+            symbol,
+            grapheme_tail: None,
+            foreground,
+            background,
+            bold,
+            italic: false,
+            border_directions: 0,
+            continuation: false,
+            link: None,
+        }
+    }
+
+    pub fn symbol_char(&self) -> char {
+        self.symbol
+    }
+
+    pub fn background_color(&self) -> Color {
+        self.background
+    }
 }
 
 impl Default for Cell {
@@ -118,6 +142,7 @@ pub struct Screen {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScrollbarGeometry {
     pub column: u16,
+    pub track_top: u16,
     pub track_height: u16,
     pub thumb_top: u16,
     pub thumb_height: u16,
@@ -144,12 +169,17 @@ impl ScrollbarGeometry {
             (f64::from(thumb_travel) * (scroll_y / range).clamp(0.0, 1.0)).round() as u16;
         Some(Self {
             column,
+            track_top: 0,
             track_height,
             thumb_top,
             thumb_height,
             range,
             viewport_height,
         })
+    }
+
+    pub fn contains_track_row(self, row: u16) -> bool {
+        row >= self.track_top && row < self.track_top.saturating_add(self.track_height)
     }
 
     pub fn thumb_contains(self, row: u16) -> bool {
@@ -171,7 +201,8 @@ impl ScrollbarGeometry {
         if thumb_travel == 0 {
             return 0.0;
         }
-        let thumb_top = row.saturating_sub(pointer_offset).min(thumb_travel);
+        let local_row = row.saturating_sub(self.track_top);
+        let thumb_top = local_row.saturating_sub(pointer_offset).min(thumb_travel);
         self.range * f64::from(thumb_top) / f64::from(thumb_travel)
     }
 }
@@ -599,6 +630,31 @@ impl Screen {
 
     pub fn scrollbar_geometry(&self) -> Option<ScrollbarGeometry> {
         self.scrollbar
+    }
+
+    /// Prepends a 1-row top browser chrome bar onto this rendered screen, shifting all
+    /// content cells, hit targets, scrollbar track coordinates, and the bottom status bar.
+    pub fn prepend_chrome_row(&mut self, mut chrome_row: Vec<Cell>) {
+        let cols = usize::from(self.cols);
+        if cols == 0 {
+            return;
+        }
+        chrome_row.resize(cols, Cell::default());
+        let mut combined = Vec::with_capacity(cols + self.cells.len());
+        combined.extend(chrome_row);
+        combined.append(&mut self.cells);
+        self.cells = combined;
+        self.rows = self.rows.saturating_add(1);
+        if let Some(button) = self.button.as_mut() {
+            button.y = button.y.saturating_add(1);
+        }
+        self.clip.y = self.clip.y.saturating_add(1);
+        self.overflow_clip.y = self.overflow_clip.y.saturating_add(1);
+        if let Some(scrollbar) = self.scrollbar.as_mut() {
+            scrollbar.track_top = scrollbar.track_top.saturating_add(1);
+            scrollbar.thumb_top = scrollbar.thumb_top.saturating_add(1);
+        }
+        draw_status(self);
     }
 
     pub fn row_text(&self, row: u16) -> String {
@@ -2822,9 +2878,9 @@ fn draw_status(screen: &mut Screen) {
         screen.status.as_str()
     };
     let controls = if screen.cols < 100 {
-        "Tab/Enter · wheel/PgUp/Dn · b/f · r · click · q/Esc"
+        "Ctrl-L · Tab/Enter · b/f · r · q/Esc"
     } else {
-        "Tab focus · Enter open · wheel/PgUp/PgDn · b/f history · r reload · click · q/Esc"
+        "Ctrl-L URL · Tab focus · Enter open · wheel/PgUp/PgDn · b/f history · r reload · q/Esc"
     };
     let status = if action.is_empty() {
         format!("{dimensions} · {controls}")
@@ -2879,6 +2935,22 @@ fn draw_status(screen: &mut Screen) {
         );
         col += width;
     }
+    let bg = Color::Rgb {
+        r: 17,
+        g: 26,
+        b: 43,
+    };
+    let fg = Color::Rgb {
+        r: 144,
+        g: 162,
+        b: 188,
+    };
+    for clear_col in col..usize::from(screen.cols) {
+        let index = usize::from(row) * usize::from(screen.cols) + clear_col;
+        if let Some(cell) = screen.cells.get_mut(index) {
+            *cell = Cell::chrome(' ', fg, bg, false);
+        }
+    }
 }
 
 fn truncate_cells(text: &str, max_width: usize) -> String {
@@ -2909,7 +2981,7 @@ pub fn draw<W: Write>(writer: &mut W, screen: &Screen) -> io::Result<()> {
         queue!(writer, MoveTo(0, row))?;
         let scrollbar_col = screen
             .scrollbar
-            .filter(|geometry| row < geometry.track_height)
+            .filter(|geometry| geometry.contains_track_row(row))
             .map(|geometry| usize::from(geometry.column));
         let mut col = 0usize;
         let mut run = String::new();
@@ -8672,5 +8744,40 @@ mod tests {
                 "left={left_px}px: caption col {cap_col} should align with image left col {hq_left}:\n{frame}"
             );
         }
+    }
+
+    #[test]
+    fn prepend_chrome_row_shifts_links_scrollbar_and_updates_status_dimensions() {
+        let html = r#"<!doctype html><html><body style="margin:0"><a id="lnk" href="next.html">Open</a><div style="height:1200px"></div></body></html>"#;
+        let mut document = HtmlDocument::from_html(
+            html,
+            DocumentConfig {
+                viewport: Some(crate::viewport_for_reader_terminal(80, 19)),
+                ..DocumentConfig::default()
+            },
+        );
+        crate::configure_terminal_text_layout(&mut document);
+        document.resolve(0.0);
+        let link_id = document.query_selector("#lnk").unwrap().unwrap();
+        let mut screen = render_document(&document, 80, 19, "Example");
+        screen.configure_scrollbar(1000.0, 360.0);
+        assert_eq!(screen.link_at(0, 0), Some(link_id));
+        let before_sb = screen.scrollbar_geometry().unwrap();
+        assert_eq!(before_sb.track_top, 0);
+        assert_eq!(before_sb.thumb_top, 0);
+
+        let chrome = crate::chrome::BrowserChrome::new("https://example.test/");
+        screen.prepend_chrome_row(chrome.render_cells(80));
+        assert_eq!(screen.rows, 20);
+        assert!(screen.row_text(0).contains("https://example.test/"));
+        assert_eq!(screen.link_at(0, 0), None);
+        assert_eq!(screen.link_at(0, 1), Some(link_id));
+        let after_sb = screen.scrollbar_geometry().unwrap();
+        assert_eq!(after_sb.track_top, 1);
+        assert_eq!(after_sb.thumb_top, 1);
+        assert!(!after_sb.contains_track_row(0));
+        assert!(after_sb.contains_track_row(1));
+        assert_eq!(after_sb.drag_scroll(1, 0), 0.0);
+        assert!(screen.row_text(19).contains("80×20"));
     }
 }

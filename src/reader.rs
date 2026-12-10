@@ -400,6 +400,14 @@ impl BrowserHistory {
         &mut self.entries[self.current]
     }
 
+    pub fn can_go_back(&self) -> bool {
+        self.current > 0
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        self.current + 1 < self.entries.len()
+    }
+
     pub fn navigate(&mut self, location: PageLocation) {
         if self.current().location.url == location.url {
             return;
