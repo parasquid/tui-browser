@@ -136,11 +136,12 @@ fn main() -> anyhow::Result<()> {
                 let (opened, effective_location) =
                     load_location_with_final_url(&location, cols, rows)?;
                 let document = Rc::new(RefCell::new(opened));
+                let runtime = attach_page_runtime(&document, &effective_location);
                 let status = page_label(&document, &effective_location);
                 (
                     document,
                     Some(BrowserHistory::new(effective_location)),
-                    None,
+                    runtime,
                     status,
                     StreamingState {
                         inflight: None,
@@ -211,10 +212,12 @@ fn main() -> anyhow::Result<()> {
     if streaming.page_has_painted {
         document.borrow_mut().resolve(0.0);
     }
+    let runtime_document_id = runtime.as_ref().map(|_| document.borrow().id());
     let mut state = BrowserLoopState {
         document,
         history,
         runtime,
+        runtime_document_id,
         status,
         streaming,
         cols: cols.max(1),
@@ -233,6 +236,9 @@ fn main() -> anyhow::Result<()> {
     state.page_scroll_y = state.history.as_ref().map(|_| 0.0);
 
     loop {
+        sync_page_runtime(&mut state);
+        poll_page_runtime(&mut state);
+
         if drain_pending_events(&mut state, None)? {
             break;
         }
@@ -265,6 +271,8 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                     state.document = next_document;
+                    state.runtime = None;
+                    state.runtime_document_id = None;
                     state.page_scroll_y = Some(0.0);
                     state.scroll_range_cache = ScrollRangeCache::default();
                     state.render_cache = renderer::RenderCache::default();
@@ -341,6 +349,9 @@ fn main() -> anyhow::Result<()> {
             state.last_resource_resolve = Instant::now();
             state.dirty = true;
         }
+
+        sync_page_runtime(&mut state);
+        poll_page_runtime(&mut state);
 
         if drain_pending_events(&mut state, None)? {
             break;
@@ -467,14 +478,28 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
-        let poll_timeout = if state.streaming.inflight.is_some()
+        let mut poll_timeout = if state.streaming.inflight.is_some()
             || state.streaming.active_stream.is_some()
             || has_pending_critical
+            || state
+                .runtime
+                .as_ref()
+                .is_some_and(PageRuntime::has_pending_scripts)
         {
             Duration::from_millis(10)
         } else {
             Duration::from_millis(80)
         };
+        if let Some(deadline) = state
+            .runtime
+            .as_ref()
+            .and_then(PageRuntime::next_timer_deadline)
+        {
+            let until_timer = deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(5));
+            poll_timeout = poll_timeout.min(until_timer);
+        }
         if !event::poll(poll_timeout)? {
             continue;
         }
@@ -505,6 +530,7 @@ struct BrowserLoopState {
     document: SharedDocument,
     history: Option<BrowserHistory>,
     runtime: Option<PageRuntime>,
+    runtime_document_id: Option<usize>,
     status: String,
     streaming: StreamingState,
     cols: u16,
@@ -720,23 +746,9 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
                 KeyCode::Enter | KeyCode::Char(' ') => {
                     let focused_link = focused_link(&state.document);
                     if let Some((id, _)) = focused_link {
-                        state.status = follow_link_progressive(
-                            id,
-                            &mut state.history,
-                            &state.document,
-                            &mut state.page_scroll_y,
-                            &mut state.scroll_range_cache,
-                            &mut state.render_cache,
-                            &mut state.streaming,
-                            state.cols,
-                            state.rows,
-                        );
-                    } else if focused_button(&state.document) {
-                        state.status = if let Some(runtime) = state.runtime.as_mut() {
-                            run_page_script(runtime, &state.document)
-                        } else {
-                            "Scripts are disabled for saved pages".into()
-                        };
+                        activate_link(state, id);
+                    } else if let Some(button_id) = focused_button_id(&state.document) {
+                        activate_button(state, button_id);
                     }
                 }
                 KeyCode::Left if key.modifiers.contains(KeyModifiers::ALT) => {
@@ -873,17 +885,7 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
                 .as_ref()
                 .and_then(|screen| screen.link_at(mouse.column, mouse.row))
             {
-                state.status = follow_link_progressive(
-                    link_id,
-                    &mut state.history,
-                    &state.document,
-                    &mut state.page_scroll_y,
-                    &mut state.scroll_range_cache,
-                    &mut state.render_cache,
-                    &mut state.streaming,
-                    state.cols,
-                    state.rows,
-                );
+                activate_link(state, link_id);
             }
             state.dirty = true;
         }
@@ -905,11 +907,7 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
             if let Some(button_id) = button_id {
                 state.document.borrow_mut().set_focus_to(button_id);
                 state.document.borrow_mut().resolve(0.0);
-                if let Some(runtime) = state.runtime.as_mut() {
-                    state.status = run_page_script(runtime, &state.document);
-                } else {
-                    state.status = "Scripts are disabled for saved pages".into();
-                }
+                activate_button(state, button_id);
             }
             state.dirty = true;
         }
@@ -1852,10 +1850,127 @@ fn reveal_focused(document: &SharedDocument, page_scroll_y: &mut Option<f64>) {
     }
 }
 
-fn focused_button(document: &SharedDocument) -> bool {
+fn attach_page_runtime(document: &SharedDocument, location: &PageLocation) -> Option<PageRuntime> {
+    let mut runtime =
+        PageRuntime::new_for_page(document.clone(), &location.url, location.resource_root.as_deref())
+            .ok()?;
+    if runtime.take_dom_dirty() {
+        document.borrow_mut().resolve(0.0);
+    }
+    Some(runtime)
+}
+
+fn sync_page_runtime(state: &mut BrowserLoopState) {
+    let Some(location) = state
+        .history
+        .as_ref()
+        .map(|history| history.current().location.clone())
+    else {
+        return;
+    };
+    if state.streaming.inflight.is_some() || state.streaming.active_stream.is_some() {
+        return;
+    }
+    let (current_doc_id, has_root) = {
+        let doc = state.document.borrow();
+        (doc.id(), doc.try_root_element().is_some())
+    };
+    if !has_root || state.runtime_document_id == Some(current_doc_id) {
+        return;
+    }
+    // Always tear down the departing page's V8 isolate before constructing the next one
+    // on the same thread so V8's isolate stack unwinds in strict LIFO order.
+    state.runtime = None;
+    state.runtime_document_id = None;
+    state.runtime = attach_page_runtime(&state.document, &location);
+    state.runtime_document_id = Some(current_doc_id);
+    state.scroll_range_cache.refresh(&state.document.borrow());
+    if state.streaming.status_is_transient {
+        state.status = page_label(&state.document, &location);
+    }
+    state.dirty = true;
+}
+
+fn poll_page_runtime(state: &mut BrowserLoopState) {
+    let Some(runtime) = state.runtime.as_mut() else {
+        return;
+    };
+    if runtime.poll() {
+        resolve_after_resource_change(
+            &mut state.document.borrow_mut(),
+            &mut state.pending_viewport_relayout,
+        );
+        if let Some(history) = state.history.as_ref() {
+            state.status = page_label(&state.document, &history.current().location);
+        }
+        state.dirty = true;
+    }
+}
+
+fn activate_link(state: &mut BrowserLoopState, link_id: blitz_dom::NodeId) {
+    if state.history.is_some()
+        && let Some(runtime) = state.runtime.as_mut()
+    {
+        let canceled = runtime.dispatch_click_isolated(link_id);
+        if runtime.take_dom_dirty() {
+            resolve_after_resource_change(
+                &mut state.document.borrow_mut(),
+                &mut state.pending_viewport_relayout,
+            );
+            state.dirty = true;
+        }
+        if canceled {
+            if let Some(history) = state.history.as_ref() {
+                state.status = page_label(&state.document, &history.current().location);
+            }
+            return;
+        }
+    }
+    state.status = follow_link_progressive(
+        link_id,
+        &mut state.history,
+        &state.document,
+        &mut state.page_scroll_y,
+        &mut state.scroll_range_cache,
+        &mut state.render_cache,
+        &mut state.streaming,
+        state.cols,
+        state.rows,
+    );
+}
+
+fn activate_button(state: &mut BrowserLoopState, button_id: blitz_dom::NodeId) {
+    if state.history.is_none() {
+        state.status = if let Some(runtime) = state.runtime.as_mut() {
+            run_page_script(runtime, &state.document)
+        } else {
+            "Scripts are disabled".into()
+        };
+        return;
+    }
+    if let Some(runtime) = state.runtime.as_mut() {
+        let _ = runtime.dispatch_click_isolated(button_id);
+        if runtime.take_dom_dirty() {
+            resolve_after_resource_change(
+                &mut state.document.borrow_mut(),
+                &mut state.pending_viewport_relayout,
+            );
+            if let Some(history) = state.history.as_ref() {
+                state.status = page_label(&state.document, &history.current().location);
+            }
+            state.dirty = true;
+        }
+    }
+}
+
+fn focused_button_id(document: &SharedDocument) -> Option<blitz_dom::NodeId> {
     let document = document.borrow();
-    let button = blitz_tui_browser::first_button_id(&document);
-    button.is_some() && button == document.get_focussed_node_id()
+    let focused = document.get_focussed_node_id()?;
+    let node = document.get_node(focused)?;
+    let is_button = node
+        .element_data()
+        .is_some_and(|el| el.name.local == local_name!("button"));
+    is_button.then_some(focused)
 }
 
 fn run_page_script(runtime: &mut PageRuntime, document: &SharedDocument) -> String {
@@ -3466,6 +3581,7 @@ mod reader_scroll_tests {
             document: Rc::new(RefCell::new(doc)),
             history: Some(BrowserHistory::new(location)),
             runtime: None,
+            runtime_document_id: None,
             status: "Loading...".into(),
             streaming: StreamingState {
                 inflight: None,
@@ -3518,5 +3634,138 @@ mod reader_scroll_tests {
             "queued early scroll inputs must apply once layout is resolved: {:?}",
             state.page_scroll_y
         );
+    }
+
+    #[test]
+    fn reader_page_runtime_executes_scripts_handles_prevent_default_and_resets_on_navigation() {
+        let dir = std::env::temp_dir().join(format!(
+            "blitz-main-js-nav-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let page1 = dir.join("page1.html");
+        let page2 = dir.join("page2.html");
+        std::fs::write(
+            &page1,
+            r#"<!doctype html><html><head><title>Page 1</title><script>
+                document.addEventListener("DOMContentLoaded", () => {
+                    document.getElementById("msg").textContent = "Booted 1";
+                    document.getElementById("stay").addEventListener("click", (e) => {
+                        e.preventDefault();
+                        document.getElementById("msg").textContent = "Stayed on 1";
+                    });
+                });
+            </script></head><body>
+                <p id="msg">Initial</p>
+                <a id="stay" href="page2.html">Stay</a>
+                <a id="go" href="page2.html">Go</a>
+            </body></html>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &page2,
+            r#"<!doctype html><html><head><title>Page 2</title><script>
+                document.getElementById("msg2").textContent = "Booted 2";
+            </script></head><body><p id="msg2">Initial 2</p></body></html>"#,
+        )
+        .unwrap();
+
+        let location = PageLocation::from_path(&page1).unwrap();
+        let (opened, effective) = load_location_with_final_url(&location, 80, 20).unwrap();
+        let mut state = BrowserLoopState {
+            document: Rc::new(RefCell::new(opened)),
+            history: Some(BrowserHistory::new(effective)),
+            runtime: None,
+            runtime_document_id: None,
+            status: "Page 1".into(),
+            streaming: StreamingState {
+                inflight: None,
+                active_stream: None,
+                pending_scroll_restore: None,
+                pending_scroll_delta: 0.0,
+                page_has_painted: true,
+                status_is_transient: false,
+            },
+            cols: 80,
+            rows: 20,
+            last_drawn_size: None,
+            dirty: false,
+            rendered_generation: None,
+            last_screen: None,
+            page_scroll_y: Some(0.0),
+            scrollbar_drag: None,
+            pending_viewport_relayout: false,
+            scroll_range_cache: ScrollRangeCache::default(),
+            render_cache: renderer::RenderCache::default(),
+            last_resource_resolve: Instant::now(),
+        };
+
+        sync_page_runtime(&mut state);
+        let msg_text = |state: &BrowserLoopState| {
+            let doc = state.document.borrow();
+            doc.get_element_by_id("msg")
+                .and_then(|id| doc.get_node(id))
+                .map(|n| n.text_content())
+                .unwrap_or_default()
+        };
+        assert_eq!(msg_text(&state), "Booted 1");
+
+        // Clicking #stay calls preventDefault(), updates DOM, and remains on page 1.
+        let stay_id = state.document.borrow().get_element_by_id("stay").unwrap();
+        activate_link(&mut state, stay_id);
+        assert_eq!(msg_text(&state), "Stayed on 1");
+        assert!(state.history.as_ref().unwrap().current().location.url.as_str().ends_with("page1.html"));
+
+        // Clicking #go navigates to page 2 and replaces the runtime cleanly.
+        let go_id = state.document.borrow().get_element_by_id("go").unwrap();
+        activate_link(&mut state, go_id);
+        sync_page_runtime(&mut state);
+        let msg2 = {
+            let doc = state.document.borrow();
+            doc.get_node(doc.get_element_by_id("msg2").unwrap())
+                .unwrap()
+                .text_content()
+        };
+        assert_eq!(msg2, "Booted 2");
+        // Verify empty placeholder documents (before HTTP headers arrive) do not panic.
+        let placeholder_loc = PageLocation::from_url(
+            blitz_traits::net::Url::parse("https://example.test/").unwrap(),
+        )
+        .unwrap();
+        let placeholder_doc = empty_reader_document(&placeholder_loc, 80, 20).unwrap();
+        let mut placeholder_state = BrowserLoopState {
+            document: Rc::new(RefCell::new(placeholder_doc)),
+            history: Some(BrowserHistory::new(placeholder_loc)),
+            runtime: None,
+            runtime_document_id: None,
+            status: "Loading...".into(),
+            streaming: StreamingState {
+                inflight: None,
+                active_stream: None,
+                pending_scroll_restore: None,
+                pending_scroll_delta: 0.0,
+                page_has_painted: false,
+                status_is_transient: true,
+            },
+            cols: 80,
+            rows: 20,
+            last_drawn_size: None,
+            dirty: false,
+            rendered_generation: None,
+            last_screen: None,
+            page_scroll_y: Some(0.0),
+            scrollbar_drag: None,
+            pending_viewport_relayout: false,
+            scroll_range_cache: ScrollRangeCache::default(),
+            render_cache: renderer::RenderCache::default(),
+            last_resource_resolve: Instant::now(),
+        };
+        sync_page_runtime(&mut placeholder_state);
+        assert!(placeholder_state.runtime.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

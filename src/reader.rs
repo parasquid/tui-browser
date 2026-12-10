@@ -651,7 +651,7 @@ impl IncrementalHtmlParser {
             tokenizer: TokenizerOpts::default(),
             tree_builder: TreeBuilderOpts {
                 exact_errors: false,
-                scripting_enabled: false,
+                scripting_enabled: true,
                 iframe_srcdoc: false,
                 drop_doctype: true,
                 quirks_mode: QuirksMode::NoQuirks,
@@ -1019,6 +1019,59 @@ pub fn load_location_with_final_url(
     let mut final_location = location.clone();
     final_location.url = html.1;
     Ok((document, final_location))
+}
+
+pub fn load_local_script(url: &Url, root: &Path) -> Result<String, String> {
+    let path = local_resource_path(url, root, false)?;
+    fs::read_to_string(&path).map_err(|error| format!("read script {}: {error}", path.display()))
+}
+
+pub fn fetch_http_script_async(
+    url: Url,
+    on_done: impl FnOnce(Result<String, String>) + Send + 'static,
+) {
+    const MAX_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
+    const SCRIPT_TIMEOUT: Duration = Duration::from_secs(5);
+
+    if let Err(error) = ensure_http_scheme(&url) {
+        on_done(Err(error.to_string()));
+        return;
+    }
+    let Ok(runtime) = shared_http_runtime() else {
+        on_done(Err("HTTP runtime unavailable".into()));
+        return;
+    };
+    let Ok(client) = shared_http_client() else {
+        on_done(Err("HTTP client unavailable".into()));
+        return;
+    };
+    runtime.spawn(async move {
+        let result = tokio::time::timeout(SCRIPT_TIMEOUT, async {
+            let mut response = client
+                .get(url.clone())
+                .send()
+                .await
+                .map_err(|err| format!("fetch script: {err}"))?;
+            if !response.status().is_success() {
+                return Err(format!("HTTP {}", response.status().as_u16()));
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|err| format!("read script body: {err}"))?
+            {
+                if body.len().saturating_add(chunk.len()) > MAX_SCRIPT_BYTES {
+                    return Err("script exceeds 2 MiB size limit".into());
+                }
+                body.extend_from_slice(&chunk);
+            }
+            String::from_utf8(body).map_err(|err| format!("invalid UTF-8 script: {err}"))
+        })
+        .await
+        .unwrap_or_else(|_| Err("script fetch timed out".into()));
+        on_done(result);
+    });
 }
 
 struct LocalSnapshotProvider {
