@@ -948,6 +948,9 @@ impl LayoutPassState<'_> {
 
                 // TODO: deduplicate with single-line text input
                 if *element_data.name.local == *"textarea" {
+                    let wrap_off = element_data
+                        .attr(local_name!("wrap"))
+                        .is_some_and(|value| value.eq_ignore_ascii_case("off"));
                     let rows = element_data
                         .attr(local_name!("rows"))
                         .and_then(|val| val.parse::<f32>().ok())
@@ -996,7 +999,9 @@ impl LayoutPassState<'_> {
                             .downcast_element_mut()
                             .and_then(|el| el.text_input_data_mut())
                         {
-                            input.editor.set_width(Some(content_width * scale));
+                            input
+                                .editor
+                                .set_width((!wrap_off).then_some(content_width * scale));
                             input.editor.refresh_layout(
                                 &mut doc.font_ctx.lock().unwrap(),
                                 &mut doc.layout_ctx,

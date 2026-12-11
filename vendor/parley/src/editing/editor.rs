@@ -3,7 +3,7 @@
 
 //! A simple plain text editor and related types.
 
-use alloc::{borrow::ToOwned, string::String, vec::Vec};
+use alloc::{borrow::ToOwned, string::String, sync::Arc, vec::Vec};
 use core::{
     cmp::PartialEq,
     default::Default,
@@ -40,6 +40,15 @@ impl Generation {
 /// area needs to be efficiently excluded from its return value.
 #[derive(Debug, Clone, Copy)]
 pub struct SplitString<'source>([&'source str; 2]);
+
+#[derive(Clone)]
+struct GraphemeAdvanceOverride(Arc<dyn Fn(&str) -> f32 + Send + Sync>);
+
+impl Debug for GraphemeAdvanceOverride {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("GraphemeAdvanceOverride(..)")
+    }
+}
 
 impl<'source> SplitString<'source> {
     /// Get the characters of this string.
@@ -98,6 +107,7 @@ where
     /// Whether the cursor should be shown. The IME can request to hide the cursor.
     show_cursor: bool,
     width: Option<f32>,
+    grapheme_advance_override: Option<GraphemeAdvanceOverride>,
     font_size: f32,
     scale: f32,
     quantize: bool,
@@ -129,6 +139,7 @@ where
             compose: None,
             show_cursor: true,
             width: None,
+            grapheme_advance_override: None,
             font_size,
             scale: 1.0,
             quantize: true,
@@ -949,6 +960,19 @@ where
         self.layout_dirty = true;
     }
 
+    /// Set an optional alternate layout advance for each grapheme.
+    ///
+    /// The callback is applied after shaping and before line breaking. Its values are in
+    /// unscaled layout pixels and are multiplied by the editor scale. Glyph shaping and vertical
+    /// font metrics are unchanged.
+    pub fn set_grapheme_advance_override(
+        &mut self,
+        provider: Option<Arc<dyn Fn(&str) -> f32 + Send + Sync>>,
+    ) {
+        self.grapheme_advance_override = provider.map(GraphemeAdvanceOverride);
+        self.layout_dirty = true;
+    }
+
     /// Set the alignment of the layout.
     pub fn set_alignment(&mut self, alignment: Alignment) {
         self.alignment = alignment;
@@ -1175,6 +1199,13 @@ where
         let mut builder =
             layout_cx.ranged_builder(font_cx, &self.buffer, self.scale, self.quantize);
         builder.set_base_direction(self.base_direction);
+        if let Some(provider) = &self.grapheme_advance_override {
+            let provider = provider.0.clone();
+            let scale = self.scale;
+            builder.set_grapheme_advance_override(Some(Arc::new(move |grapheme| {
+                provider(grapheme) * scale
+            })));
+        }
         for prop in self.default_style.inner().values() {
             builder.push_default(prop.to_owned());
         }

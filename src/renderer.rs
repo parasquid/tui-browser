@@ -70,6 +70,7 @@ pub struct Cell {
     control: Option<NodeId>,
     image: bool,
     text_meta: Option<TextCellMeta>,
+    textarea_byte_offset: Option<usize>,
 }
 
 impl Cell {
@@ -87,6 +88,7 @@ impl Cell {
             control: None,
             image: false,
             text_meta: None,
+            textarea_byte_offset: None,
         }
     }
 
@@ -96,6 +98,10 @@ impl Cell {
 
     pub fn background_color(&self) -> Color {
         self.background
+    }
+
+    pub fn textarea_byte_offset(&self) -> Option<usize> {
+        self.textarea_byte_offset
     }
 }
 
@@ -122,6 +128,7 @@ impl Default for Cell {
             control: None,
             image: false,
             text_meta: None,
+            textarea_byte_offset: None,
         }
     }
 }
@@ -1355,6 +1362,12 @@ impl Screen {
         self.cells
             .get(usize::from(row) * usize::from(self.cols) + usize::from(col))
             .and_then(|cell| cell.control)
+    }
+
+    pub fn textarea_byte_offset_at(&self, control: NodeId, col: u16, row: u16) -> Option<usize> {
+        self.cell(col, row)
+            .filter(|cell| cell.control == Some(control))
+            .and_then(Cell::textarea_byte_offset)
     }
 
     pub fn select_popup_option_at(&self, col: u16, row: u16) -> Option<(NodeId, usize)> {
@@ -4474,6 +4487,37 @@ fn draw_single_line_form_text(
     caret_byte_in_line: Option<usize>,
     control: Option<NodeId>,
 ) {
+    draw_single_line_form_text_with_offsets(
+        screen,
+        col,
+        row,
+        width,
+        text,
+        fg,
+        bg,
+        bold,
+        caret_byte_in_line,
+        control,
+        None,
+        true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_single_line_form_text_with_offsets(
+    screen: &mut Screen,
+    col: u16,
+    row: u16,
+    width: u16,
+    text: &str,
+    fg: Color,
+    bg: Color,
+    bold: bool,
+    caret_byte_in_line: Option<usize>,
+    control: Option<NodeId>,
+    source_byte_start: Option<usize>,
+    horizontal_scroll: bool,
+) {
     let max_cols = usize::from(width);
     if max_cols == 0 {
         return;
@@ -4502,22 +4546,27 @@ fn draw_single_line_form_text(
         caret_display_col = total_w;
     }
 
-    let scroll_cols = if caret_byte_in_line.is_some() && caret_display_col >= max_cols {
+    let scroll_cols = if horizontal_scroll
+        && caret_byte_in_line.is_some()
+        && caret_display_col >= max_cols
+    {
         caret_display_col + 1 - max_cols
     } else {
         0
     };
+    let line_end_byte = source_byte_start.map(|start| start + text.len());
 
     for offset in 0..width {
         let x = col.saturating_add(offset);
         write_text_cell(screen, x, row, ' ', fg, Some(bg));
         if let Some(cell) = get_cell_mut(screen, x, row) {
             cell.control = control;
+            cell.textarea_byte_offset = line_end_byte;
         }
     }
 
     let mut running_col = 0usize;
-    for (_, g, w) in glyphs {
+    for (byte_offset, g, w) in glyphs {
         if w == 0 {
             continue;
         }
@@ -4532,8 +4581,15 @@ fn draw_single_line_form_text(
         }
         let x = col.saturating_add(local_col as u16);
         write_grapheme_cell(screen, x, row, g, fg, Some(bg), bold, false, None, None);
-        if let Some(cell) = get_cell_mut(screen, x, row) {
-            cell.control = control;
+        for wide_offset in 0..w {
+            if let Some(cell) = get_cell_mut(screen, x.saturating_add(wide_offset as u16), row) {
+                cell.control = control;
+                cell.textarea_byte_offset = source_byte_start.map(|start| {
+                    start
+                        + byte_offset
+                        + usize::from(wide_offset.saturating_mul(2) >= w) * g.len()
+                });
+            }
         }
         running_col = end_col;
     }
@@ -4554,6 +4610,10 @@ fn draw_single_line_form_text(
                 g: 255,
                 b: 255,
             };
+            if let Some(source_byte_start) = source_byte_start {
+                cell.textarea_byte_offset =
+                    Some(source_byte_start + caret_byte_in_line.unwrap_or_default());
+            }
         }
     }
 }
@@ -4713,46 +4773,79 @@ fn draw_form_control_contents(
                     );
                     return;
                 }
-                let lines: Vec<&str> = raw.split('\n').collect();
-                let mut line_starts = Vec::with_capacity(lines.len());
-                let mut pos = 0usize;
-                for line in &lines {
-                    line_starts.push((pos, pos + line.len(), *line));
-                    pos += line.len() + 1;
-                }
-                let caret_line_idx = caret_byte
-                    .and_then(|b| {
-                        line_starts
-                            .iter()
-                            .position(|(start, end, _)| b >= *start && b <= *end)
-                    })
-                    .unwrap_or(0);
-                let visible_rows = usize::from(inner.height);
-                let scroll_line = if caret_byte.is_some() && caret_line_idx >= visible_rows {
-                    caret_line_idx + 1 - visible_rows
-                } else {
-                    0
+                let Some(text_input) = document
+                    .get_node(node_id)
+                    .and_then(|node| node.element_data())
+                    .and_then(|element| element.text_input_data())
+                else {
+                    return;
                 };
-                for row_off in 0..visible_rows {
-                    let line_idx = scroll_line + row_off;
-                    let screen_row = inner.y.saturating_add(row_off as u16);
-                    if let Some((start, _, line_str)) = line_starts.get(line_idx) {
-                        let line_caret = caret_byte
-                            .filter(|_| line_idx == caret_line_idx)
-                            .map(|b| b.saturating_sub(*start));
-                        draw_single_line_form_text(
-                            screen,
-                            inner.x,
-                            screen_row,
-                            inner.width,
-                            line_str,
-                            text_fg,
-                            base_bg,
-                            false,
-                            line_caret,
-                            Some(node_id),
-                        );
+                let Some(layout) = text_input.editor.try_layout() else {
+                    return;
+                };
+                let scale = layout.scale().max(0.001);
+                let vertical_scroll = text_input.scroll_offset * scale;
+                let lines = layout
+                    .lines()
+                    .map(|line| {
+                        let metrics = line.metrics();
+                        (line.text_range(), metrics.block_min_coord, metrics.line_height)
+                    })
+                    .collect::<Vec<_>>();
+                let caret_line_range = caret_byte.and_then(|byte| {
+                    layout
+                        .primary_caret(byte)
+                        .map(|(line, _)| line.text_range())
+                });
+                let wrap_off = document
+                    .get_node(node_id)
+                    .and_then(|node| node.attr(blitz_dom::local_name!("wrap")))
+                    .is_some_and(|value| value.eq_ignore_ascii_case("off"));
+
+                for row in inner.y..inner.y.saturating_add(inner.height) {
+                    for col in inner.x..inner.x.saturating_add(inner.width) {
+                        if let Some(cell) = get_cell_mut(screen, col, row) {
+                            cell.textarea_byte_offset = Some(raw.len());
+                        }
                     }
+                }
+
+                for (range, block_min, line_height) in lines {
+                    let line_height = line_height.max(1.0);
+                    let row_offset = ((block_min - vertical_scroll) / line_height).floor() as isize;
+                    if row_offset < 0 || row_offset >= inner.height as isize {
+                        continue;
+                    }
+                    let screen_row = inner.y.saturating_add(row_offset as u16);
+                    let mut paint_end = range.end;
+                    while paint_end > range.start
+                        && raw.as_bytes().get(paint_end - 1).is_some_and(|byte| {
+                            matches!(byte, b'\r' | b'\n')
+                        })
+                    {
+                        paint_end -= 1;
+                    }
+                    let paint_range = range.start..paint_end;
+                    let Some(line_text) = raw.get(paint_range.clone()) else {
+                        continue;
+                    };
+                    let line_caret = caret_byte
+                        .filter(|_| caret_line_range.as_ref() == Some(&range))
+                        .map(|byte| byte.saturating_sub(range.start).min(line_text.len()));
+                    draw_single_line_form_text_with_offsets(
+                        screen,
+                        inner.x,
+                        screen_row,
+                        inner.width,
+                        line_text,
+                        text_fg,
+                        base_bg,
+                        false,
+                        line_caret,
+                        Some(node_id),
+                        Some(paint_range.start),
+                        wrap_off,
+                    );
                 }
             }
         }
@@ -5741,6 +5834,7 @@ fn write_screen_cell(
         cell.link = link;
         cell.image = false;
         cell.text_meta = text_meta;
+        cell.textarea_byte_offset = None;
     }
 
     for offset in 1..width {
@@ -5770,6 +5864,7 @@ fn write_screen_cell(
             cell.link = link;
             cell.image = false;
             cell.text_meta = text_meta;
+            cell.textarea_byte_offset = None;
         }
     }
 }
@@ -5848,6 +5943,7 @@ fn clear_text_cluster_at(screen: &mut Screen, col: u16, row: u16) {
         cell.link = None;
         cell.image = false;
         cell.text_meta = None;
+        cell.textarea_byte_offset = None;
         cell.bold = false;
         cell.italic = false;
     }
@@ -11294,6 +11390,294 @@ line2</textarea>
             screen.select_popup_option_at(japan_popup_pos.0, japan_popup_pos.1 + 1),
             Some((sel, 2))
         );
+    }
+
+    #[test]
+    fn textarea_soft_wrap_keeps_ascii_and_wide_continuations_visible_at_the_caret() {
+        let mut doc = resolve_form_html(
+            r#"<!doctype html><html><head><style>
+                html,body{margin:0;font:16px/20px monospace}
+                textarea{box-sizing:border-box;width:128px;height:240px;padding:0;border:1px solid #888;font:inherit}
+            </style></head><body>
+                <textarea id="soft">alpha beta gamma delta epsilon
+Wide: 界界界界界界界界界界界界</textarea>
+                <textarea id="off" wrap="off">abcdefghijklmnopqrstuv
+wide 界界界界界界</textarea>
+            </body></html>"#,
+            100,
+            32,
+        );
+        let ta = doc.query_selector("#soft").unwrap().unwrap();
+        let raw = crate::forms::text_control_value(&doc, ta);
+        let off = doc.query_selector("#off").unwrap().unwrap();
+        let soft_line_count = doc
+            .get_node(ta)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .text_input_data()
+            .unwrap()
+            .editor
+            .try_layout()
+            .unwrap()
+            .lines()
+            .count();
+        let off_lines_actual = doc
+            .get_node(off)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .text_input_data()
+            .unwrap()
+            .editor
+            .try_layout()
+            .unwrap()
+            .lines()
+            .count();
+        assert!(soft_line_count > 2, "soft wrapping should create visual continuation rows");
+        assert_eq!(off_lines_actual, 2, "wrap=off should preserve explicit lines without editor soft wraps");
+        let off_raw = crate::forms::text_control_value(&doc, off);
+        doc.set_focus_to(off);
+        crate::forms::set_text_cursor_byte_index(&mut doc, off, 0);
+        let down = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Down,
+            crossterm::event::KeyModifiers::NONE,
+        );
+        assert_eq!(
+            crate::forms::apply_text_key(&mut doc, off, down, true, false),
+            crate::forms::TextEditOutcome::Unchanged
+        );
+        assert_eq!(
+            crate::forms::text_cursor_byte_index(&doc, off),
+            off_raw.find("wide").unwrap(),
+            "wrap=off vertical navigation follows explicit lines rather than visual wrapping"
+        );
+        let mut cache = RenderCache::default();
+        let screen = render_document_at_scroll_with_forms(
+            &doc,
+            100,
+            32,
+            "textarea-soft-wrap",
+            0.0,
+            &mut cache,
+            crate::forms::FormRenderOverlay {
+                focused_text: Some((ta, raw.len(), false)),
+                open_select: None,
+            },
+        );
+        let frame = visible_frame(&screen);
+        let lines: Vec<_> = frame.lines().collect();
+        let alpha_row = lines.iter().position(|line| line.contains("alpha"));
+        let gamma_row = lines.iter().position(|line| line.contains("gamma"));
+        let epsilon_row = lines.iter().position(|line| line.contains("epsilon"));
+        let wide_row = lines.iter().position(|line| line.contains("Wide:"));
+
+        assert!(
+            alpha_row.is_some() && gamma_row.is_some() && epsilon_row.is_some() && wide_row.is_some(),
+            "soft wrapping should keep the complete ASCII and CJK line starts visible with the caret at the end:\n{frame}"
+        );
+        assert!(
+            alpha_row < gamma_row && gamma_row < epsilon_row && epsilon_row < wide_row,
+            "soft wrapped visual rows should follow the source order:\n{frame}"
+        );
+        let gamma_pos = find_display_pos(&screen, 32, "gamma", false);
+        assert_eq!(
+            screen.textarea_byte_offset_at(ta, gamma_pos.0, gamma_pos.1),
+            raw.find("gamma"),
+            "clicking a soft-wrapped continuation must map to its source bytes"
+        );
+        let wide_label = find_display_pos(&screen, 32, "Wide:", false);
+        let wide_pos = (wide_label.0 + UnicodeWidthStr::width("Wide: ") as u16, wide_label.1);
+        let wide_byte = raw.find("界").unwrap();
+        assert_eq!(screen.textarea_byte_offset_at(ta, wide_pos.0, wide_pos.1), Some(wide_byte));
+        assert_eq!(
+            screen.textarea_byte_offset_at(ta, wide_pos.0 + 1, wide_pos.1),
+            Some(wide_byte + "界".len()),
+            "the second terminal cell of a wide grapheme maps after it"
+        );
+        assert_eq!(crate::forms::text_control_value(&doc, ta), raw, "painting must not insert visual wraps into the textarea value");
+        let off_raw = crate::forms::text_control_value(&doc, off);
+        assert_eq!(off_raw, "abcdefghijklmnopqrstuv\nwide 界界界界界界");
+        let off_scroll_caret = off_raw.find('\n').unwrap();
+        let off_screen = render_document_at_scroll_with_forms(
+            &doc,
+            100,
+            32,
+            "textarea-wrap-off-horizontal-scroll",
+            0.0,
+            &mut cache,
+            crate::forms::FormRenderOverlay {
+                focused_text: Some((off, off_scroll_caret, false)),
+                open_select: None,
+            },
+        );
+        let off_tail = find_display_pos(&off_screen, 32, "jklmnopqrstuv", false);
+        assert_eq!(
+            off_screen.textarea_byte_offset_at(off, off_tail.0, off_tail.1),
+            Some(9),
+            "horizontal scrolling in wrap=off keeps click offsets aligned with visible bytes"
+        );
+    }
+
+    #[test]
+    fn textarea_caret_at_exact_terminal_width_does_not_scroll_away_first_character() {
+        let doc = resolve_form_html(
+            r#"<!doctype html><html><head><style>
+                html,body{margin:0;font:16px/20px monospace}
+                textarea{box-sizing:border-box;width:128px;height:60px;padding:0;border:1px solid #888;font:inherit}
+            </style></head><body><textarea id="exact">abcdefghijklmn</textarea></body></html>"#,
+            40,
+            8,
+        );
+        let ta = doc.query_selector("#exact").unwrap().unwrap();
+        let raw = crate::forms::text_control_value(&doc, ta);
+        let mut cache = RenderCache::default();
+        let screen = render_document_at_scroll_with_forms(
+            &doc,
+            40,
+            8,
+            "textarea-exact-width",
+            0.0,
+            &mut cache,
+            crate::forms::FormRenderOverlay {
+                focused_text: Some((ta, raw.len(), false)),
+                open_select: None,
+            },
+        );
+        let frame = visible_frame(&screen);
+        assert!(
+            frame.contains("│abcdefghijklmn│"),
+            "a caret exactly after a full-width wrapped line should retain all source glyphs:\n{frame}"
+        );
+        assert_eq!(crate::forms::text_control_value(&doc, ta), raw);
+    }
+
+    #[test]
+    fn textarea_explicit_line_breaks_do_not_reach_terminal_cells_or_ansi() {
+        let mut doc = resolve_form_html(
+            r#"<!doctype html><html><head><style>
+                html,body{margin:0;font:16px/20px monospace}
+                textarea{box-sizing:border-box;width:128px;height:120px;padding:0;border:1px solid #888;font:inherit}
+            </style></head><body><textarea id="lines">initial</textarea></body></html>"#,
+            40,
+            12,
+        );
+        let ta = doc.query_selector("#lines").unwrap().unwrap();
+        let raw = "first\n\nwide 界e\u{301}界\r\nlast";
+        crate::forms::set_text_control_value(&mut doc, ta, raw);
+        doc.resolve(0.0);
+        let mut cache = RenderCache::default();
+        let screen = render_document_at_scroll_with_forms(
+            &doc,
+            40,
+            12,
+            "textarea-explicit-breaks",
+            0.0,
+            &mut cache,
+            crate::forms::FormRenderOverlay {
+                focused_text: Some((ta, raw.len(), false)),
+                open_select: None,
+            },
+        );
+        let frame = visible_frame(&screen);
+        let first = find_display_pos(&screen, 12, "first", false);
+        let wide = find_display_pos(&screen, 12, "wide", false);
+        let last = find_display_pos(&screen, 12, "last", false);
+        assert_eq!(wide.1, first.1 + 2, "the explicit empty line should remain visible:\n{frame}");
+        assert_eq!(last.1, wide.1 + 1, "CRLF should create one explicit line break:\n{frame}");
+        assert_eq!(
+            screen.textarea_byte_offset_at(ta, first.0, first.1 + 1),
+            Some(raw.find("\n\n").unwrap() + 1),
+            "a blank explicit line maps to its delimiter without adding a visual byte"
+        );
+        assert_eq!(
+            screen.textarea_byte_offset_at(ta, wide.0 + 13, wide.1),
+            Some(raw.find("\r\n").unwrap()),
+            "blank tail cells map to the byte before the CRLF delimiter"
+        );
+        assert_eq!(
+            screen.textarea_byte_offset_at(ta, last.0, last.1),
+            raw.find("last"),
+            "the next line keeps its raw byte offset after CRLF"
+        );
+        let combining = find_display_pos(&screen, 12, "e\u{301}", false);
+        assert_eq!(
+            screen.textarea_byte_offset_at(ta, combining.0, combining.1),
+            raw.find("e\u{301}"),
+            "combining marks stay attached to their grapheme's byte offset"
+        );
+        assert!(
+            screen
+                .cells
+                .iter()
+                .filter(|cell| cell.control == Some(ta))
+                .all(|cell| !cell.symbol.is_control()
+                    && cell.grapheme_tail.as_deref().is_none_or(|tail| !tail.chars().any(char::is_control))),
+            "textarea line delimiters must not be stored as printable cells:\n{frame}"
+        );
+        let mut ansi = Vec::new();
+        draw(&mut ansi, &screen).unwrap();
+        assert!(!ansi.contains(&b'\n') && !ansi.contains(&b'\r'), "raw line breaks must not enter ANSI Print runs");
+        assert_eq!(crate::forms::text_control_value(&doc, ta), raw, "visual wrapping must preserve explicit source breaks");
+    }
+
+    #[test]
+    fn textarea_explicit_newline_keeps_all_borders_and_printable_ansi() {
+        let mut doc = resolve_form_html(
+            r#"<!doctype html><html><head><style>
+                html,body{margin:0;font:16px/20px monospace}
+                textarea{box-sizing:border-box;width:240px;height:100px;padding:4px 8px;border:1px solid #888;font:inherit}
+            </style></head><body><textarea id="lines">initial</textarea></body></html>"#,
+            100,
+            45,
+        );
+        let ta = doc.query_selector("#lines").unwrap().unwrap();
+        let raw = "ASCII: 0123456789 abcdefghijklmnopqrstuvwxyz 0123456789\nWide: 界界界界界界界界界界界界界界界界";
+        crate::forms::set_text_control_value(&mut doc, ta, raw);
+        doc.resolve(0.0);
+        let mut cache = RenderCache::default();
+        let screen = render_document_at_scroll_with_forms(
+            &doc,
+            100,
+            45,
+            "textarea-explicit-newline",
+            0.0,
+            &mut cache,
+            crate::forms::FormRenderOverlay {
+                focused_text: Some((ta, raw.len(), false)),
+                open_select: None,
+            },
+        );
+        let frame = visible_frame(&screen);
+        let top_row = (0..screen.rows())
+            .find(|row| screen.row_text(*row).contains('┌'))
+            .unwrap();
+        let bottom_row = (0..screen.rows())
+            .find(|row| screen.row_text(*row).contains('└'))
+            .unwrap();
+        let top = screen.row_text(top_row);
+        let left = unicode_width::UnicodeWidthStr::width(&top[..top.find('┌').unwrap()]) as u16;
+        let right = unicode_width::UnicodeWidthStr::width(&top[..top.rfind('┐').unwrap()]) as u16;
+        assert!(top.contains('┐'), "top-right border should remain visible:\n{frame}");
+        let bottom = screen.row_text(bottom_row);
+        assert!(bottom.contains('┘'), "bottom-right border should remain visible:\n{frame}");
+        for row in top_row + 1..bottom_row {
+            assert_eq!(screen.cell(left, row).unwrap().symbol_char(), '│', "left border row {row} was lost:\n{frame}");
+            assert_eq!(screen.cell(right, row).unwrap().symbol_char(), '│', "right border row {row} was lost:\n{frame}");
+        }
+        assert!(
+            screen
+                .cells
+                .iter()
+                .filter(|cell| cell.control == Some(ta))
+                .all(|cell| !cell.symbol.is_control()
+                    && cell.grapheme_tail.as_deref().is_none_or(|tail| !tail.chars().any(char::is_control))),
+            "explicit line separators must not be stored as terminal symbols:\n{frame}"
+        );
+        let mut ansi = Vec::new();
+        draw(&mut ansi, &screen).unwrap();
+        assert!(!ansi.contains(&b'\n') && !ansi.contains(&b'\r'), "terminal Print runs must not contain line control bytes");
+        assert_eq!(crate::forms::text_control_value(&doc, ta), raw);
     }
 
     #[test]

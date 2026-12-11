@@ -1097,6 +1097,12 @@ fn text_caret_byte_at_click(
     multiline: bool,
 ) -> usize {
     let raw = forms::text_control_value(doc, control_id);
+    if multiline {
+        return screen
+            .textarea_byte_offset_at(control_id, col, row)
+            .unwrap_or(raw.len())
+            .min(raw.len());
+    }
     let mut inner_left_on_row = None;
     for c in 0..screen.cols() {
         if screen.control_at(c, row) == Some(control_id)
@@ -1112,38 +1118,10 @@ fn text_caret_byte_at_click(
         return raw.len();
     };
     let char_offset = usize::from(col.saturating_sub(left_col));
-
-    if !multiline {
-        return raw
-            .char_indices()
-            .nth(char_offset)
-            .map(|(idx, _)| idx)
-            .unwrap_or(raw.len());
-    }
-
-    let mut top_inner_row = row;
-    while top_inner_row > 0
-        && screen.control_at(col, top_inner_row - 1) == Some(control_id)
-        && screen
-            .cell(col, top_inner_row - 1)
-            .is_some_and(|cell| !matches!(cell.symbol_char(), '┌' | '┐' | '└' | '┘' | '│' | '─'))
-    {
-        top_inner_row -= 1;
-    }
-    let line_idx = usize::from(row.saturating_sub(top_inner_row));
-    let mut byte_start = 0usize;
-    for (idx, line) in raw.split('\n').enumerate() {
-        if idx == line_idx {
-            let in_line = line
-                .char_indices()
-                .nth(char_offset)
-                .map(|(b, _)| b)
-                .unwrap_or(line.len());
-            return byte_start + in_line;
-        }
-        byte_start += line.len() + 1;
-    }
-    raw.len()
+    raw.char_indices()
+        .nth(char_offset)
+        .map(|(idx, _)| idx)
+        .unwrap_or(raw.len())
 }
 
 fn commit_select_popup(state: &mut BrowserLoopState, select_id: NodeId, option_idx: usize) {
@@ -2036,6 +2014,9 @@ fn resize_for_terminal_mode(
     });
     *pending_viewport_relayout = true;
     resolve_viewport_relayout(document, pending_viewport_relayout);
+    if let Some(focused) = document.get_focussed_node_id() {
+        forms::clamp_text_scroll_for_node(document, focused);
+    }
 }
 
 fn clear_stale_table_row_children(document: &HtmlDocument) {
@@ -6333,6 +6314,191 @@ mod reader_scroll_tests {
         assert!(!handle_terminal_event(state, down));
         assert!(!handle_terminal_event(state, up));
         refresh_form_test_screen(state);
+    }
+
+    #[test]
+    fn textarea_clicks_and_vertical_caret_navigation_follow_wrapped_rows_after_scroll() {
+        let (dir, mut state) = make_form_test_state(
+            "textarea-wrapped-click",
+            r#"<!doctype html><html><head><style>
+                html,body{margin:0;font:16px/20px monospace}
+                textarea{box-sizing:border-box;width:20vw;height:80px;padding:0;border:1px solid #888;font:inherit}
+            </style></head><body>
+                <textarea id="ta">initial</textarea>
+            </body></html>"#,
+            100,
+            16,
+        );
+        let ta = state.document.borrow().query_selector("#ta").unwrap().unwrap();
+        let raw = "Alpha beta gamma delta epsilon zeta 你好 eta theta iota kappa lambda";
+        focus_control_or_node(&mut state, Some(ta));
+        {
+            let mut doc = state.document.borrow_mut();
+            forms::set_text_control_value(&mut doc, ta, raw);
+            doc.resolve(0.0);
+        }
+        state.dirty = true;
+        refresh_form_test_screen(&mut state);
+        let scroll_offset = state
+            .document
+            .borrow()
+            .get_node(ta)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .text_input_data()
+            .unwrap()
+            .scroll_offset;
+        assert!(scroll_offset > 0.0, "editing to the end should scroll the textarea internally");
+        let (click_col, click_row, expected_byte) = {
+            let screen = state.last_screen.as_ref().unwrap();
+            let (row, byte_idx) = (1..screen.rows().saturating_sub(1))
+                .find_map(|row| {
+                    let text = screen.row_text(row);
+                    text.find("iota").map(|index| (row, index))
+                })
+                .unwrap_or_else(|| panic!("iota should be visible after internal scrolling:\n{}", (0..screen.rows().saturating_sub(1)).map(|r| screen.row_text(r)).collect::<Vec<_>>().join("\n")));
+            let row_text = screen.row_text(row);
+            let col = unicode_width::UnicodeWidthStr::width(&row_text[..byte_idx]) as u16 + 1;
+            let expected = raw.find("iota").unwrap() + 1;
+            let mapped = screen
+                .textarea_byte_offset_at(ta, col, row)
+                .expect("visible textarea cell should carry the painted byte offset");
+            assert_eq!(mapped, expected, "continuation click should map to raw `iota` byte plus one terminal cell");
+            (col, row, expected)
+        };
+        assert!(expected_byte > 0 && expected_byte <= raw.len());
+
+        let down = Event::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: click_col,
+            row: click_row,
+            modifiers: KeyModifiers::NONE,
+        });
+        let up = Event::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: click_col,
+            row: click_row,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!handle_terminal_event(&mut state, down));
+        assert!(!handle_terminal_event(&mut state, up));
+        refresh_form_test_screen(&mut state);
+        assert_eq!(forms::text_cursor_byte_index(&state.document.borrow(), ta), expected_byte);
+
+        let visual_line_index = |state: &BrowserLoopState, byte: usize| {
+            let doc = state.document.borrow();
+            let layout = doc
+                .get_node(ta)
+                .unwrap()
+                .element_data()
+                .unwrap()
+                .text_input_data()
+                .unwrap()
+                .editor
+                .try_layout()
+                .unwrap();
+            let line_range = layout.primary_caret(byte).unwrap().0.text_range();
+            layout
+                .lines()
+                .position(|line| line.text_range() == line_range)
+                .unwrap()
+        };
+        let before_up = forms::text_cursor_byte_index(&state.document.borrow(), ta);
+        let before_line = visual_line_index(&state, before_up);
+        assert!(!press_key(&mut state, KeyCode::Up, KeyModifiers::NONE));
+        let after_up = forms::text_cursor_byte_index(&state.document.borrow(), ta);
+        assert_eq!(visual_line_index(&state, after_up) + 1, before_line);
+        assert!(!press_key(&mut state, KeyCode::Down, KeyModifiers::NONE));
+        let after_down = forms::text_cursor_byte_index(&state.document.borrow(), ta);
+        assert_eq!(visual_line_index(&state, after_down), before_line);
+
+        {
+            let mut doc = state.document.borrow_mut();
+            forms::set_text_cursor_byte_index(&mut doc, ta, raw.len());
+            doc.resolve(0.0);
+        }
+        refresh_form_test_screen(&mut state);
+
+        let lines_before_resize = state
+            .document
+            .borrow()
+            .get_node(ta)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .text_input_data()
+            .unwrap()
+            .editor
+            .try_layout()
+            .unwrap()
+            .lines()
+            .count();
+        assert!(!handle_terminal_event(&mut state, Event::Resize(60, 16)));
+        refresh_form_test_screen(&mut state);
+        let lines_after_resize = {
+            let doc = state.document.borrow();
+            doc.get_node(ta)
+                .unwrap()
+                .element_data()
+                .unwrap()
+                .text_input_data()
+                .unwrap()
+                .editor
+                .try_layout()
+                .unwrap()
+                .lines()
+                .count()
+        };
+        assert!(lines_after_resize > lines_before_resize);
+        let resized_caret = forms::text_cursor_byte_index(&state.document.borrow(), ta);
+        let resized_frame = state.last_screen.as_ref().unwrap();
+        assert!(
+            (0..resized_frame.rows().saturating_sub(1))
+                .any(|row| resized_frame.row_text(row).contains("lambda")),
+            "the caret's wrapped row should remain visible after narrowing the viewport:\n{}",
+            (0..resized_frame.rows().saturating_sub(1))
+                .map(|row| resized_frame.row_text(row))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert_eq!(resized_caret, raw.len(), "resize should keep the caret at the end of the textarea");
+
+        assert!(!press_key(&mut state, KeyCode::Left, KeyModifiers::SHIFT));
+        let selection_before_resize = {
+            let doc = state.document.borrow();
+            let editor = doc
+                .get_node(ta)
+                .unwrap()
+                .element_data()
+                .unwrap()
+                .text_input_data()
+                .unwrap();
+            (
+                editor.editor.raw_selection().text_range(),
+                editor.editor.selected_text().map(str::to_owned),
+            )
+        };
+        assert_eq!(selection_before_resize.1.as_deref(), Some("a"));
+        assert!(!handle_terminal_event(&mut state, Event::Resize(70, 16)));
+        refresh_form_test_screen(&mut state);
+        let selection_after_resize = {
+            let doc = state.document.borrow();
+            let editor = doc
+                .get_node(ta)
+                .unwrap()
+                .element_data()
+                .unwrap()
+                .text_input_data()
+                .unwrap();
+            (
+                editor.editor.raw_selection().text_range(),
+                editor.editor.selected_text().map(str::to_owned),
+            )
+        };
+        assert_eq!(selection_after_resize, selection_before_resize);
+        assert_eq!(forms::text_control_value(&state.document.borrow(), ta), raw);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

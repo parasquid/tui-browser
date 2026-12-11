@@ -117,6 +117,17 @@ impl<'b, B: Brush> RangedBuilder<'b, B> {
         self.options.dictionary_provider = provider;
     }
 
+    /// Override layout advances for each non-inline-object grapheme after shaping.
+    ///
+    /// The callback receives each grapheme's source text and returns its layout advance. Glyph
+    /// shaping and vertical font metrics remain unchanged. This must be configured before `build`.
+    pub fn set_grapheme_advance_override(
+        &mut self,
+        provider: Option<Arc<dyn Fn(&str) -> f32 + Send + Sync>>,
+    ) {
+        self.options.grapheme_advance_override = provider;
+    }
+
     pub fn build_into(self, layout: &mut Layout<B>, text: impl AsRef<str>) {
         // Apply RangedStyleBuilder styles directly to style-table/style-run state.
         self.lcx

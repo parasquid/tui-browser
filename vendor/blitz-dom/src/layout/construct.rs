@@ -906,6 +906,13 @@ fn collect_complex_layout_children(
 
 fn create_text_editor(doc: &mut BaseDocument, input_element_id: NodeId, is_multiline: bool) {
     let terminal_policy = doc.terminal_layout_policy;
+    let grapheme_advance_provider = if is_multiline
+        && terminal_policy.is_some_and(crate::TerminalLayoutPolicy::is_active)
+    {
+        doc.grapheme_advance_provider.clone()
+    } else {
+        None
+    };
     let node = &mut doc.nodes[input_element_id];
     let parley_style = node
         .primary_styles()
@@ -948,6 +955,7 @@ fn create_text_editor(doc: &mut BaseDocument, input_element_id: NodeId, is_multi
     let editor = &mut text_input_data.editor;
     editor.set_scale(doc.viewport.scale_f64() as f32);
     editor.set_width(None);
+    editor.set_grapheme_advance_override(grapheme_advance_provider);
 
     let styles = editor.edit_styles();
     styles.retain(|_| false);

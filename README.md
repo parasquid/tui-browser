@@ -53,7 +53,7 @@ Some features act on the browser shell rather than the page. With the showcase o
 - Scroll with the wheel, arrow keys, or Page Up / Page Down. Resize across the showcase breakpoint to check reflow.
 - Drag over text and press **Ctrl-C** to copy. Press **q** or **Esc** to quit and restore the terminal.
 
-The showcase covers implemented page and shell behavior, not full Web-platform compatibility. Tabs and split views, MHTML, alternate image modes, canvas/frames/WebAssembly, Fetch/XHR, local storage, `matchMedia`, dynamic script/style injection, and JavaScript-driven navigation remain outside the current supported set. Textarea long lines do not yet soft-wrap in the terminal renderer.
+The showcase covers implemented page and shell behavior, not full Web-platform compatibility. Tabs and split views, MHTML, alternate image modes, canvas/frames/WebAssembly, Fetch/XHR, local storage, `matchMedia`, dynamic script/style injection, and JavaScript-driven navigation remain outside the current supported set.
 
 ## How it works
 

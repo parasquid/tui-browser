@@ -471,7 +471,10 @@ pub fn text_control_value(doc: &BaseDocument, node_id: NodeId) -> String {
     }
 }
 
-fn clamp_text_scroll_for_node(doc: &mut BaseDocument, node_id: NodeId) {
+/// Recompute a text control's internal scroll offset after its layout changes.
+///
+/// This preserves the editor selection while keeping its caret visible.
+pub fn clamp_text_scroll_for_node(doc: &mut BaseDocument, node_id: NodeId) {
     let Some(node) = doc.get_node(node_id) else {
         return;
     };
