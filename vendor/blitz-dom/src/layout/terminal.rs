@@ -340,6 +340,7 @@ pub struct TerminalLayoutStyle<'a> {
     pub(crate) inline_is_vertical: bool,
     pub(crate) visible_borders: taffy::Rect<bool>,
     pub(crate) collapsed_table_cell: bool,
+    pub(crate) min_inline_size_override: Option<f32>,
 }
 
 impl<'a> TerminalLayoutStyle<'a> {
@@ -376,12 +377,18 @@ impl<'a> TerminalLayoutStyle<'a> {
                 logical_visible_borders(styles, wm)
             },
             collapsed_table_cell,
+            min_inline_size_override: None,
         }
     }
 
     #[inline]
     pub fn set_percent_basis(&mut self, basis: Option<f32>) {
         self.inner.set_percent_basis(basis);
+    }
+
+    #[inline]
+    pub(crate) fn set_min_inline_size_override(&mut self, min_width: Option<f32>) {
+        self.min_inline_size_override = min_width;
     }
 }
 
@@ -449,7 +456,11 @@ impl taffy::CoreStyle for TerminalLayoutStyle<'_> {
     }
     #[inline]
     fn min_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
-        self.inner.min_size()
+        let mut min_size = self.inner.min_size();
+        if let Some(floor) = self.min_inline_size_override {
+            min_size.width = taffy::LengthPercentageAuto::length(floor);
+        }
+        min_size
     }
     #[inline]
     fn max_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {

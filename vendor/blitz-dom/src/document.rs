@@ -1615,6 +1615,11 @@ impl BaseDocument {
         !self.pending_critical_resources.lock().unwrap().is_empty()
     }
 
+    /// Clear tracked pending critical resources (for example when navigation is stopped by the user).
+    pub fn clear_pending_critical_resources(&self) {
+        self.pending_critical_resources.lock().unwrap().clear();
+    }
+
     pub fn load_resource(&mut self, res: ResourceLoadResponse) {
         self.pending_critical_resources
             .lock()

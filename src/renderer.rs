@@ -10288,4 +10288,54 @@ mod tests {
         assert_eq!(after_sb.drag_scroll(1, 0), 0.0);
         assert!(screen.row_text(19).contains("80×20"));
     }
+
+    #[test]
+    fn wide_wikitable_clears_below_right_floated_figure_leaving_figure_intact() {
+        let html = r#"<!doctype html><html><head><style>
+            html, body { margin: 0; font: 16px/20px monospace; }
+            main { width: 960px; }
+            #fig {
+                float: right;
+                width: 240px;
+                border: 1px solid #888;
+                padding: 8px;
+                margin: 0 0 20px 16px;
+            }
+            #fig .imgbox { height: 100px; }
+            table { border-collapse: collapse; border: 1px solid #888; }
+            th, td { border: 1px solid #888; padding: 4px 8px; white-space: nowrap; }
+        </style></head><body><main>
+            <figure id="fig">
+                <div class="imgbox">MAP_ART</div>
+                <figcaption id="cap">Political map caption</figcaption>
+            </figure>
+            <section>
+                <table id="tbl">
+                    <thead><tr>
+                        <th>State_Name</th><th>Capital_City</th><th>Area_km2</th><th>Population</th><th>Density_km2</th><th>Official_Language</th>
+                    </tr></thead>
+                    <tbody><tr>
+                        <td>Brunei_Darussalam</td><td>Bandar_Seri_Begawan</td><td>5,765</td><td>460,345</td><td>80</td><td>Malay_Language</td>
+                    </tr></tbody>
+                </table>
+            </section>
+        </main></body></html>"#;
+        let doc = resolve_terminal_html(html, 130, 30);
+        let screen = render_document(&doc, 130, 30, "float-vs-table");
+        let frame = visible_frame(&screen);
+        let fig = crate::element_rect(&doc, "#fig").unwrap();
+        let tbl = crate::element_rect(&doc, "#tbl").unwrap();
+        assert!(
+            tbl.y + 1.0 >= fig.y + fig.height,
+            "terminal mode wide table must clear below right float: fig={fig:?}, tbl={tbl:?}\n{frame}"
+        );
+        assert!(
+            frame.contains("MAP_ART") && frame.contains("Political map caption"),
+            "figure content must stay intact above table:\n{frame}"
+        );
+        assert!(
+            frame.contains("Bandar_Seri_Begawan"),
+            "table content must render intact below figure:\n{frame}"
+        );
+    }
 }

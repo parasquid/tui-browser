@@ -3,3 +3,7 @@
 html {
     color: CanvasText;
 }
+
+noscript {
+    display: none !important;
+}

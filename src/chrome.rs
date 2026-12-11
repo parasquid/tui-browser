@@ -133,11 +133,23 @@ impl BrowserChrome {
         can_go_back: bool,
         can_go_forward: bool,
         is_loading: bool,
-    ) {
-        self.url = url.to_owned();
+    ) -> bool {
+        let changed = self.url != url
+            || self.can_go_back != can_go_back
+            || self.can_go_forward != can_go_forward
+            || self.is_loading != is_loading;
+        if self.url != url {
+            self.url.clear();
+            self.url.push_str(url);
+        }
         self.can_go_back = can_go_back;
         self.can_go_forward = can_go_forward;
         self.is_loading = is_loading;
+        changed
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.is_loading
     }
 
     pub fn is_editing(&self) -> bool {

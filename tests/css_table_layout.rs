@@ -250,3 +250,121 @@ fn repeated_relayout_after_text_mutation_and_resize_does_not_duplicate_anonymous
         );
     }
 }
+
+#[test]
+fn wide_auto_table_clears_below_right_float_in_preceding_sibling_and_section() {
+    let wide_table_cols = r#"
+        <table>
+            <thead><tr>
+                <th>Country</th><th>Capital</th><th>Area_km2</th><th>Population</th><th>Density_per_km2</th><th>Notes_long_unwrapped_column_header</th>
+            </tr></thead>
+            <tbody><tr>
+                <td>Brunei</td><td>Bandar_Seri_Begawan</td><td>5,765</td><td>460,345</td><td>80</td><td>Sultanate_on_Borneo</td>
+            </tr></tbody>
+        </table>
+    "#;
+
+    // Case 1: Floating figure in outer block followed by <section> containing wide table
+    // (mirrors Wikipedia's Southeast Asia Sovereign states layout).
+    let html_section = format!(
+        r#"<!doctype html><html><head><style>
+            body {{ margin: 0; font: 16px/20px monospace; width: 768px; }}
+            #fig {{ float: right; width: 260px; height: 240px; margin: 0 0 8px 16px; }}
+            table {{ width: auto; border-collapse: collapse; }}
+            th, td {{ border: 1px solid #888; padding: 4px; }}
+        </style></head><body>
+            <figure id="fig">Map of region</figure>
+            <section id="sec">{wide_table_cols}</section>
+        </body></html>"#
+    );
+    let doc_section = html_document(&html_section, 100);
+    let fig = rect(&doc_section, "#fig");
+    let tbl = rect(&doc_section, "#sec table");
+    assert!(
+        tbl.y + 1.0 >= fig.y + fig.height,
+        "wide table inside child <section> overlapped right-floated figure: fig={fig:?}, tbl={tbl:?}"
+    );
+
+    // Case 2: Direct sibling wide table after right-floated figure.
+    let html_direct = format!(
+        r#"<!doctype html><html><head><style>
+            body {{ margin: 0; font: 16px/20px monospace; width: 768px; }}
+            #fig {{ float: right; width: 260px; height: 240px; margin: 0 0 8px 16px; }}
+            table {{ width: auto; }}
+        </style></head><body>
+            <figure id="fig">Map</figure>
+            {wide_table_cols}
+        </body></html>"#
+    );
+    let doc_direct = html_document(&html_direct, 100);
+    let fig_direct = rect(&doc_direct, "#fig");
+    let tbl_direct = rect(&doc_direct, "table");
+    assert!(
+        tbl_direct.y + 1.0 >= fig_direct.y + fig_direct.height,
+        "direct sibling wide table overlapped right float: fig={fig_direct:?}, tbl={tbl_direct:?}"
+    );
+
+    // Case 3: Table following a wrapper div containing a same-BFC right-floated figure.
+    let html_wrapped_float = format!(
+        r#"<!doctype html><html><head><style>
+            body {{ margin: 0; font: 16px/20px monospace; width: 768px; }}
+            #fig {{ float: right; width: 260px; height: 240px; margin: 0 0 8px 16px; }}
+            table {{ width: auto; }}
+        </style></head><body>
+            <div id="wrap"><figure id="fig">Map</figure></div>
+            {wide_table_cols}
+        </body></html>"#
+    );
+    let doc_wrapped = html_document(&html_wrapped_float, 100);
+    let fig_wrapped = rect(&doc_wrapped, "#fig");
+    let tbl_wrapped = rect(&doc_wrapped, "table");
+    assert!(
+        tbl_wrapped.y + 1.0 >= fig_wrapped.y + fig_wrapped.height,
+        "wide table after same-BFC wrapped float overlapped float: fig={fig_wrapped:?}, tbl={tbl_wrapped:?}"
+    );
+
+    // Case 4: Table wider than full container still clears below the float without infinite loop/overlap.
+    let html_overflow = r#"<!doctype html><html><head><style>
+        body { margin: 0; font: 16px/20px monospace; width: 400px; }
+        #fig { float: right; width: 160px; height: 180px; }
+        td { white-space: nowrap; }
+    </style></head><body>
+        <figure id="fig">Map</figure>
+        <section>
+            <table id="wide"><tr><td>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA</td></tr></table>
+        </section>
+    </body></html>"#;
+    let doc_overflow = html_document(html_overflow, 60);
+    let fig_ov = rect(&doc_overflow, "#fig");
+    let tbl_ov = rect(&doc_overflow, "#wide");
+    assert!(
+        tbl_ov.y + 1.0 >= fig_ov.y + fig_ov.height,
+        "container-overflowing table must still clear below float: fig={fig_ov:?}, tbl={tbl_ov:?}"
+    );
+}
+
+#[test]
+fn narrow_auto_table_stays_beside_right_float_and_respects_content_box_borders() {
+    let html = r#"<!doctype html><html><head><style>
+        body { margin: 0; font: 16px/20px monospace; width: 768px; }
+        #fig { float: right; width: 200px; height: 240px; margin: 0 0 8px 16px; }
+        #narrow { width: auto; box-sizing: content-box; border: 8px solid #888; padding: 8px; }
+        #narrow td { padding: 0; }
+    </style></head><body>
+        <figure id="fig">Right float</figure>
+        <section>
+            <table id="narrow"><tr><td>A</td><td>B</td></tr></table>
+        </section>
+    </body></html>"#;
+    let doc = html_document(html, 100);
+    let fig = rect(&doc, "#fig");
+    let tbl = rect(&doc, "#narrow");
+    assert!(
+        tbl.y < fig.y + fig.height,
+        "contrasting case: narrow table that fits beside right float should remain beside it: fig={fig:?}, tbl={tbl:?}"
+    );
+    assert!(
+        tbl.x + tbl.width <= fig.x + 1.0,
+        "narrow table beside float must not extend into float box: fig={fig:?}, tbl={tbl:?}"
+    );
+}

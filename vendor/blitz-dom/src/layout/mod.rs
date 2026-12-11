@@ -9,6 +9,7 @@ use crate::{document::BaseDocument, dom_node_id, node::Node, taffy_node_id};
 use blitz_traits::node_id::NodeId as DomNodeId;
 use markup5ever::{LocalName, local_name};
 use std::cell::Ref;
+use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use style::Atom;
@@ -120,6 +121,9 @@ pub struct LayoutPassState<'doc> {
     /// size, against which its percentage padding resolves (see `layout::writing_mode`).
     #[cfg(feature = "writing-mode")]
     pub(crate) orthogonal_percent_basis: Option<(crate::NodeId, f32)>,
+    /// Precomputed min-content inline-size floors for direct in-flow table children inside block
+    /// containers with BFC floats so Taffy's float-slot check clears tables that cannot fit.
+    table_float_min_width_floors: HashMap<crate::NodeId, f32>,
 }
 
 impl<'doc> LayoutPassState<'doc> {
@@ -158,6 +162,7 @@ impl<'doc> LayoutPassState<'doc> {
             current_align_axis_is_inline: false,
             #[cfg(feature = "writing-mode")]
             orthogonal_percent_basis: None,
+            table_float_min_width_floors: HashMap::new(),
         }
     }
 }
@@ -347,6 +352,311 @@ impl LayoutPassState<'_> {
     /// whenever active floats are present or the child contributes BFC floats prevents
     /// sibling prose/headings from reusing stale unfloated layouts after async image
     /// loads or incremental streaming.
+    fn compute_table_min_content_width(
+        &mut self,
+        node_id: NodeId,
+        context: &Arc<TableContext>,
+        inputs: taffy::LayoutInput,
+    ) -> f32 {
+        let mut probe_style = context.style.clone();
+        probe_style.size.width = taffy::Dimension::auto();
+        let mut probe_wrapper = TableTreeWrapper {
+            doc: self,
+            ctx: Arc::clone(context),
+            override_style: Some(probe_style),
+        };
+        let probe_inputs = taffy::LayoutInput {
+            run_mode: RunMode::ComputeSize,
+            sizing_mode: taffy::SizingMode::InherentSize,
+            axis: taffy::RequestedAxis::Horizontal,
+            known_dimensions: taffy::Size {
+                width: None,
+                height: inputs.known_dimensions.height,
+            },
+            known_dimensions_are_definite: taffy::Size {
+                width: false,
+                height: inputs.known_dimensions_are_definite.height,
+            },
+            available_space: taffy::Size {
+                width: taffy::AvailableSpace::MinContent,
+                height: inputs.available_space.height,
+            },
+            ..inputs
+        };
+        let mut min_width = compute_grid_layout(&mut probe_wrapper, node_id, probe_inputs)
+            .size
+            .width;
+        if context.style.size.width.is_auto() {
+            min_width = min_width.max(compute_table_captions_min_width(
+                self,
+                context,
+                inputs.parent_size,
+            ));
+        }
+        let pb = (context
+            .style
+            .padding
+            .resolve_or_zero(inputs.parent_size.width, resolve_calc_value)
+            + context
+                .style
+                .border
+                .resolve_or_zero(inputs.parent_size.width, resolve_calc_value))
+        .horizontal_axis_sum();
+        let max_width = context
+            .style
+            .max_size
+            .width
+            .maybe_resolve(inputs.parent_size.width, resolve_calc_value)
+            .map(|max_w| {
+                if context.style.box_sizing == taffy::BoxSizing::ContentBox {
+                    max_w + pb
+                } else {
+                    max_w
+                }
+            });
+        max_width.map_or(min_width, |max_w| min_width.min(max_w))
+    }
+
+    fn node_contains_same_bfc_float(&self, dom_id: DomNodeId) -> bool {
+        let node = &self.nodes[dom_id];
+        if node
+            .try_stylo_element_data()
+            .and_then(|s| s.computed_styles())
+            .is_none()
+        {
+            return false;
+        }
+        let style = self.child_layout_style(node);
+        if style.box_generation_mode() == taffy::BoxGenerationMode::None
+            || style.position().is_out_of_flow()
+        {
+            return false;
+        }
+        #[cfg(feature = "floats")]
+        if taffy::BlockItemStyle::float(&style) != taffy::Float::None {
+            return true;
+        }
+        let overflow = style.overflow();
+        let is_scroll_container =
+            overflow.x.is_scroll_container() || overflow.y.is_scroll_container();
+        let establishes_bfc = node.flags.is_table_root()
+            || (!node.flags.is_inline_root() && node.taffy_display() != Display::Block)
+            || is_scroll_container
+            || style.contain().establishes_independent_formatting_context()
+            || taffy::BlockItemStyle::align_content(&style).keyword
+                != taffy::AlignContentKeyword::Normal;
+        if establishes_bfc {
+            return false;
+        }
+        let layout_children = node.layout_children.borrow().as_ref().cloned();
+        if let Some(children) = layout_children {
+            if children
+                .into_iter()
+                .any(|child| self.node_contains_same_bfc_float(child))
+            {
+                return true;
+            }
+        }
+        if node.flags.is_inline_root() {
+            let raw_children = node.children.clone();
+            return raw_children
+                .into_iter()
+                .any(|child| self.node_contains_same_bfc_float(child));
+        }
+        false
+    }
+
+    fn has_preceding_same_bfc_float(&self, children: &[DomNodeId], before_index: usize) -> bool {
+        children[..before_index]
+            .iter()
+            .any(|&child_id| self.node_contains_same_bfc_float(child_id))
+    }
+
+    fn resolve_block_container_inner_width(
+        &self,
+        node_id: NodeId,
+        inputs: taffy::LayoutInput,
+    ) -> Option<f32> {
+        let dom_id = dom_node_id(node_id);
+        let node = &self.nodes[dom_id];
+        if node
+            .try_stylo_element_data()
+            .and_then(|s| s.computed_styles())
+            .is_none()
+        {
+            return inputs
+                .known_dimensions
+                .width
+                .or_else(|| inputs.available_space.width.into_option());
+        }
+        let style = self.get_core_container_style(node_id);
+        let padding = style
+            .padding()
+            .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
+        let border = style
+            .border()
+            .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
+        let scrollbar_w = {
+            let overflow = style.overflow();
+            match overflow.y {
+                taffy::Overflow::Scroll => style.scrollbar_width(),
+                _ => 0.0,
+            }
+        };
+        let pb_inset = (padding + border).horizontal_axis_sum() + scrollbar_w;
+        let box_adj = if style.box_sizing() == taffy::BoxSizing::ContentBox {
+            (padding + border).horizontal_axis_sum()
+        } else {
+            0.0
+        };
+        let style_width = style
+            .size()
+            .width
+            .maybe_resolve(inputs.parent_size.width, resolve_calc_value)
+            .map(|w| w + box_adj);
+        let outer_width = inputs
+            .known_dimensions
+            .width
+            .or(style_width)
+            .or_else(|| inputs.available_space.width.into_option())?;
+        Some((outer_width - pb_inset).max(0.0))
+    }
+
+    fn compute_block_layout_with_table_float_floors(
+        &mut self,
+        node_id: NodeId,
+        inputs: taffy::LayoutInput,
+        block_ctx: Option<&mut BlockContext<'_>>,
+    ) -> taffy::LayoutOutput {
+        let dom_id = dom_node_id(node_id);
+        let bfc_has_floats = block_ctx.as_ref().is_some_and(|ctx| ctx.has_floats());
+        let direct_children = self.nodes[dom_id]
+            .layout_children
+            .borrow()
+            .as_ref()
+            .cloned();
+
+        let Some(children) = direct_children else {
+            return compute_block_layout(self, node_id, inputs, block_ctx);
+        };
+
+        let mut candidate_tables: Vec<(usize, DomNodeId, Arc<TableContext>)> = Vec::new();
+        for (idx, &child_id) in children.iter().enumerate() {
+            let child = &self.nodes[child_id];
+            if !child.flags.is_table_root()
+                || child
+                    .try_stylo_element_data()
+                    .and_then(|s| s.computed_styles())
+                    .is_none()
+            {
+                continue;
+            }
+            let Some(SpecialElementData::TableRoot(context)) =
+                child.data.downcast_element().map(|el| &el.special_data)
+            else {
+                continue;
+            };
+            if !(context.is_auto_table_layout || context.style.size.width.is_auto()) {
+                continue;
+            }
+            let child_style = self.child_layout_style(child);
+            if child_style.box_generation_mode() == taffy::BoxGenerationMode::None
+                || child_style.position().is_out_of_flow()
+            {
+                continue;
+            }
+            #[cfg(feature = "floats")]
+            if taffy::BlockItemStyle::float(&child_style) != taffy::Float::None {
+                continue;
+            }
+            candidate_tables.push((idx, child_id, Arc::clone(context)));
+        }
+
+        let Some(&(last_table_idx, _, _)) = candidate_tables.last() else {
+            return compute_block_layout(self, node_id, inputs, block_ctx);
+        };
+        if !bfc_has_floats && !self.has_preceding_same_bfc_float(&children, last_table_idx) {
+            return compute_block_layout(self, node_id, inputs, block_ctx);
+        }
+        let container_inner_width = self.resolve_block_container_inner_width(node_id, inputs);
+        if inputs.run_mode == RunMode::ComputeSize && container_inner_width.is_none() {
+            return compute_block_layout(self, node_id, inputs, block_ctx);
+        }
+
+        let probe_inputs = taffy::LayoutInput {
+            run_mode: RunMode::ComputeSize,
+            sizing_mode: taffy::SizingMode::InherentSize,
+            axis: taffy::RequestedAxis::Horizontal,
+            known_dimensions: taffy::Size::NONE,
+            known_dimensions_are_definite: taffy::Size {
+                width: false,
+                height: false,
+            },
+            parent_size: taffy::Size {
+                width: container_inner_width,
+                height: None,
+            },
+            available_space: taffy::Size {
+                width: taffy::AvailableSpace::MinContent,
+                height: taffy::AvailableSpace::MaxContent,
+            },
+            vertical_margins_are_collapsible: taffy::Line::FALSE,
+        };
+
+        let mut saved_floors: Vec<(DomNodeId, Option<f32>)> =
+            Vec::with_capacity(candidate_tables.len());
+        for (idx, child_id, context) in candidate_tables {
+            if !bfc_has_floats && !self.has_preceding_same_bfc_float(&children, idx) {
+                continue;
+            }
+            let min_border_box =
+                self.compute_table_min_content_width(taffy_node_id(child_id), &context, probe_inputs);
+            let (is_content_box, pb_width, existing_min) = {
+                let child = &self.nodes[child_id];
+                let child_style = self.child_layout_style(child);
+                let pb_width = (child_style
+                    .padding()
+                    .resolve_or_zero(container_inner_width, resolve_calc_value)
+                    + child_style
+                        .border()
+                        .resolve_or_zero(container_inner_width, resolve_calc_value))
+                .horizontal_axis_sum();
+                let existing_min = child_style
+                    .min_size()
+                    .width
+                    .maybe_resolve(container_inner_width, resolve_calc_value)
+                    .unwrap_or(0.0);
+                (
+                    child_style.box_sizing() == taffy::BoxSizing::ContentBox,
+                    pb_width,
+                    existing_min,
+                )
+            };
+            let adjusted_floor = if is_content_box {
+                (min_border_box - pb_width).max(0.0)
+            } else {
+                min_border_box
+            };
+            let prev = self
+                .table_float_min_width_floors
+                .insert(child_id, adjusted_floor.max(existing_min));
+            saved_floors.push((child_id, prev));
+        }
+
+        let output = compute_block_layout(self, node_id, inputs, block_ctx);
+        for (child_id, prev) in saved_floors.into_iter().rev() {
+            match prev {
+                Some(old) => {
+                    self.table_float_min_width_floors.insert(child_id, old);
+                }
+                None => {
+                    self.table_float_min_width_floors.remove(&child_id);
+                }
+            }
+        }
+        output
+    }
+
     fn compute_block_child_with_floats(
         &mut self,
         node_id: NodeId,
@@ -733,37 +1043,8 @@ impl LayoutPassState<'_> {
                         && inputs.known_dimensions.width.is_none()
                         && inputs.available_space.width != taffy::AvailableSpace::MinContent
                     {
-                        let mut probe_style = context.style.clone();
-                        probe_style.size.width = taffy::Dimension::auto();
-                        let mut probe_wrapper = TableTreeWrapper {
-                            doc: self,
-                            ctx: Arc::clone(&context),
-                            override_style: Some(probe_style),
-                        };
-                        let probe_inputs = taffy::LayoutInput {
-                            run_mode: RunMode::ComputeSize,
-                            known_dimensions: taffy::Size {
-                                width: None,
-                                height: inputs.known_dimensions.height,
-                            },
-                            known_dimensions_are_definite: taffy::Size {
-                                width: false,
-                                height: inputs.known_dimensions_are_definite.height,
-                            },
-                            available_space: taffy::Size {
-                                width: taffy::AvailableSpace::MinContent,
-                                height: inputs.available_space.height,
-                            },
-                            ..inputs
-                        };
-                        let min_out = compute_grid_layout(&mut probe_wrapper, node_id, probe_inputs);
-                        let max_width = context
-                            .style
-                            .max_size
-                            .width
-                            .maybe_resolve(inputs.parent_size.width, resolve_calc_value);
-                        let min_floor = max_width
-                            .map_or(min_out.size.width, |max_w| min_out.size.width.min(max_w));
+                        let min_floor =
+                            self.compute_table_min_content_width(node_id, &context, inputs);
                         let mut adjusted = context.style.clone();
                         let existing_min = adjusted
                             .min_size
@@ -835,8 +1116,12 @@ impl LayoutPassState<'_> {
 
                 // The default CSS file will set
                 match node.taffy_display() {
-                    Display::Block => compute_block_layout(self, node_id, inputs, block_ctx),
-                    Display::FlowRoot => compute_block_layout(self, node_id, inputs, None),
+                    Display::Block => {
+                        self.compute_block_layout_with_table_float_floors(node_id, inputs, block_ctx)
+                    }
+                    Display::FlowRoot => {
+                        self.compute_block_layout_with_table_float_floors(node_id, inputs, None)
+                    }
                     Display::Flex => {
                         #[cfg(feature = "writing-mode")]
                         {
@@ -848,11 +1133,48 @@ impl LayoutPassState<'_> {
                     Display::None => taffy::LayoutOutput::HIDDEN,
                 }
             }
-            NodeData::Document(_) => compute_block_layout(self, node_id, inputs, None),
+            NodeData::Document(_) => {
+                self.compute_block_layout_with_table_float_floors(node_id, inputs, None)
+            }
 
             _ => taffy::LayoutOutput::HIDDEN,
         }
     }
+}
+
+fn compute_table_captions_min_width(
+    doc: &mut LayoutPassState<'_>,
+    context: &TableContext,
+    parent_size: taffy::Size<Option<f32>>,
+) -> f32 {
+    let min_content_input = taffy::LayoutInput {
+        run_mode: RunMode::ComputeSize,
+        sizing_mode: taffy::SizingMode::InherentSize,
+        axis: taffy::RequestedAxis::Horizontal,
+        known_dimensions: taffy::Size::NONE,
+        known_dimensions_are_definite: taffy::Size {
+            width: false,
+            height: false,
+        },
+        parent_size,
+        available_space: taffy::Size {
+            width: taffy::AvailableSpace::MinContent,
+            height: taffy::AvailableSpace::MaxContent,
+        },
+        vertical_margins_are_collapsible: taffy::Line::FALSE,
+    };
+    let mut caption_min_width = 0.0f32;
+    for caption in &context.captions {
+        let measured =
+            doc.compute_child_layout(taffy_node_id(caption.node_id), min_content_input);
+        let margin = caption
+            .style
+            .margin
+            .resolve_or_zero(parent_size.width, resolve_calc_value);
+        caption_min_width =
+            caption_min_width.max(measured.size.width + margin.left + margin.right);
+    }
+    caption_min_width
 }
 
 /// Lay out captions as table-wrapper boxes after the table grid has established its used
@@ -869,34 +1191,9 @@ fn layout_table_captions(
     }
 
     let table_width_is_auto = context.style.size.width.is_auto();
-    let mut caption_min_width = 0.0f32;
     if table_width_is_auto {
-        let min_content_input = taffy::LayoutInput {
-            run_mode: RunMode::ComputeSize,
-            sizing_mode: taffy::SizingMode::InherentSize,
-            axis: taffy::RequestedAxis::Horizontal,
-            known_dimensions: taffy::Size::NONE,
-            known_dimensions_are_definite: taffy::Size {
-                width: false,
-                height: false,
-            },
-            parent_size: inputs.parent_size,
-            available_space: taffy::Size {
-                width: taffy::AvailableSpace::MinContent,
-                height: taffy::AvailableSpace::MaxContent,
-            },
-            vertical_margins_are_collapsible: taffy::Line::FALSE,
-        };
-        for caption in &context.captions {
-            let measured =
-                doc.compute_child_layout(taffy_node_id(caption.node_id), min_content_input);
-            let margin = caption
-                .style
-                .margin
-                .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
-            caption_min_width =
-                caption_min_width.max(measured.size.width + margin.left + margin.right);
-        }
+        let caption_min_width =
+            compute_table_captions_min_width(doc, context, inputs.parent_size);
         output.size.width = output.size.width.max(caption_min_width);
     }
 
@@ -1155,7 +1452,12 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
     }
 
     fn get_block_child_style(&self, child_node_id: NodeId) -> Self::BlockItemStyle<'_> {
-        self.child_layout_style(self.node_from_id(child_node_id))
+        let dom_id = dom_node_id(child_node_id);
+        let mut style = self.child_layout_style(&self.nodes[dom_id]);
+        if let Some(&floor) = self.table_float_min_width_floors.get(&dom_id) {
+            style.set_min_inline_size_override(Some(floor));
+        }
+        style
     }
 
     #[inline(always)]

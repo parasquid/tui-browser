@@ -42,11 +42,11 @@ const DEFAULT_RETRY_DELAY: Duration = Duration::from_millis(500);
 const RETRY_SLEEP_SLICE: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub fn resource_completion_generation() -> u64 {
-    RESOURCE_COMPLETION_GENERATION.load(Ordering::Relaxed)
+    RESOURCE_COMPLETION_GENERATION.load(Ordering::Acquire)
 }
 
 fn resource_completed() {
-    RESOURCE_COMPLETION_GENERATION.fetch_add(1, Ordering::Relaxed);
+    RESOURCE_COMPLETION_GENERATION.fetch_add(1, Ordering::Release);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3125,6 +3125,53 @@ mod tests {
                 document_has_resolved_layout(doc)
             }),
             "404 on @import inside critical stylesheet must clear pending_critical_resources"
+        );
+    }
+
+    #[test]
+    fn noscript_content_with_scripting_enabled_is_hidden_in_layout_and_render() {
+        let html = concat!(
+            "<!doctype html><html><body style=\"margin:0\">",
+            "<p id=\"before\">Heading above</p>",
+            "<noscript id=\"ns-block\"><img src=\"https://example.test/pixel?a=1&amp;b=2\" width=\"1\" height=\"1\" alt=\"\"></noscript>",
+            "<p id=\"after\">Before inline <noscript id=\"ns-inline\"><img src=\"https://example.test/inline.png\"></noscript> After inline</p>",
+            "</body></html>",
+        );
+
+        let url = Url::parse("https://example.test/page").unwrap();
+        let location = PageLocation::from_url(url).unwrap();
+        let document = Rc::new(RefCell::new(empty_reader_document(&location, 100, 12).unwrap()));
+        let mut parser = IncrementalHtmlParser::new(Rc::clone(&document));
+        parser.feed(html.as_bytes());
+        parser.flush();
+        parser.finish();
+        document.borrow_mut().resolve(0.0);
+
+        let doc = document.borrow();
+        for selector in ["#ns-block", "#ns-inline"] {
+            let id = doc.query_selector(selector).unwrap().unwrap();
+            assert_eq!(doc.resolved_style_value(id, "display"), "none");
+            let rect = crate::element_rect(&doc, selector).unwrap();
+            assert_eq!(rect.height, 0.0, "{selector} must not occupy vertical layout height");
+        }
+        let before = crate::element_rect(&doc, "#before").unwrap();
+        let after = crate::element_rect(&doc, "#after").unwrap();
+        assert!(
+            after.y - (before.y + before.height) <= crate::LINE_HEIGHT_PX as f32 + 1.0,
+            "hidden block <noscript> must not leave excessive vertical gap: before={before:?} after={after:?}"
+        );
+
+        let screen = crate::renderer::render_document(&doc, 100, 12, "noscript test");
+        let frame = (0..11)
+            .map(|row| screen.row_text(row))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!frame.contains("<img"), "raw <noscript> HTML leaked into frame:\n{frame}");
+        assert!(!frame.contains("pixel"), "raw <noscript> URL leaked into frame:\n{frame}");
+        assert!(frame.contains("Heading above"), "expected text before <noscript>:\n{frame}");
+        assert!(
+            frame.contains("Before inline") && frame.contains("After inline"),
+            "expected surrounding inline text:\n{frame}"
         );
     }
 }

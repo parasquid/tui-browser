@@ -84,6 +84,7 @@ struct InflightNavigation {
     restore_scroll: Option<(f64, Vec<(u64, f64)>)>,
 }
 
+#[derive(Default)]
 struct StreamingState {
     inflight: Option<InflightNavigation>,
     active_stream: Option<ActiveHtmlStream>,
@@ -91,6 +92,7 @@ struct StreamingState {
     pending_scroll_delta: f64,
     page_has_painted: bool,
     status_is_transient: bool,
+    loading_stopped: bool,
 }
 
 impl StreamingState {
@@ -101,6 +103,7 @@ impl StreamingState {
         self.pending_scroll_delta = 0.0;
         self.page_has_painted = true;
         self.status_is_transient = false;
+        self.loading_stopped = false;
     }
 
     fn start_http_navigation(
@@ -112,6 +115,7 @@ impl StreamingState {
         self.inflight = None;
         self.active_stream = None;
         self.pending_scroll_delta = 0.0;
+        self.loading_stopped = false;
         match PendingHttpNavigation::start(location) {
             Ok(pending) => {
                 self.inflight = Some(InflightNavigation {
@@ -121,7 +125,10 @@ impl StreamingState {
                 });
                 Ok(())
             }
-            Err(error) => Err(error.to_string()),
+            Err(error) => {
+                self.loading_stopped = true;
+                Err(error.to_string())
+            }
         }
     }
 }
@@ -161,6 +168,7 @@ fn main() -> anyhow::Result<()> {
                         pending_scroll_delta: 0.0,
                         page_has_painted: true,
                         status_is_transient: false,
+                        loading_stopped: false,
                     },
                 )
             } else {
@@ -173,6 +181,7 @@ fn main() -> anyhow::Result<()> {
                     pending_scroll_delta: 0.0,
                     page_has_painted: false,
                     status_is_transient: true,
+                    loading_stopped: false,
                 };
                 let status = match streaming.start_http_navigation(
                     location.clone(),
@@ -216,6 +225,7 @@ fn main() -> anyhow::Result<()> {
                     pending_scroll_delta: 0.0,
                     page_has_painted: true,
                     status_is_transient: false,
+                    loading_stopped: false,
                 },
             )
         };
@@ -263,172 +273,13 @@ fn main() -> anyhow::Result<()> {
         }
         flush_pending_clipboard_copy(&mut stdout, &mut state)?;
 
-        if let Some(inflight) = state.streaming.inflight.take() {
-            let content_rows = content_rows_for(state.rows, state.chrome.is_some());
-            match inflight.pending.poll(state.cols, content_rows) {
-                Ok(NavigationPoll::Ready {
-                    document: next_document,
-                    effective_location,
-                    stream,
-                }) => {
-                    match inflight.kind {
-                        NavigationKind::Initial => {
-                            state.history = Some(BrowserHistory::new(effective_location.clone()));
-                        }
-                        NavigationKind::FollowLink => {
-                            if let Some(history) = state.history.as_mut() {
-                                save_scroll_position(
-                                    history.current_mut(),
-                                    &state.document,
-                                    state.page_scroll_y,
-                                );
-                                history.navigate(effective_location.clone());
-                            }
-                        }
-                        NavigationKind::Reload | NavigationKind::History { .. } => {
-                            if let Some(history) = state.history.as_mut() {
-                                history.current_mut().location = effective_location.clone();
-                            }
-                        }
-                    }
-                    state.document = next_document;
-                    state.runtime = None;
-                    state.runtime_document_id = None;
-                    state.page_scroll_y = Some(0.0);
-                    state.scroll_range_cache = ScrollRangeCache::default();
-                    state.render_cache = renderer::RenderCache::default();
-                    state.rendered_generation = None;
-                    state.pending_viewport_relayout = false;
-                    state.streaming.active_stream = Some(stream);
-                    state.streaming.pending_scroll_restore = inflight.restore_scroll;
-                    state.streaming.page_has_painted = false;
-                    state.streaming.status_is_transient = true;
-                    state.status = page_label(&state.document, &effective_location);
-                    state.last_resource_resolve = Instant::now() - Duration::from_secs(1);
-                    state.dirty = true;
-                }
-                Ok(NavigationPoll::Error(error)) => {
-                    if let NavigationKind::History { backward } = inflight.kind
-                        && let Some(history) = state.history.as_mut()
-                    {
-                        if backward {
-                            history.forward();
-                        } else {
-                            history.back();
-                        }
-                    }
-                    state.streaming.status_is_transient = false;
-                    state.status = format!("Could not open page: {error}");
-                    state.dirty = true;
-                }
-                Err(pending) => {
-                    state.streaming.inflight = Some(InflightNavigation {
-                        pending,
-                        kind: inflight.kind,
-                        restore_scroll: inflight.restore_scroll,
-                    });
-                }
-            }
-        }
-
-        if let Some(stream) = state.streaming.active_stream.as_mut() {
-            let batch = stream.poll_batch();
-            if batch.changed {
-                resolve_after_resource_change(
-                    &mut state.document.borrow_mut(),
-                    &mut state.pending_viewport_relayout,
-                );
-                if state.streaming.status_is_transient
-                    && let Some(history) = state.history.as_ref()
-                {
-                    state.status = page_label(&state.document, &history.current().location);
-                }
-                state.dirty = true;
-            }
-            if let Some(error) = batch.error {
-                state.streaming.status_is_transient = false;
-                state.status = format!("Stream error: {error}");
-                state.dirty = true;
-            }
-            if batch.finished {
-                state.streaming.active_stream = None;
-            }
-        }
-
-        let resource_generation = resource_completion_generation();
-        let has_pending_critical = state.document.borrow().has_pending_critical_resources();
-        if resource_generation != observed_resource_generation
-            && (has_pending_critical
-                || !state.streaming.page_has_painted
-                || state.last_resource_resolve.elapsed() >= Duration::from_millis(50))
-        {
-            resolve_after_resource_change(
-                &mut state.document.borrow_mut(),
-                &mut state.pending_viewport_relayout,
-            );
-            observed_resource_generation = resource_generation;
-            state.last_resource_resolve = Instant::now();
-            state.dirty = true;
-        }
-
-        sync_page_runtime(&mut state);
-        poll_page_runtime(&mut state);
+        pump_navigation_and_resources(&mut state, &mut observed_resource_generation);
 
         if drain_pending_events(&mut state, None)? {
             break;
         }
         flush_pending_clipboard_copy(&mut stdout, &mut state)?;
 
-        let (geometry_generation, stylesheet_generation, has_pending_critical, has_resolved_layout) = {
-            let page = state.document.borrow();
-            (
-                page.tree().geometry_generation(),
-                page.stylesheet_generation(),
-                page.has_pending_critical_resources(),
-                document_has_resolved_layout(&page),
-            )
-        };
-        let ready_to_paint = !has_pending_critical
-            && (state.streaming.page_has_painted
-                || has_resolved_layout
-                || state.history.is_none());
-
-        if has_resolved_layout
-            && let Some((target_y, scroll_nodes)) = state.streaming.pending_scroll_restore.as_ref()
-        {
-            let target_y = *target_y;
-            let scroll_nodes = scroll_nodes.clone();
-            {
-                let mut page = state.document.borrow_mut();
-                let mut scrolled = false;
-                for &(raw_id, y) in &scroll_nodes {
-                    let id = NodeId::from_u64(raw_id);
-                    if page
-                        .get_node(id)
-                        .is_some_and(|node| node.try_layout_data().is_some() && node.is_scroll_container())
-                    {
-                        page.scroll_to(id, 0.0, y, ScrollBehavior::Instant);
-                        scrolled = true;
-                    }
-                }
-                if scrolled {
-                    page.resolve(0.0);
-                }
-                state.scroll_range_cache.refresh(&page);
-            }
-            state.page_scroll_y = Some(target_y.clamp(0.0, state.scroll_range_cache.range()));
-            if state.streaming.active_stream.is_none() || state.scroll_range_cache.range() >= target_y
-            {
-                state.streaming.pending_scroll_restore = None;
-            }
-            state.dirty = true;
-        }
-
-        if has_resolved_layout {
-            apply_pending_early_scroll(&mut state);
-        }
-
-        let generation = (geometry_generation, stylesheet_generation);
         if let Ok((live_cols, live_rows)) = terminal::size() {
             let live_cols = live_cols.max(1);
             let live_rows = live_rows.max(1);
@@ -450,48 +301,19 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
-        if state.dirty || (ready_to_paint && state.rendered_generation != Some(generation)) {
-            sync_chrome_state(&mut state);
-            let content_rows = content_rows_for(state.rows, state.chrome.is_some());
-            if ready_to_paint {
-                let mut screen = render_state_screen(&mut state, content_rows);
-                state
-                    .selection
-                    .rebind_to_document(&state.document.borrow(), &mut state.render_cache);
-                flush_pending_selection_refresh(&mut state, &screen);
-                state.selection.apply_to_screen(&mut screen);
-                present_screen(
-                    &mut stdout,
-                    &screen,
-                    &mut state.last_drawn_size,
-                    state.cols,
-                    state.rows,
-                )?;
-                state.last_screen = Some(screen);
-                state.rendered_generation = Some(generation);
-                state.streaming.page_has_painted = true;
-                state.dirty = false;
-            } else {
-                let mut screen = renderer::render_status_screen(state.cols, content_rows, &state.status);
-                if let Some(chrome) = state.chrome.as_ref() {
-                    screen.prepend_chrome_row(chrome.render_cells(state.cols));
-                }
-                state.selection.apply_to_screen(&mut screen);
-                present_screen(
-                    &mut stdout,
-                    &screen,
-                    &mut state.last_drawn_size,
-                    state.cols,
-                    state.rows,
-                )?;
-                state.last_screen = Some(screen);
-                state.dirty = false;
-            }
+        let (generation, ready_to_paint) = reconcile_layout_scroll_and_chrome(&mut state);
+        if let Some(screen) = render_frame_if_needed(&mut state, generation, ready_to_paint) {
+            present_screen(
+                &mut stdout,
+                &screen,
+                &mut state.last_drawn_size,
+                state.cols,
+                state.rows,
+            )?;
+            state.last_screen = Some(screen);
         }
 
-        let mut poll_timeout = if state.streaming.inflight.is_some()
-            || state.streaming.active_stream.is_some()
-            || has_pending_critical
+        let mut poll_timeout = if is_navigation_loading(&state)
             || state
                 .runtime
                 .as_ref()
@@ -548,6 +370,261 @@ fn flush_pending_clipboard_copy(
         copy_to_system_clipboard_best_effort(&text);
     }
     Ok(())
+}
+
+fn is_navigation_loading(state: &BrowserLoopState) -> bool {
+    if state.streaming.inflight.is_some() || state.streaming.active_stream.is_some() {
+        return true;
+    }
+    if state.streaming.loading_stopped {
+        return false;
+    }
+    let page = state.document.borrow();
+    page.has_pending_critical_resources()
+        || (state.history.is_some()
+            && !state.streaming.page_has_painted
+            && !document_has_resolved_layout(&page))
+}
+
+fn pump_navigation_and_resources(
+    state: &mut BrowserLoopState,
+    observed_resource_generation: &mut u64,
+) {
+    if let Some(inflight) = state.streaming.inflight.take() {
+        let content_rows = content_rows_for(state.rows, state.chrome.is_some());
+        match inflight.pending.poll(state.cols, content_rows) {
+            Ok(NavigationPoll::Ready {
+                document: next_document,
+                effective_location,
+                stream,
+            }) => {
+                match inflight.kind {
+                    NavigationKind::Initial => {
+                        state.history = Some(BrowserHistory::new(effective_location.clone()));
+                    }
+                    NavigationKind::FollowLink => {
+                        if let Some(history) = state.history.as_mut() {
+                            save_scroll_position(
+                                history.current_mut(),
+                                &state.document,
+                                state.page_scroll_y,
+                            );
+                            history.navigate(effective_location.clone());
+                        }
+                    }
+                    NavigationKind::Reload | NavigationKind::History { .. } => {
+                        if let Some(history) = state.history.as_mut() {
+                            history.current_mut().location = effective_location.clone();
+                        }
+                    }
+                }
+                state.document = next_document;
+                state.runtime = None;
+                state.runtime_document_id = None;
+                state.page_scroll_y = Some(0.0);
+                state.scroll_range_cache = ScrollRangeCache::default();
+                state.render_cache = renderer::RenderCache::default();
+                state.rendered_generation = None;
+                state.pending_viewport_relayout = false;
+                state.streaming.active_stream = Some(stream);
+                state.streaming.pending_scroll_restore = inflight.restore_scroll;
+                state.streaming.page_has_painted = false;
+                state.streaming.loading_stopped = false;
+                state.streaming.status_is_transient = true;
+                state.status = loading_status_label(&effective_location);
+                state.last_resource_resolve = Instant::now() - Duration::from_secs(1);
+                state.dirty = true;
+            }
+            Ok(NavigationPoll::Error(error)) => {
+                if let NavigationKind::History { backward } = inflight.kind
+                    && let Some(history) = state.history.as_mut()
+                {
+                    if backward {
+                        history.forward();
+                    } else {
+                        history.back();
+                    }
+                }
+                state.streaming.loading_stopped = true;
+                state.streaming.status_is_transient = false;
+                state.status = format!("Could not open page: {error}");
+                state.dirty = true;
+            }
+            Err(pending) => {
+                state.streaming.inflight = Some(InflightNavigation {
+                    pending,
+                    kind: inflight.kind,
+                    restore_scroll: inflight.restore_scroll,
+                });
+            }
+        }
+    }
+
+    if let Some(stream) = state.streaming.active_stream.as_mut() {
+        let batch = stream.poll_batch();
+        if batch.changed {
+            resolve_after_resource_change(
+                &mut state.document.borrow_mut(),
+                &mut state.pending_viewport_relayout,
+            );
+            if state.streaming.status_is_transient
+                && state.streaming.page_has_painted
+                && let Some(history) = state.history.as_ref()
+            {
+                state.status = page_label(&state.document, &history.current().location);
+            }
+            state.dirty = true;
+        }
+        if let Some(error) = batch.error {
+            state.streaming.loading_stopped = true;
+            state.streaming.status_is_transient = false;
+            state.status = format!("Stream error: {error}");
+            state.dirty = true;
+        }
+        if batch.finished {
+            state.streaming.active_stream = None;
+            state.dirty = true;
+        }
+    }
+
+    let resource_generation = resource_completion_generation();
+    let (has_pending_critical, has_resolved_layout, has_root) = {
+        let page = state.document.borrow();
+        (
+            page.has_pending_critical_resources(),
+            document_has_resolved_layout(&page),
+            page.try_root_element().is_some(),
+        )
+    };
+    if state.streaming.loading_stopped && has_pending_critical {
+        state.document.borrow().clear_pending_critical_resources();
+    }
+    let needs_initial_layout = !state.streaming.page_has_painted
+        && !state.streaming.loading_stopped
+        && !has_resolved_layout
+        && has_root;
+    let resource_advanced = resource_generation != *observed_resource_generation
+        && (has_pending_critical
+            || !state.streaming.page_has_painted
+            || state.last_resource_resolve.elapsed() >= Duration::from_millis(50));
+    if resource_advanced || needs_initial_layout {
+        resolve_after_resource_change(
+            &mut state.document.borrow_mut(),
+            &mut state.pending_viewport_relayout,
+        );
+        *observed_resource_generation = resource_generation;
+        state.last_resource_resolve = Instant::now();
+        let (now_pending_critical, now_resolved_layout) = {
+            let page = state.document.borrow();
+            (
+                page.has_pending_critical_resources(),
+                document_has_resolved_layout(&page),
+            )
+        };
+        if resource_advanced
+            || now_pending_critical != has_pending_critical
+            || now_resolved_layout != has_resolved_layout
+        {
+            state.dirty = true;
+        }
+    }
+
+    sync_page_runtime(state);
+    poll_page_runtime(state);
+}
+
+fn reconcile_layout_scroll_and_chrome(state: &mut BrowserLoopState) -> ((u64, u64), bool) {
+    let (geometry_generation, stylesheet_generation, has_pending_critical, has_resolved_layout) = {
+        let page = state.document.borrow();
+        (
+            page.tree().geometry_generation(),
+            page.stylesheet_generation(),
+            page.has_pending_critical_resources(),
+            document_has_resolved_layout(&page),
+        )
+    };
+    let ready_to_paint = !has_pending_critical
+        && (state.streaming.page_has_painted
+            || has_resolved_layout
+            || state.history.is_none());
+
+    if has_resolved_layout
+        && let Some((target_y, scroll_nodes)) = state.streaming.pending_scroll_restore.as_ref()
+    {
+        let target_y = *target_y;
+        let scroll_nodes = scroll_nodes.clone();
+        {
+            let mut page = state.document.borrow_mut();
+            let mut scrolled = false;
+            for &(raw_id, y) in &scroll_nodes {
+                let id = NodeId::from_u64(raw_id);
+                if page
+                    .get_node(id)
+                    .is_some_and(|node| node.try_layout_data().is_some() && node.is_scroll_container())
+                {
+                    page.scroll_to(id, 0.0, y, ScrollBehavior::Instant);
+                    scrolled = true;
+                }
+            }
+            if scrolled {
+                page.resolve(0.0);
+            }
+            state.scroll_range_cache.refresh(&page);
+        }
+        state.page_scroll_y = Some(target_y.clamp(0.0, state.scroll_range_cache.range()));
+        if state.streaming.active_stream.is_none() || state.scroll_range_cache.range() >= target_y {
+            state.streaming.pending_scroll_restore = None;
+        }
+        state.dirty = true;
+    }
+
+    if has_resolved_layout {
+        apply_pending_early_scroll(state);
+    }
+
+    if sync_chrome_state(state) {
+        state.dirty = true;
+    }
+
+    ((geometry_generation, stylesheet_generation), ready_to_paint)
+}
+
+fn render_frame_if_needed(
+    state: &mut BrowserLoopState,
+    generation: (u64, u64),
+    ready_to_paint: bool,
+) -> Option<renderer::Screen> {
+    if !(state.dirty || (ready_to_paint && state.rendered_generation != Some(generation))) {
+        return None;
+    }
+    sync_chrome_state(state);
+    let content_rows = content_rows_for(state.rows, state.chrome.is_some());
+    if ready_to_paint {
+        if !state.streaming.page_has_painted
+            && state.streaming.status_is_transient
+            && let Some(history) = state.history.as_ref()
+        {
+            state.status = page_label(&state.document, &history.current().location);
+        }
+        let mut screen = render_state_screen(state, content_rows);
+        state
+            .selection
+            .rebind_to_document(&state.document.borrow(), &mut state.render_cache);
+        flush_pending_selection_refresh(state, &screen);
+        state.selection.apply_to_screen(&mut screen);
+        state.rendered_generation = Some(generation);
+        state.streaming.page_has_painted = true;
+        state.dirty = false;
+        Some(screen)
+    } else {
+        let mut screen = renderer::render_status_screen(state.cols, content_rows, &state.status);
+        if let Some(chrome) = state.chrome.as_ref() {
+            screen.prepend_chrome_row(chrome.render_cells(state.cols));
+        }
+        state.selection.apply_to_screen(&mut screen);
+        state.dirty = false;
+        Some(screen)
+    }
 }
 
 struct BrowserLoopState {
@@ -2127,11 +2204,15 @@ fn sync_page_runtime(state: &mut BrowserLoopState) {
     if state.streaming.inflight.is_some() || state.streaming.active_stream.is_some() {
         return;
     }
-    let (current_doc_id, has_root) = {
+    let (current_doc_id, has_root, has_pending_critical) = {
         let doc = state.document.borrow();
-        (doc.id(), doc.try_root_element().is_some())
+        (
+            doc.id(),
+            doc.try_root_element().is_some(),
+            doc.has_pending_critical_resources(),
+        )
     };
-    if !has_root || state.runtime_document_id == Some(current_doc_id) {
+    if !has_root || has_pending_critical || state.runtime_document_id == Some(current_doc_id) {
         return;
     }
     // Always tear down the departing page's V8 isolate before constructing the next one
@@ -2141,7 +2222,7 @@ fn sync_page_runtime(state: &mut BrowserLoopState) {
     state.runtime = attach_page_runtime(&state.document, &location);
     state.runtime_document_id = Some(current_doc_id);
     state.scroll_range_cache.refresh(&state.document.borrow());
-    if state.streaming.status_is_transient {
+    if state.streaming.status_is_transient && state.streaming.page_has_painted {
         state.status = page_label(&state.document, &location);
     }
     state.dirty = true;
@@ -2156,7 +2237,10 @@ fn poll_page_runtime(state: &mut BrowserLoopState) {
             &mut state.document.borrow_mut(),
             &mut state.pending_viewport_relayout,
         );
-        if let Some(history) = state.history.as_ref() {
+        if state.streaming.inflight.is_none()
+            && state.streaming.page_has_painted
+            && let Some(history) = state.history.as_ref()
+        {
             state.status = page_label(&state.document, &history.current().location);
         }
         state.dirty = true;
@@ -2205,23 +2289,32 @@ fn content_rows_for(rows: u16, has_chrome: bool) -> u16 {
     }
 }
 
-fn sync_chrome_state(state: &mut BrowserLoopState) {
+fn sync_chrome_state(state: &mut BrowserLoopState) -> bool {
+    let is_loading = is_navigation_loading(state);
     if let Some(history) = state.history.as_ref() {
         let url = history.current().location.url.as_str();
         diagnostics::set_crash_context_url(url);
         if let Some(chrome) = state.chrome.as_mut() {
-            let is_loading =
-                state.streaming.inflight.is_some() || state.streaming.active_stream.is_some();
-            chrome.sync(url, history.can_go_back(), history.can_go_forward(), is_loading);
+            return chrome.sync(url, history.can_go_back(), history.can_go_forward(), is_loading);
         }
     }
+    false
 }
 
 fn stop_active_navigation(state: &mut BrowserLoopState) {
     state.streaming.inflight = None;
     state.streaming.active_stream = None;
+    state.streaming.loading_stopped = true;
     state.streaming.status_is_transient = false;
+    state.document.borrow().clear_pending_critical_resources();
+    if state.document.borrow().try_root_element().is_some() {
+        resolve_after_resource_change(
+            &mut state.document.borrow_mut(),
+            &mut state.pending_viewport_relayout,
+        );
+    }
     state.status = "Stopped".into();
+    state.dirty = true;
 }
 
 fn navigate_to_location_progressive(state: &mut BrowserLoopState, location: PageLocation) {
@@ -2280,7 +2373,7 @@ fn handle_chrome_click(state: &mut BrowserLoopState, col: u16) {
             if let Some(chrome) = state.chrome.as_mut() {
                 chrome.cancel_edit();
             }
-            if state.streaming.inflight.is_some() || state.streaming.active_stream.is_some() {
+            if is_navigation_loading(state) {
                 stop_active_navigation(state);
             } else {
                 reload_state_page(state, content_rows);
@@ -3951,6 +4044,7 @@ mod reader_scroll_tests {
                 pending_scroll_delta: 0.0,
                 page_has_painted: false,
                 status_is_transient: true,
+                loading_stopped: false,
             },
             cols: 120,
             rows: 20,
@@ -4053,6 +4147,7 @@ mod reader_scroll_tests {
                 pending_scroll_delta: 0.0,
                 page_has_painted: true,
                 status_is_transient: false,
+                loading_stopped: false,
             },
             cols: 80,
             rows: 20,
@@ -4118,6 +4213,7 @@ mod reader_scroll_tests {
                 pending_scroll_delta: 0.0,
                 page_has_painted: false,
                 status_is_transient: true,
+                loading_stopped: false,
             },
             cols: 80,
             rows: 20,
@@ -4180,6 +4276,7 @@ mod reader_scroll_tests {
                 pending_scroll_delta: 0.0,
                 page_has_painted: true,
                 status_is_transient: false,
+                loading_stopped: false,
             },
             cols: 80,
             rows: 20,
@@ -4312,6 +4409,7 @@ mod reader_scroll_tests {
                 pending_scroll_delta: 0.0,
                 page_has_painted: true,
                 status_is_transient: false,
+                loading_stopped: false,
             },
             cols: 80,
             rows: 20,
@@ -4467,6 +4565,7 @@ mod reader_scroll_tests {
                 pending_scroll_delta: 0.0,
                 page_has_painted: true,
                 status_is_transient: false,
+                loading_stopped: false,
             },
             cols: 80,
             rows: 12,
@@ -4617,6 +4716,7 @@ mod reader_scroll_tests {
                 pending_scroll_delta: 0.0,
                 page_has_painted: true,
                 status_is_transient: false,
+                loading_stopped: false,
             },
             cols: 80,
             rows: 12,
@@ -4845,5 +4945,535 @@ mod reader_scroll_tests {
         assert!(!state.selection.is_active());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chrome_stays_loading_and_stop_works_while_critical_css_is_pending() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+
+        let css_gate = Arc::new(AtomicBool::new(false));
+        let css_gate_srv = Arc::clone(&css_gate);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stopping_srv = Arc::clone(&stopping);
+        let (css_requested_tx, css_requested_rx) = mpsc::channel();
+
+        let server_thread = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stopping_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let css_gate = Arc::clone(&css_gate_srv);
+                        let stopping = Arc::clone(&stopping_srv);
+                        let css_tx = css_requested_tx.clone();
+                        std::thread::spawn(move || {
+                            let reader_stream = stream.try_clone().unwrap();
+                            let mut reader = BufReader::new(reader_stream);
+                            let mut req = String::new();
+                            let _ = reader.read_line(&mut req);
+                            let path = req.split_whitespace().nth(1).unwrap_or("/");
+                            loop {
+                                let mut line = String::new();
+                                match reader.read_line(&mut line) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) if line == "\r\n" => break,
+                                    Ok(_) => {}
+                                }
+                            }
+                            if path == "/style.css" {
+                                let _ = css_tx.send(());
+                                while !css_gate.load(Ordering::Acquire)
+                                    && !stopping.load(Ordering::Acquire)
+                                {
+                                    std::thread::sleep(Duration::from_millis(5));
+                                }
+                                let body = b"body{color:rgb(10,20,30)}";
+                                let _ = write!(
+                                    stream,
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(body);
+                            } else {
+                                let body = b"<!doctype html><html><head><title>Blocked Page</title><link rel=\"stylesheet\" href=\"/style.css\"></head><body><p>Visible Body</p></body></html>";
+                                let _ = write!(
+                                    stream,
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(body);
+                            }
+                            let _ = stream.flush();
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let url = blitz_traits::net::Url::parse(&format!("http://{addr}/page")).unwrap();
+        let location = PageLocation::from_url(url).unwrap();
+        let mut pending = PendingHttpNavigation::start(location.clone()).unwrap();
+        let started = Instant::now();
+        let (document, mut stream) = loop {
+            match pending.poll(100, 20) {
+                Ok(NavigationPoll::Ready {
+                    document, stream, ..
+                }) => break (document, stream),
+                Ok(NavigationPoll::Error(err)) => panic!("unexpected error: {err}"),
+                Err(next) => {
+                    assert!(started.elapsed() < Duration::from_secs(2));
+                    pending = next;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
+
+        // Drain the HTML body stream completely while /style.css stays held open.
+        let started = Instant::now();
+        loop {
+            let batch = stream.poll_batch();
+            if batch.changed {
+                document.borrow_mut().resolve(0.0);
+            }
+            if batch.finished {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            css_requested_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "/style.css request should be in flight"
+        );
+        assert!(
+            document.borrow().has_pending_critical_resources(),
+            "stylesheet should still be pending after HTML finishes"
+        );
+
+        let chrome = BrowserChrome::new(location.url.as_str());
+        let mut state = BrowserLoopState {
+            document,
+            history: Some(BrowserHistory::new(location.clone())),
+            runtime: None,
+            runtime_document_id: None,
+            chrome: Some(chrome),
+            status: loading_status_label(&location),
+            streaming: StreamingState {
+                inflight: None,
+                active_stream: None,
+                pending_scroll_restore: None,
+                pending_scroll_delta: 0.0,
+                page_has_painted: false,
+                status_is_transient: true,
+                loading_stopped: false,
+            },
+            cols: 100,
+            rows: 20,
+            last_drawn_size: None,
+            dirty: false,
+            rendered_generation: None,
+            last_screen: None,
+            page_scroll_y: Some(0.0),
+            scrollbar_drag: None,
+            selection: TextSelection::default(),
+            pending_clipboard_copy: None,
+            pending_selection_refresh: false,
+            pending_viewport_relayout: false,
+            scroll_range_cache: ScrollRangeCache::default(),
+            render_cache: renderer::RenderCache::default(),
+            last_resource_resolve: Instant::now(),
+        };
+
+        sync_chrome_state(&mut state);
+        let mut status_screen = renderer::render_status_screen(100, 19, &state.status);
+        status_screen.prepend_chrome_row(state.chrome.as_ref().unwrap().render_cells(100));
+        let chrome_row = status_screen.row_text(0);
+        assert!(
+            chrome_row.contains('×'),
+            "chrome must stay in Stop ('×') state while critical CSS still blocks paint, got: {chrome_row:?}"
+        );
+
+        // Clicking '×' while critical CSS is pending must stop loading,
+        // clear pending critical resources, and mark dirty so UI stops spinner immediately.
+        let reload_col = ChromeLayout::compute(100).reload.start;
+        handle_chrome_click(&mut state, reload_col);
+        assert_eq!(state.status, "Stopped");
+        assert!(
+            !state.document.borrow().has_pending_critical_resources(),
+            "stopping navigation must clear pending critical resources so body is not stuck blank"
+        );
+        assert!(
+            document_has_resolved_layout(&state.document.borrow()),
+            "stopping during critical CSS should allow parsed DOM to lay out"
+        );
+
+        css_gate.store(true, Ordering::Release);
+        stopping.store(true, Ordering::Release);
+        let _ = server_thread.join();
+    }
+
+    #[test]
+    fn progressive_loop_holds_loading_chrome_and_repaints_across_css_finish_and_ctrl_f() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+
+        let css_a_gate = Arc::new(AtomicBool::new(false));
+        let css_a_gate_srv = Arc::clone(&css_a_gate);
+        let css_b_gate = Arc::new(AtomicBool::new(false));
+        let css_b_gate_srv = Arc::clone(&css_b_gate);
+        let tail_b_gate = Arc::new(AtomicBool::new(false));
+        let tail_b_gate_srv = Arc::clone(&tail_b_gate);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stopping_srv = Arc::clone(&stopping);
+        let (css_a_tx, css_a_rx) = mpsc::channel();
+        let (css_b_tx, css_b_rx) = mpsc::channel();
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stopping_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let css_a_gate = Arc::clone(&css_a_gate_srv);
+                        let css_b_gate = Arc::clone(&css_b_gate_srv);
+                        let tail_b_gate = Arc::clone(&tail_b_gate_srv);
+                        let stopping = Arc::clone(&stopping_srv);
+                        let css_a_tx = css_a_tx.clone();
+                        let css_b_tx = css_b_tx.clone();
+                        std::thread::spawn(move || {
+                            let reader_stream = stream.try_clone().unwrap();
+                            let mut reader = BufReader::new(reader_stream);
+                            let mut req = String::new();
+                            let _ = reader.read_line(&mut req);
+                            let path = req.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                            loop {
+                                let mut line = String::new();
+                                match reader.read_line(&mut line) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) if line == "\r\n" => break,
+                                    Ok(_) => {}
+                                }
+                            }
+                            let wait_gate = |gate: &AtomicBool| {
+                                while !gate.load(Ordering::Acquire) && !stopping.load(Ordering::Acquire)
+                                {
+                                    std::thread::sleep(Duration::from_millis(5));
+                                }
+                            };
+                            match path.as_str() {
+                                "/a.html" => {
+                                    let body = b"<!doctype html><html><head><title>Alpha Title</title><link rel=\"stylesheet\" href=\"/a.css\"></head><body><p>Alpha Body Text</p></body></html>";
+                                    let _ = write!(
+                                        stream,
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        body.len()
+                                    );
+                                    let _ = stream.write_all(body);
+                                }
+                                "/a.css" => {
+                                    let _ = css_a_tx.send(());
+                                    wait_gate(&css_a_gate);
+                                    let body = b"body{color:rgb(15,25,35)}";
+                                    let _ = write!(
+                                        stream,
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        body.len()
+                                    );
+                                    let _ = stream.write_all(body);
+                                }
+                                "/b.html" => {
+                                    // Stream HTML in chunks so the final EOF chunk arrives after CSS settles.
+                                    let chunk1 = b"<!doctype html><html><head><title>Beta Title</title><link rel=\"stylesheet\" href=\"/b.css\"></head><body><p>Beta Body Text</p></body></html>";
+                                    let _ = write!(
+                                        stream,
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:X}\r\n",
+                                        chunk1.len()
+                                    );
+                                    let _ = stream.write_all(chunk1);
+                                    let _ = write!(stream, "\r\n");
+                                    let _ = stream.flush();
+                                    wait_gate(&tail_b_gate);
+                                    let _ = write!(stream, "0\r\n\r\n");
+                                }
+                                "/b.css" => {
+                                    let _ = css_b_tx.send(());
+                                    wait_gate(&css_b_gate);
+                                    let body = b"body{color:rgb(40,50,60)}";
+                                    let _ = write!(
+                                        stream,
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        body.len()
+                                    );
+                                    let _ = stream.write_all(body);
+                                }
+                                _ => {
+                                    let _ = write!(
+                                        stream,
+                                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    );
+                                }
+                            }
+                            let _ = stream.flush();
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let loc_a = PageLocation::from_url(
+            blitz_traits::net::Url::parse(&format!("http://{addr}/a.html")).unwrap(),
+        )
+        .unwrap();
+        let loc_b = PageLocation::from_url(
+            blitz_traits::net::Url::parse(&format!("http://{addr}/b.html")).unwrap(),
+        )
+        .unwrap();
+
+        let placeholder = Rc::new(RefCell::new(empty_reader_document(&loc_a, 140, 19).unwrap()));
+        let mut streaming = StreamingState {
+            loading_stopped: false,
+            page_has_painted: false,
+            status_is_transient: true,
+            ..StreamingState::default()
+        };
+        let status = match streaming.start_http_navigation(loc_a.clone(), NavigationKind::Initial, None) {
+            Ok(()) => loading_status_label(&loc_a),
+            Err(err) => panic!("failed to start navigation: {err}"),
+        };
+        let mut observed_gen = resource_completion_generation();
+        let mut state = BrowserLoopState {
+            document: placeholder,
+            history: Some(BrowserHistory::new(loc_a.clone())),
+            runtime: None,
+            runtime_document_id: None,
+            chrome: Some(BrowserChrome::new(loc_a.url.as_str())),
+            status,
+            streaming,
+            cols: 140,
+            rows: 20,
+            last_drawn_size: None,
+            dirty: true,
+            rendered_generation: None,
+            last_screen: None,
+            page_scroll_y: Some(0.0),
+            scrollbar_drag: None,
+            selection: TextSelection::default(),
+            pending_clipboard_copy: None,
+            pending_selection_refresh: false,
+            pending_viewport_relayout: false,
+            scroll_range_cache: ScrollRangeCache::default(),
+            render_cache: renderer::RenderCache::default(),
+            last_resource_resolve: Instant::now(),
+        };
+
+        let step_once = |state: &mut BrowserLoopState, obs: &mut u64| {
+            pump_navigation_and_resources(state, obs);
+            let (generation, ready) = reconcile_layout_scroll_and_chrome(state);
+            if let Some(screen) = render_frame_if_needed(state, generation, ready) {
+                state.last_screen = Some(screen);
+            }
+            ready
+        };
+
+        // 1. Wait until HTML A finishes streaming while /a.css is requested and still held open.
+        let started = Instant::now();
+        let mut saw_css_a = false;
+        while state.streaming.inflight.is_some()
+            || state.streaming.active_stream.is_some()
+            || !saw_css_a
+        {
+            assert!(started.elapsed() < Duration::from_secs(2), "page A stream/CSS did not start in time");
+            step_once(&mut state, &mut observed_gen);
+            if css_a_rx.try_recv().is_ok() {
+                saw_css_a = true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let blocked_ready = step_once(&mut state, &mut observed_gen);
+        assert!(
+            !blocked_ready,
+            "page A must not mark ready_to_paint before /a.css completes"
+        );
+        let screen = state.last_screen.as_ref().unwrap();
+        let blocked_chrome = screen.row_text(0);
+        let blocked_status = screen.row_text(19);
+        assert!(
+            blocked_chrome.contains('×'),
+            "chrome must keep '×' while critical stylesheet blocks paint: {blocked_chrome:?}"
+        );
+        assert!(
+            !blocked_chrome.contains('↻'),
+            "chrome must not prematurely flip to '↻' over blank body: {blocked_chrome:?}"
+        );
+        assert!(
+            !blocked_status.contains("Alpha Title"),
+            "status bar must not show page title while body is blank: {blocked_status:?}"
+        );
+
+        // Release /a.css and confirm body, title, and chrome flip to '↻' automatically.
+        css_a_gate.store(true, Ordering::Release);
+        let started = Instant::now();
+        loop {
+            let ready = step_once(&mut state, &mut observed_gen);
+            if ready && !is_navigation_loading(&state) {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(2), "page A timed out waiting for CSS");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let screen_a = state.last_screen.as_ref().unwrap();
+        assert!(screen_a.row_text(0).contains('↻'), "chrome should now show '↻': {:?}", screen_a.row_text(0));
+        assert!(screen_a.row_text(19).contains("Alpha Title"), "status should now show title: {:?}", screen_a.row_text(19));
+        let body_a: String = (1..19).map(|r| screen_a.row_text(r)).collect::<Vec<_>>().join("\n");
+        assert!(body_a.contains("Alpha Body Text"), "body A missing:\n{body_a}");
+
+        // 2. Navigate to B: release /b.css BEFORE EOF chunk finishes, then release EOF chunk
+        //    so batch.finished arrives when DOM already painted -> chrome must still flip '×' -> '↻'.
+        navigate_to_location_progressive(&mut state, loc_b);
+        let started = Instant::now();
+        while css_b_rx.try_recv().is_err() {
+            assert!(started.elapsed() < Duration::from_secs(2), "page B did not request /b.css");
+            step_once(&mut state, &mut observed_gen);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        css_b_gate.store(true, Ordering::Release);
+        let started = Instant::now();
+        loop {
+            let ready = step_once(&mut state, &mut observed_gen);
+            if ready && state.streaming.page_has_painted {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(2), "page B did not paint before EOF");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            state.last_screen.as_ref().unwrap().row_text(0).contains('×'),
+            "chrome must keep '×' while HTML EOF chunk is still open"
+        );
+        tail_b_gate.store(true, Ordering::Release);
+        let started = Instant::now();
+        loop {
+            step_once(&mut state, &mut observed_gen);
+            if !is_navigation_loading(&state)
+                && state.last_screen.as_ref().unwrap().row_text(0).contains('↻')
+            {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(2), "chrome stayed stuck on '×' after stream EOF");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // 3. History Back (Ctrl-B) -> A, then Forward (Ctrl-F) -> B cleanly without stuck blank/×.
+        let pump_settled = |state: &mut BrowserLoopState, obs: &mut u64, expected_title: &str, expected_body: &str| {
+            let started = Instant::now();
+            loop {
+                step_once(state, obs);
+                if !is_navigation_loading(state)
+                    && state.streaming.page_has_painted
+                    && let Some(screen) = state.last_screen.as_ref()
+                    && screen.row_text(0).contains('↻')
+                    && screen.row_text(19).contains(expected_title)
+                    && (1..19).any(|r| screen.row_text(r).contains(expected_body))
+                {
+                    return;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(3),
+                    "history navigation to {expected_title} did not settle (loading={}, painted={}, status={:?}, chrome={:?}, body={:?})",
+                    is_navigation_loading(state),
+                    state.streaming.page_has_painted,
+                    state.status,
+                    state.last_screen.as_ref().map(|s| s.row_text(0)),
+                    state.last_screen.as_ref().map(|s| (1..19).map(|r| s.row_text(r)).collect::<Vec<_>>().join("|")),
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        navigate_state_history(&mut state, true, 19);
+        pump_settled(&mut state, &mut observed_gen, "Alpha Title", "Alpha Body Text");
+
+        navigate_state_history(&mut state, false, 19);
+        pump_settled(&mut state, &mut observed_gen, "Beta Title", "Beta Body Text");
+
+        // 4. Error response (404 / transport failure) must stop loading indicator and show '↻' retry.
+        let loc_err = PageLocation::from_url(
+            blitz_traits::net::Url::parse(&format!("http://{addr}/missing.html")).unwrap(),
+        )
+        .unwrap();
+        let placeholder_err = Rc::new(RefCell::new(empty_reader_document(&loc_err, 140, 19).unwrap()));
+        let mut err_streaming = StreamingState {
+            loading_stopped: false,
+            page_has_painted: false,
+            status_is_transient: false,
+            ..StreamingState::default()
+        };
+        let err_status = match err_streaming.start_http_navigation(loc_err.clone(), NavigationKind::Initial, None) {
+            Ok(()) => loading_status_label(&loc_err),
+            Err(err) => panic!("failed to start err nav: {err}"),
+        };
+        let mut err_state = BrowserLoopState {
+            document: placeholder_err,
+            history: Some(BrowserHistory::new(loc_err.clone())),
+            runtime: None,
+            runtime_document_id: None,
+            chrome: Some(BrowserChrome::new(loc_err.url.as_str())),
+            status: err_status,
+            streaming: err_streaming,
+            cols: 140,
+            rows: 20,
+            last_drawn_size: None,
+            dirty: true,
+            rendered_generation: None,
+            last_screen: None,
+            page_scroll_y: Some(0.0),
+            scrollbar_drag: None,
+            selection: TextSelection::default(),
+            pending_clipboard_copy: None,
+            pending_selection_refresh: false,
+            pending_viewport_relayout: false,
+            scroll_range_cache: ScrollRangeCache::default(),
+            render_cache: renderer::RenderCache::default(),
+            last_resource_resolve: Instant::now(),
+        };
+        let started = Instant::now();
+        while !err_state.status.starts_with("Could not open page:") {
+            assert!(started.elapsed() < Duration::from_secs(2), "404 navigation did not fail cleanly");
+            step_once(&mut err_state, &mut observed_gen);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !is_navigation_loading(&err_state),
+            "failed navigation must not keep loading state active"
+        );
+        assert!(
+            err_state.last_screen.as_ref().unwrap().row_text(0).contains('↻'),
+            "failed navigation must flip chrome button to '↻' retry: {:?}",
+            err_state.last_screen.as_ref().unwrap().row_text(0)
+        );
+
+        stopping.store(true, Ordering::Release);
+        let _ = server_thread.join();
     }
 }
