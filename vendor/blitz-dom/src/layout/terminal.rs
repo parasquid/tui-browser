@@ -341,6 +341,7 @@ pub struct TerminalLayoutStyle<'a> {
     pub(crate) visible_borders: taffy::Rect<bool>,
     pub(crate) collapsed_table_cell: bool,
     pub(crate) min_inline_size_override: Option<f32>,
+    pub(crate) min_block_size_override: Option<f32>,
 }
 
 impl<'a> TerminalLayoutStyle<'a> {
@@ -378,6 +379,7 @@ impl<'a> TerminalLayoutStyle<'a> {
             },
             collapsed_table_cell,
             min_inline_size_override: None,
+            min_block_size_override: None,
         }
     }
 
@@ -389,6 +391,11 @@ impl<'a> TerminalLayoutStyle<'a> {
     #[inline]
     pub(crate) fn set_min_inline_size_override(&mut self, min_width: Option<f32>) {
         self.min_inline_size_override = min_width;
+    }
+
+    #[inline]
+    pub(crate) fn set_min_block_size_override(&mut self, floor: f32) {
+        self.min_block_size_override = Some(floor);
     }
 }
 
@@ -459,6 +466,14 @@ impl taffy::CoreStyle for TerminalLayoutStyle<'_> {
         let mut min_size = self.inner.min_size();
         if let Some(floor) = self.min_inline_size_override {
             min_size.width = taffy::LengthPercentageAuto::length(floor);
+        }
+        if let Some(floor) = self.min_block_size_override {
+            let raw = min_size.height.into_raw();
+            if raw.tag() == taffy::CompactLength::AUTO_TAG
+                || (raw.tag() == taffy::CompactLength::LENGTH_TAG && raw.value() < floor)
+            {
+                min_size.height = taffy::LengthPercentageAuto::length(floor);
+            }
         }
         min_size
     }

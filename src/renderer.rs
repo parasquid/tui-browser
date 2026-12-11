@@ -67,6 +67,7 @@ pub struct Cell {
     border_directions: u8,
     continuation: bool,
     link: Option<NodeId>,
+    control: Option<NodeId>,
     image: bool,
     text_meta: Option<TextCellMeta>,
 }
@@ -83,6 +84,7 @@ impl Cell {
             border_directions: 0,
             continuation: false,
             link: None,
+            control: None,
             image: false,
             text_meta: None,
         }
@@ -117,6 +119,7 @@ impl Default for Cell {
             border_directions: 0,
             continuation: false,
             link: None,
+            control: None,
             image: false,
             text_meta: None,
         }
@@ -177,6 +180,8 @@ pub struct Screen {
     cells: Vec<Cell>,
     text_lines: Vec<TextLineBox>,
     button: Option<CellRect>,
+    select_popup_rects: Vec<(CellRect, NodeId, usize)>,
+    form_overlay: crate::forms::FormRenderOverlay,
     scroll_target: Option<NodeId>,
     status: String,
     clip: CellRect,
@@ -1346,6 +1351,20 @@ impl Screen {
             .and_then(|cell| cell.link)
     }
 
+    pub fn control_at(&self, col: u16, row: u16) -> Option<NodeId> {
+        self.cells
+            .get(usize::from(row) * usize::from(self.cols) + usize::from(col))
+            .and_then(|cell| cell.control)
+    }
+
+    pub fn select_popup_option_at(&self, col: u16, row: u16) -> Option<(NodeId, usize)> {
+        self.select_popup_rects
+            .iter()
+            .rev()
+            .find(|(rect, _, _)| rect.contains(col, row))
+            .map(|(_, select_id, index)| (*select_id, *index))
+    }
+
     pub fn configure_scrollbar(&mut self, range: f64, viewport_height: f64) {
         self.scrollbar = ScrollbarGeometry::new(
             self.cols.saturating_sub(1),
@@ -1409,6 +1428,9 @@ impl Screen {
         if let Some(button) = self.button.as_mut() {
             button.y = button.y.saturating_add(1);
         }
+        for (rect, _, _) in &mut self.select_popup_rects {
+            rect.y = rect.y.saturating_add(1);
+        }
         self.clip.y = self.clip.y.saturating_add(1);
         self.overflow_clip.y = self.overflow_clip.y.saturating_add(1);
         if let Some(scrollbar) = self.scrollbar.as_mut() {
@@ -1461,6 +1483,26 @@ pub fn render_document_at_scroll_with_cache(
     page_scroll_y: f64,
     cache: &mut RenderCache,
 ) -> Screen {
+    render_document_at_scroll_with_forms(
+        document,
+        cols,
+        rows,
+        status,
+        page_scroll_y,
+        cache,
+        crate::forms::FormRenderOverlay::default(),
+    )
+}
+
+pub fn render_document_at_scroll_with_forms(
+    document: &BaseDocument,
+    cols: u16,
+    rows: u16,
+    status: impl Into<String>,
+    page_scroll_y: f64,
+    cache: &mut RenderCache,
+    forms: crate::forms::FormRenderOverlay,
+) -> Screen {
     cache.prepare(document);
     #[cfg(test)]
     {
@@ -1478,6 +1520,8 @@ pub fn render_document_at_scroll_with_cache(
         cells: vec![Cell::default(); usize::from(cols) * usize::from(rows)],
         text_lines: Vec::new(),
         button: None,
+        select_popup_rects: Vec::new(),
+        form_overlay: forms,
         scroll_target: None,
         status: status.into(),
         page_scroll_y,
@@ -1529,6 +1573,9 @@ pub fn render_document_at_scroll_with_cache(
         );
     }
     screen.scroll_target = choose_scroll_target(document, &scroll_candidates);
+    if let Some((select_id, highlighted_idx)) = forms.open_select {
+        draw_open_select_popup(document, select_id, highlighted_idx, cache, &mut screen);
+    }
     screen.button =
         element_rect(document, "button").and_then(|rect| visible_cell_rect(rect, &screen));
     draw_status(&mut screen);
@@ -1545,6 +1592,8 @@ pub fn render_status_screen(cols: u16, rows: u16, status: impl Into<String>) -> 
         cells: vec![Cell::default(); usize::from(cols) * usize::from(rows)],
         text_lines: Vec::new(),
         button: None,
+        select_popup_rects: Vec::new(),
+        form_overlay: crate::forms::FormRenderOverlay::default(),
         scroll_target: None,
         status: status.into(),
         page_scroll_y: 0.0,
@@ -2126,6 +2175,7 @@ fn collect_fallback_glyph_entries(runs: &[TextRun], fallback: &str) -> Vec<(Stri
             bold: false,
             italic: false,
             link: None,
+            control: None,
             line_break: false,
         }];
         &fallback_runs[..]
@@ -2273,6 +2323,23 @@ fn draw_subtree(
         }
         let style = cache.style_flags(document, node_id);
         if style.hidden {
+            if let Some(control_kind) = crate::forms::classify_control(document, node_id)
+                && matches!(
+                    control_kind,
+                    crate::forms::ControlKind::Checkbox | crate::forms::ControlKind::Radio
+                )
+            {
+                let display = document.resolved_style_value(node_id, "display");
+                let visibility = document.resolved_style_value(node_id, "visibility");
+                if !display.eq_ignore_ascii_case("none")
+                    && !visibility.eq_ignore_ascii_case("hidden")
+                    && !visibility.eq_ignore_ascii_case("collapse")
+                    && let Some(rect) =
+                        scrolled_node_box_rect(document, node_id, is_fixed, screen, cache)
+                {
+                    set_control_in_rect(screen, rect, Some(node_id));
+                }
+            }
             let bounds = SubtreePaintBounds::default();
             cache.subtree_paint_bounds.insert(node_id, bounds);
             return bounds;
@@ -2385,6 +2452,10 @@ fn draw_subtree(
                     );
                 }
             }
+            let control_kind = crate::forms::classify_control(document, node_id);
+            if control_kind.is_some() {
+                set_control_in_rect(screen, paint_rect, Some(node_id));
+            }
             if tag == "img" {
                 let paint_raster = raster_image.cloned().or_else(|| {
                     let Some(ImageData::Svg(svg)) = element.image_data() else {
@@ -2398,6 +2469,16 @@ fn draw_subtree(
                 draw_image(node, rect, paint_rect, paint_raster.as_ref(), screen);
                 let image_link = nearest_link_ancestor(document, node_id);
                 set_link_in_rect(screen, paint_rect, image_link);
+            } else if let Some(kind) = control_kind.filter(|k| {
+                matches!(
+                    k,
+                    crate::forms::ControlKind::Checkbox
+                        | crate::forms::ControlKind::Radio
+                        | crate::forms::ControlKind::Select
+                        | crate::forms::ControlKind::TextInput { .. }
+                )
+            }) {
+                draw_form_control_contents(document, node_id, kind, paint_rect, screen);
             } else {
                 let is_inline_span =
                     matches!(style.display, DisplayMode::Inline | DisplayMode::InlineFlow);
@@ -2423,17 +2504,26 @@ fn draw_subtree(
         if (tag == "img" && raster_image.is_none()) || uses_fallback_text {
             bounds.uncertain = true;
         }
-        let children_bounds = draw_subtree_children(
-            document,
-            node_id,
-            screen,
-            skip_fixed,
-            is_fixed,
-            cache,
-            scroll_candidates,
+        let skip_replaced_form_children = matches!(
+            crate::forms::classify_control(document, node_id),
+            Some(
+                crate::forms::ControlKind::Select
+                    | crate::forms::ControlKind::TextInput { .. }
+            )
         );
-        if !clips_children {
-            bounds.include(children_bounds);
+        if !skip_replaced_form_children {
+            let children_bounds = draw_subtree_children(
+                document,
+                node_id,
+                screen,
+                skip_fixed,
+                is_fixed,
+                cache,
+                scroll_candidates,
+            );
+            if !clips_children {
+                bounds.include(children_bounds);
+            }
         }
         screen.table_cell_row_shift = old_cell_row_shift;
         screen.overflow_clip = old_overflow_clip;
@@ -3101,10 +3191,20 @@ fn draw_text_in_box(
     let is_button = node
         .element_data()
         .is_some_and(|element| element.name.local.to_string() == "button");
-    let y = if is_button {
+    let text_row = if is_button {
         (text_y_px / LINE_HEIGHT_PX as f32).floor()
     } else {
         (text_y_px / LINE_HEIGHT_PX as f32).ceil()
+    };
+    let projected_rect = ProjectedCellBox::from_css_rect(rect);
+    let content_top = projected_rect.top + i32::from(layout.border.top > 0.0);
+    let content_bottom = projected_rect.bottom - i32::from(layout.border.bottom > 0.0);
+    // Layout coordinates can put a button's text on the same terminal row as its
+    // rounded top border. Keep the label inside the box's projected content rows.
+    let y = if is_button && content_top < content_bottom {
+        (text_row as i32).clamp(content_top, content_bottom - 1)
+    } else {
+        text_row as i32
     };
     if x < 0.0 || x >= f32::from(screen.cols) {
         return;
@@ -3151,11 +3251,16 @@ fn draw_inline_layout(
     for line in inline.layout.lines() {
         let metrics = line.metrics();
         let items = line.items().collect::<Vec<_>>();
-        let first_glyph_offset = items.iter().find_map(|item| match item {
+        let first_item_offset = items.iter().find_map(|item| match item {
             PositionedLayoutItem::GlyphRun(glyph_run) => Some(glyph_run.offset()),
+            PositionedLayoutItem::InlineBox(inline_box)
+                if inline_box.kind == parley::InlineBoxKind::InFlow =>
+            {
+                Some(inline_box.x)
+            }
             _ => None,
         });
-        let left_aligned = first_glyph_offset
+        let left_aligned = first_item_offset
             .is_some_and(|offset| (offset - metrics.inline_min_coord).abs() <= 0.5);
         let projected_rect = ProjectedCellBox::from_css_rect(rect);
         let rect_top = projected_rect.top as isize;
@@ -3193,13 +3298,13 @@ fn draw_inline_layout(
             .min(rect_right)
             .min(screen.cols as isize)
             .min(physical_max);
-        let mut natural_col = first_glyph_offset
+        let mut natural_col = first_item_offset
             .map_or(line_min, |offset| {
                 ((rect.x + origin_x + offset / scale) / CHAR_WIDTH_PX as f32).round() as isize
             })
             .max(physical_min);
         if previous_line.is_none() {
-            let ceil_col = first_glyph_offset
+            let ceil_col = first_item_offset
                 .map_or(
                     ((rect.x + origin_x + metrics.inline_min_coord / scale)
                         / CHAR_WIDTH_PX as f32)
@@ -3226,39 +3331,89 @@ fn draw_inline_layout(
         let mut seen_clusters = HashSet::new();
         let mut clusters = Vec::new();
         for item in items {
-            let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
-                continue;
-            };
-            for cluster in glyph_run.run().visual_clusters() {
-                let range = cluster.text_range();
-                let base_offset = range.start as u32;
-                let Some(text) = inline.text.get(range.clone()) else {
-                    continue;
-                };
-                if !seen_clusters.insert(range) {
-                    continue;
+            match item {
+                PositionedLayoutItem::GlyphRun(glyph_run) => {
+                    for cluster in glyph_run.run().visual_clusters() {
+                        let range = cluster.text_range();
+                        let base_offset = range.start as u32;
+                        let Some(text) = inline.text.get(range.clone()) else {
+                            continue;
+                        };
+                        if !seen_clusters.insert(range) {
+                            continue;
+                        }
+                        let brush_node = cluster.style().brush.id;
+                        let color =
+                            parse_color(&document.resolved_style_value(brush_node, "color"))
+                                .unwrap_or(Color::Rgb {
+                                    r: 220,
+                                    g: 230,
+                                    b: 243,
+                                });
+                        let background = parse_color(
+                            &document.resolved_style_value(brush_node, "background-color"),
+                        );
+                        let link = nearest_link_ancestor(document, brush_node);
+                        let control = nearest_control_ancestor(document, brush_node);
+                        let (bold, italic) = resolved_text_emphasis(document, brush_node);
+                        clusters.push((
+                            text.to_owned(),
+                            color,
+                            background,
+                            link,
+                            control,
+                            bold,
+                            italic,
+                            terminal_cluster_width(text, cluster.advance(), scale),
+                            base_offset,
+                        ));
+                    }
                 }
-                let brush_node = cluster.style().brush.id;
-                let color = parse_color(&document.resolved_style_value(brush_node, "color"))
-                    .unwrap_or(Color::Rgb {
-                        r: 220,
-                        g: 230,
-                        b: 243,
-                    });
-                let background =
-                    parse_color(&document.resolved_style_value(brush_node, "background-color"));
-                let link = nearest_link_ancestor(document, brush_node);
-                let (bold, italic) = resolved_text_emphasis(document, brush_node);
-                clusters.push((
-                    text.to_owned(),
-                    color,
-                    background,
-                    link,
-                    bold,
-                    italic,
-                    terminal_cluster_width(text, cluster.advance(), scale),
-                    base_offset,
-                ));
+                PositionedLayoutItem::InlineBox(inline_box)
+                    if inline_box.kind == parley::InlineBoxKind::InFlow =>
+                {
+                    let node_id = NodeId::from_u64(inline_box.id);
+                    let Some(_) = document.get_node(node_id) else {
+                        continue;
+                    };
+                    let text = "\u{fffc}";
+                    let color =
+                        parse_color(&document.resolved_style_value(node_id, "color")).unwrap_or(
+                            Color::Rgb {
+                                r: 220,
+                                g: 230,
+                                b: 243,
+                            },
+                        );
+                    let background =
+                        parse_color(&document.resolved_style_value(node_id, "background-color"));
+                    let link = nearest_link_ancestor(document, node_id);
+                    let control = nearest_control_ancestor(document, node_id);
+                    let (bold, italic) = resolved_text_emphasis(document, node_id);
+                    let base_offset = inline
+                        .layout
+                        .inline_boxes()
+                        .find(|candidate| candidate.id == inline_box.id)
+                        .map(|candidate| candidate.index as u32)
+                        .unwrap_or_default();
+                    let width = if inline_box.width.abs() <= f32::EPSILON {
+                        0
+                    } else {
+                        terminal_cluster_width(text, inline_box.width, scale)
+                    };
+                    clusters.push((
+                        text.to_owned(),
+                        color,
+                        background,
+                        link,
+                        control,
+                        bold,
+                        italic,
+                        width,
+                        base_offset,
+                    ));
+                }
+                PositionedLayoutItem::InlineBox(_) => {}
             }
         }
         if clusters.is_empty() {
@@ -3293,12 +3448,12 @@ fn draw_inline_layout(
         while index < clusters.len() {
             let is_space = clusters[index].0.chars().all(char::is_whitespace);
             if is_space {
-                let (text, color, background, link, bold, italic, width, base_offset) =
+                let (text, color, background, link, control, bold, italic, width, base_offset) =
                     &clusters[index];
                 let next_word_width: isize = clusters[index + 1..]
                     .iter()
                     .take_while(|cluster| !cluster.0.chars().all(char::is_whitespace))
-                    .map(|cluster| cluster.6)
+                    .map(|cluster| cluster.7)
                     .sum();
                 let next_word_wraps = next_word_width > 0
                     && col + *width > line_min
@@ -3318,6 +3473,7 @@ fn draw_inline_layout(
                         *bold,
                         *italic,
                         *link,
+                        *control,
                         focused,
                         rect,
                         selectable.then_some(DomTextPoint {
@@ -3333,11 +3489,11 @@ fn draw_inline_layout(
             }
 
             let mut word_end = index + 1;
-            let mut word_width = clusters[index].6;
+            let mut word_width = clusters[index].7;
             while word_end < clusters.len()
                 && !clusters[word_end].0.chars().all(char::is_whitespace)
             {
-                word_width += clusters[word_end].6;
+                word_width += clusters[word_end].7;
                 word_end += 1;
             }
             if col > line_min && col + word_width > line_max {
@@ -3355,7 +3511,7 @@ fn draw_inline_layout(
             } else {
                 rect
             };
-            for (text, color, background, link, bold, italic, width, base_offset) in
+            for (text, color, background, link, control, bold, italic, width, base_offset) in
                 &clusters[index..word_end]
             {
                 if *width > 0 && col + *width > line_max && col > line_min && !word_overflows_line {
@@ -3374,6 +3530,7 @@ fn draw_inline_layout(
                         *bold,
                         *italic,
                         *link,
+                        *control,
                         focused,
                         word_rect,
                         Some(DomTextPoint {
@@ -3382,7 +3539,7 @@ fn draw_inline_layout(
                             node_id: Some(node_id),
                         }),
                     );
-                    if *width > 0 {
+                    if *width > 0 && !text.contains('\u{fffc}') {
                         screen.record_text_line_box(
                             row,
                             dom_order,
@@ -3449,6 +3606,17 @@ fn nearest_link_ancestor(document: &BaseDocument, node_id: NodeId) -> Option<Nod
     None
 }
 
+fn nearest_control_ancestor(document: &BaseDocument, node_id: NodeId) -> Option<NodeId> {
+    let mut current = Some(node_id);
+    while let Some(id) = current {
+        if crate::forms::classify_control(document, id).is_some() {
+            return Some(id);
+        }
+        current = document.get_node(id)?.parent;
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_inline_run_text(
     screen: &mut Screen,
@@ -3460,6 +3628,7 @@ fn draw_inline_run_text(
     bold: bool,
     italic: bool,
     link: Option<NodeId>,
+    control: Option<NodeId>,
     focused: Option<NodeId>,
     rect: BoxRect,
     base_point: Option<DomTextPoint>,
@@ -3495,6 +3664,7 @@ fn draw_inline_run_text(
                     bold,
                     italic,
                     link,
+                    control,
                     focused,
                     point,
                 );
@@ -3512,6 +3682,7 @@ fn draw_inline_run_text(
                 bold,
                 italic,
                 link,
+                control,
                 focused,
                 point,
             );
@@ -3528,6 +3699,7 @@ struct TextRun {
     bold: bool,
     italic: bool,
     link: Option<NodeId>,
+    control: Option<NodeId>,
     line_break: bool,
 }
 
@@ -3538,8 +3710,9 @@ fn inline_runs(document: &BaseDocument, node_id: NodeId) -> Vec<TextRun> {
             .element_data()
             .filter(|element| element.is_link())
             .map(|_| node_id);
+        let inherited_control = crate::forms::classify_control(document, node_id).map(|_| node_id);
         for child_id in node.children.iter().copied() {
-            collect_inline_runs(document, child_id, inherited_link, &mut runs);
+            collect_inline_runs(document, child_id, inherited_link, inherited_control, &mut runs);
         }
     }
     runs
@@ -3549,6 +3722,7 @@ fn collect_inline_runs(
     document: &BaseDocument,
     node_id: NodeId,
     inherited_link: Option<NodeId>,
+    inherited_control: Option<NodeId>,
     runs: &mut Vec<TextRun>,
 ) {
     let Some(node) = document.get_node(node_id) else {
@@ -3577,6 +3751,7 @@ fn collect_inline_runs(
             bold,
             italic,
             link: inherited_link,
+            control: inherited_control,
             line_break: false,
         });
         return;
@@ -3601,6 +3776,7 @@ fn collect_inline_runs(
             bold,
             italic,
             link: inherited_link,
+            control: inherited_control,
             line_break: true,
         });
         return;
@@ -3613,6 +3789,11 @@ fn collect_inline_runs(
     } else {
         inherited_link
     };
+    let control = if crate::forms::classify_control(document, node_id).is_some() {
+        Some(node_id)
+    } else {
+        inherited_control
+    };
     let color =
         parse_color(&document.resolved_style_value(node_id, "color")).unwrap_or(Color::Rgb {
             r: 220,
@@ -3623,7 +3804,7 @@ fn collect_inline_runs(
     let children = node.children.iter().copied().collect::<Vec<_>>();
     for child_id in children {
         let before = runs.len();
-        collect_inline_runs(document, child_id, link, runs);
+        collect_inline_runs(document, child_id, link, control, runs);
         for run in &mut runs[before..] {
             if run.color
                 == (Color::Rgb {
@@ -3689,6 +3870,7 @@ fn draw_text_runs_with_order(
             bold,
             italic,
             link: None,
+            control: crate::forms::classify_control(document, node_id).map(|_| node_id),
             line_break: false,
         }]
     } else {
@@ -3702,6 +3884,7 @@ fn draw_text_runs_with_order(
         bold: bool,
         italic: bool,
         link: Option<NodeId>,
+        control: Option<NodeId>,
         line_break: bool,
     }
     let mut glyphs = Vec::new();
@@ -3715,6 +3898,7 @@ fn draw_text_runs_with_order(
                 bold: run.bold,
                 italic: run.italic,
                 link: run.link,
+                control: run.control,
                 line_break: true,
             });
             pending_space = false;
@@ -3737,6 +3921,7 @@ fn draw_text_runs_with_order(
                     bold: run.bold,
                     italic: run.italic,
                     link: run.link,
+                    control: run.control,
                     line_break: false,
                 });
             }
@@ -3747,6 +3932,7 @@ fn draw_text_runs_with_order(
                 bold: run.bold,
                 italic: run.italic,
                 link: run.link,
+                control: run.control,
                 line_break: false,
             });
             pending_space = false;
@@ -3788,6 +3974,7 @@ fn draw_text_runs_with_order(
                     glyph.bold,
                     glyph.italic,
                     glyph.link,
+                    glyph.control,
                     focused,
                     text_point,
                 );
@@ -3827,6 +4014,7 @@ fn draw_text_runs_with_order(
                     glyph.bold,
                     glyph.italic,
                     glyph.link,
+                    glyph.control,
                     focused,
                     Some(DomTextPoint {
                         dom_order,
@@ -3853,6 +4041,7 @@ fn draw_text_runs_with_order(
             glyph.bold,
             glyph.italic,
             glyph.link,
+            glyph.control,
             focused,
             Some(DomTextPoint {
                 dom_order,
@@ -3891,6 +4080,7 @@ fn write_styled_text_cell(
     bold: bool,
     italic: bool,
     link: Option<NodeId>,
+    control: Option<NodeId>,
     focused: Option<NodeId>,
     text_point: Option<DomTextPoint>,
 ) {
@@ -3926,6 +4116,19 @@ fn write_styled_text_cell(
         link,
         text_meta,
     );
+    if let Some(ctrl) = control {
+        let width = UnicodeWidthStr::width(grapheme);
+        if let Some(cell) = get_cell_mut(screen, col, row) {
+            cell.control = Some(ctrl);
+        }
+        if width > 1
+            && let Some(next_col) = col.checked_add(1)
+            && let Some(cell) = get_cell_mut(screen, next_col, row)
+            && cell.continuation
+        {
+            cell.control = Some(ctrl);
+        }
+    }
 }
 
 fn draw_image(
@@ -4095,6 +4298,629 @@ fn draw_image_fallback_text(
 
 fn cell_is_visible(screen: &Screen, col: u16, row: u16) -> bool {
     col < screen.cols && row < screen.rows.saturating_sub(1) && screen.clip.contains(col, row)
+}
+
+fn scrolled_node_box_rect(
+    document: &BaseDocument,
+    node_id: NodeId,
+    is_fixed: bool,
+    screen: &Screen,
+    cache: &mut RenderCache,
+) -> Option<BoxRect> {
+    let node = document.get_node(node_id)?;
+    let (mut x, mut y) = cache.layout_position(document, node_id)?;
+    if !is_fixed {
+        x -= document.viewport_scroll().x as f32;
+        y -= screen.page_scroll_y as f32;
+    }
+    let size = node.final_layout().size;
+    Some(BoxRect {
+        x,
+        y,
+        width: size.width,
+        height: size.height,
+    })
+}
+
+fn set_control_in_rect(screen: &mut Screen, rect: BoxRect, control: Option<NodeId>) {
+    let Some(visible) = ProjectedCellBox::from_css_rect(rect).to_visible_cell_rect(screen) else {
+        return;
+    };
+    let clipped = visible.intersect(screen.clip).intersect(screen.overflow_clip);
+    if clipped.width == 0 || clipped.height == 0 {
+        return;
+    }
+    for row in clipped.y..clipped.y.saturating_add(clipped.height) {
+        for col in clipped.x..clipped.x.saturating_add(clipped.width) {
+            if let Some(cell) = get_cell_mut(screen, col, row) {
+                cell.control = control;
+            }
+        }
+    }
+}
+
+fn control_border_drawn(document: &BaseDocument, node_id: NodeId, edge: &str) -> bool {
+    pixel_value(&document.resolved_style_value(node_id, &format!("border-{edge}-width"))) > 0.0
+        && parse_border_color(
+            &document.resolved_style_value(node_id, &format!("border-{edge}-color")),
+        )
+        .is_ok_and(|c| c.is_some())
+}
+
+fn inset_axis_for_borders(start: i32, end: i32, draw_start: bool, draw_end: bool) -> (i32, i32) {
+    let span = end - start;
+    if span >= 3 {
+        (start + i32::from(draw_start), end - i32::from(draw_end))
+    } else if span == 2 && (draw_start || draw_end) {
+        if draw_start {
+            (start + 1, end)
+        } else {
+            (start, end - 1)
+        }
+    } else {
+        (start, end)
+    }
+}
+
+fn control_inner_cell_rect(
+    document: &BaseDocument,
+    node_id: NodeId,
+    kind: crate::forms::ControlKind,
+    paint_rect: BoxRect,
+    screen: &Screen,
+) -> Option<CellRect> {
+    let projected = ProjectedCellBox::from_css_rect(paint_rect);
+    let draw_left = projected.right > projected.left && control_border_drawn(document, node_id, "left");
+    let draw_right = projected.right > projected.left && control_border_drawn(document, node_id, "right");
+    let draw_top = projected.bottom > projected.top && control_border_drawn(document, node_id, "top");
+    let draw_bottom = projected.bottom > projected.top && control_border_drawn(document, node_id, "bottom");
+
+    let (mut inner_left, mut inner_right) =
+        inset_axis_for_borders(projected.left, projected.right, draw_left, draw_right);
+    let (inner_top, inner_bottom) =
+        inset_axis_for_borders(projected.top, projected.bottom, draw_top, draw_bottom);
+
+    if matches!(
+        kind,
+        crate::forms::ControlKind::TextInput { .. } | crate::forms::ControlKind::Select
+    ) && let Some(layout) = document.get_node(node_id).map(|n| n.final_layout())
+    {
+        let pad_l = (layout.padding.left / CHAR_WIDTH_PX as f32).floor().max(0.0) as i32;
+        let pad_r = (layout.padding.right / CHAR_WIDTH_PX as f32).floor().max(0.0) as i32;
+        let span = inner_right - inner_left;
+        if pad_l + pad_r < span.saturating_sub(3) {
+            inner_left += pad_l;
+            inner_right -= pad_r;
+        } else if pad_l < span.saturating_sub(3) {
+            inner_left += pad_l;
+        }
+    }
+
+    let max_cols = i32::from(screen.content_cols);
+    let max_rows = i32::from(screen.rows.saturating_sub(1));
+    let left = inner_left.clamp(0, max_cols);
+    let right = inner_right.clamp(left, max_cols);
+    let top = inner_top.clamp(0, max_rows);
+    let bottom = inner_bottom.clamp(top, max_rows);
+    let rect = (right > left && bottom > top).then_some(CellRect {
+        x: left as u16,
+        y: top as u16,
+        width: (right - left) as u16,
+        height: (bottom - top) as u16,
+    })?;
+    let clipped = rect.intersect(screen.clip).intersect(screen.overflow_clip);
+    (clipped.width > 0 && clipped.height > 0).then_some(clipped)
+}
+
+fn contrasting_ink(bg: Color) -> Color {
+    let [r, g, b] = rgb_channels(bg);
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if luma > 140.0 {
+        Color::Rgb { r: 20, g: 24, b: 32 }
+    } else {
+        Color::Rgb {
+            r: 230,
+            g: 236,
+            b: 244,
+        }
+    }
+}
+
+fn muted_ink(bg: Color) -> Color {
+    let [r, g, b] = rgb_channels(bg);
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if luma > 140.0 {
+        Color::Rgb {
+            r: 105,
+            g: 112,
+            b: 124,
+        }
+    } else {
+        Color::Rgb {
+            r: 135,
+            g: 145,
+            b: 162,
+        }
+    }
+}
+
+fn fill_form_rect(
+    screen: &mut Screen,
+    rect: CellRect,
+    fg: Color,
+    bg: Color,
+    control: Option<NodeId>,
+) {
+    for row in rect.y..rect.y.saturating_add(rect.height) {
+        for col in rect.x..rect.x.saturating_add(rect.width) {
+            write_text_cell(screen, col, row, ' ', fg, Some(bg));
+            if let Some(cell) = get_cell_mut(screen, col, row) {
+                cell.control = control;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_single_line_form_text(
+    screen: &mut Screen,
+    col: u16,
+    row: u16,
+    width: u16,
+    text: &str,
+    fg: Color,
+    bg: Color,
+    bold: bool,
+    caret_byte_in_line: Option<usize>,
+    control: Option<NodeId>,
+) {
+    let max_cols = usize::from(width);
+    if max_cols == 0 {
+        return;
+    }
+
+    let mut glyphs: Vec<(usize, &str, usize)> = Vec::new();
+    let mut byte_pos = 0usize;
+    let mut total_w = 0usize;
+    let mut caret_display_col = 0usize;
+    let mut found_caret = false;
+
+    for g in text.graphemes(true) {
+        let w = UnicodeWidthStr::width(g);
+        if let Some(caret_b) = caret_byte_in_line
+            && !found_caret
+            && caret_b <= byte_pos
+        {
+            caret_display_col = total_w;
+            found_caret = true;
+        }
+        glyphs.push((byte_pos, g, w));
+        total_w += w;
+        byte_pos += g.len();
+    }
+    if caret_byte_in_line.is_some() && !found_caret {
+        caret_display_col = total_w;
+    }
+
+    let scroll_cols = if caret_byte_in_line.is_some() && caret_display_col >= max_cols {
+        caret_display_col + 1 - max_cols
+    } else {
+        0
+    };
+
+    for offset in 0..width {
+        let x = col.saturating_add(offset);
+        write_text_cell(screen, x, row, ' ', fg, Some(bg));
+        if let Some(cell) = get_cell_mut(screen, x, row) {
+            cell.control = control;
+        }
+    }
+
+    let mut running_col = 0usize;
+    for (_, g, w) in glyphs {
+        if w == 0 {
+            continue;
+        }
+        let end_col = running_col + w;
+        if end_col <= scroll_cols {
+            running_col = end_col;
+            continue;
+        }
+        let local_col = running_col.saturating_sub(scroll_cols);
+        if local_col + w > max_cols {
+            break;
+        }
+        let x = col.saturating_add(local_col as u16);
+        write_grapheme_cell(screen, x, row, g, fg, Some(bg), bold, false, None, None);
+        if let Some(cell) = get_cell_mut(screen, x, row) {
+            cell.control = control;
+        }
+        running_col = end_col;
+    }
+
+    if caret_byte_in_line.is_some() {
+        let visible_caret_col = caret_display_col
+            .saturating_sub(scroll_cols)
+            .min(max_cols.saturating_sub(1));
+        let cx = col.saturating_add(visible_caret_col as u16);
+        if let Some(cell) = get_cell_mut(screen, cx, row) {
+            cell.background = Color::Rgb {
+                r: 77,
+                g: 144,
+                b: 254,
+            };
+            cell.foreground = Color::Rgb {
+                r: 255,
+                g: 255,
+                b: 255,
+            };
+        }
+    }
+}
+
+fn draw_form_control_contents(
+    document: &BaseDocument,
+    node_id: NodeId,
+    kind: crate::forms::ControlKind,
+    paint_rect: BoxRect,
+    screen: &mut Screen,
+) {
+    let Some(inner) = control_inner_cell_rect(document, node_id, kind, paint_rect, screen) else {
+        return;
+    };
+    let focused = document.get_focussed_node_id() == Some(node_id);
+    let disabled = crate::forms::is_control_disabled(document, node_id);
+    let base_bg = parse_color(&document.resolved_style_value(node_id, "background-color"))
+        .unwrap_or_else(|| cell_background(screen, inner.x, inner.y));
+    let mut fg = parse_color(&document.resolved_style_value(node_id, "color"))
+        .filter(|&c| rgb_channels(c) != rgb_channels(base_bg))
+        .unwrap_or_else(|| contrasting_ink(base_bg));
+    if disabled {
+        fg = muted_ink(base_bg);
+    }
+
+    let focus_bg = Color::Rgb {
+        r: 34,
+        g: 74,
+        b: 138,
+    };
+    let focus_fg = Color::Rgb {
+        r: 255,
+        g: 255,
+        b: 255,
+    };
+
+    match kind {
+        crate::forms::ControlKind::Checkbox => {
+            let checked = crate::forms::checkbox_checked(document, node_id);
+            let label = if checked { "[x]" } else { "[ ]" };
+            let (cfg, cbg) = if focused {
+                (focus_fg, focus_bg)
+            } else {
+                (fg, base_bg)
+            };
+            draw_single_line_form_text(
+                screen,
+                inner.x,
+                inner.y,
+                inner.width,
+                label,
+                cfg,
+                cbg,
+                checked || focused,
+                None,
+                Some(node_id),
+            );
+        }
+        crate::forms::ControlKind::Radio => {
+            let checked = crate::forms::checkbox_checked(document, node_id);
+            let label = if checked { "(o)" } else { "( )" };
+            let (cfg, cbg) = if focused {
+                (focus_fg, focus_bg)
+            } else {
+                (fg, base_bg)
+            };
+            draw_single_line_form_text(
+                screen,
+                inner.x,
+                inner.y,
+                inner.width,
+                label,
+                cfg,
+                cbg,
+                checked || focused,
+                None,
+                Some(node_id),
+            );
+        }
+        crate::forms::ControlKind::Select => {
+            let mut label = crate::forms::select_display_label(document, node_id);
+            let max_text_cols = usize::from(inner.width.saturating_sub(2));
+            let truncated = truncate_cells(&label, max_text_cols);
+            label = format!("{truncated: <width$}▾", width = max_text_cols);
+            let (cfg, cbg) = if focused {
+                (focus_fg, focus_bg)
+            } else {
+                (fg, base_bg)
+            };
+            draw_single_line_form_text(
+                screen,
+                inner.x,
+                inner.y,
+                inner.width,
+                &label,
+                cfg,
+                cbg,
+                focused,
+                None,
+                Some(node_id),
+            );
+        }
+        crate::forms::ControlKind::TextInput {
+            multiline,
+            password,
+            ..
+        } => {
+            let caret_byte = screen
+                .form_overlay
+                .focused_text
+                .filter(|(fid, _, _)| *fid == node_id)
+                .map(|(_, byte_idx, _)| byte_idx)
+                .or_else(|| {
+                    focused.then(|| crate::forms::text_cursor_byte_index(document, node_id))
+                });
+            let (display_text, is_placeholder) =
+                crate::forms::text_control_display_value(document, node_id, password);
+            let text_fg = if is_placeholder {
+                muted_ink(base_bg)
+            } else {
+                fg
+            };
+
+            if !multiline {
+                let effective_caret = caret_byte.map(|b| if is_placeholder { 0 } else { b });
+                draw_single_line_form_text(
+                    screen,
+                    inner.x,
+                    inner.y,
+                    inner.width,
+                    &display_text,
+                    text_fg,
+                    base_bg,
+                    false,
+                    effective_caret,
+                    Some(node_id),
+                );
+            } else {
+                fill_form_rect(screen, inner, text_fg, base_bg, Some(node_id));
+                let raw = if is_placeholder {
+                    String::new()
+                } else {
+                    crate::forms::text_control_value(document, node_id)
+                };
+                if is_placeholder {
+                    draw_single_line_form_text(
+                        screen,
+                        inner.x,
+                        inner.y,
+                        inner.width,
+                        &display_text,
+                        text_fg,
+                        base_bg,
+                        false,
+                        caret_byte.map(|_| 0),
+                        Some(node_id),
+                    );
+                    return;
+                }
+                let lines: Vec<&str> = raw.split('\n').collect();
+                let mut line_starts = Vec::with_capacity(lines.len());
+                let mut pos = 0usize;
+                for line in &lines {
+                    line_starts.push((pos, pos + line.len(), *line));
+                    pos += line.len() + 1;
+                }
+                let caret_line_idx = caret_byte
+                    .and_then(|b| {
+                        line_starts
+                            .iter()
+                            .position(|(start, end, _)| b >= *start && b <= *end)
+                    })
+                    .unwrap_or(0);
+                let visible_rows = usize::from(inner.height);
+                let scroll_line = if caret_byte.is_some() && caret_line_idx >= visible_rows {
+                    caret_line_idx + 1 - visible_rows
+                } else {
+                    0
+                };
+                for row_off in 0..visible_rows {
+                    let line_idx = scroll_line + row_off;
+                    let screen_row = inner.y.saturating_add(row_off as u16);
+                    if let Some((start, _, line_str)) = line_starts.get(line_idx) {
+                        let line_caret = caret_byte
+                            .filter(|_| line_idx == caret_line_idx)
+                            .map(|b| b.saturating_sub(*start));
+                        draw_single_line_form_text(
+                            screen,
+                            inner.x,
+                            screen_row,
+                            inner.width,
+                            line_str,
+                            text_fg,
+                            base_bg,
+                            false,
+                            line_caret,
+                            Some(node_id),
+                        );
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_fixed_subtree_node(document: &BaseDocument, cache: &RenderCache, mut node_id: NodeId) -> bool {
+    loop {
+        if cache.fixed_root_set.contains(&node_id) {
+            return true;
+        }
+        let Some(parent) = document.get_node(node_id).and_then(|n| n.parent) else {
+            return false;
+        };
+        node_id = parent;
+    }
+}
+
+fn draw_open_select_popup(
+    document: &BaseDocument,
+    select_id: NodeId,
+    highlighted_idx: usize,
+    cache: &mut RenderCache,
+    screen: &mut Screen,
+) {
+    let options = crate::forms::select_options(document, select_id);
+    if options.is_empty() {
+        return;
+    }
+    let is_fixed = is_fixed_subtree_node(document, cache, select_id);
+    let Some(anchor_rect) = scrolled_node_box_rect(document, select_id, is_fixed, screen, cache)
+    else {
+        return;
+    };
+    let anchor_box = ProjectedCellBox::from_css_rect(anchor_rect);
+    let content_cols = screen.content_cols;
+    let content_rows = screen.rows.saturating_sub(1);
+    if content_cols < 4 || content_rows < 3 {
+        return;
+    }
+
+    let max_opt_w = options
+        .iter()
+        .map(|opt| UnicodeWidthStr::width(opt.label.as_str()))
+        .max()
+        .unwrap_or(4);
+    let anchor_cols = (anchor_box.right - anchor_box.left).max(6) as usize;
+    let popup_w = ((max_opt_w + 4).max(anchor_cols)).min(usize::from(content_cols)) as u16;
+    let popup_x = (anchor_box.left.clamp(0, i32::from(content_cols.saturating_sub(popup_w))) as u16)
+        .min(content_cols.saturating_sub(popup_w));
+
+    let below_start = anchor_box.bottom.max(0) as u16;
+    let space_below = content_rows.saturating_sub(below_start);
+    let space_above = anchor_box.top.max(0) as u16;
+    let max_opts = (options.len() as u16).min(10);
+
+    let (popup_y, visible_opts) = if space_below >= max_opts + 2 || space_below >= space_above {
+        let vis = space_below.saturating_sub(2).min(max_opts);
+        (below_start, vis)
+    } else {
+        let vis = space_above.saturating_sub(2).min(max_opts);
+        (space_above.saturating_sub(vis + 2), vis)
+    };
+    if visible_opts == 0 {
+        return;
+    }
+    let popup_h = visible_opts + 2;
+    let inner_w = popup_w.saturating_sub(2);
+    let scroll_start = if highlighted_idx >= usize::from(visible_opts) {
+        highlighted_idx + 1 - usize::from(visible_opts)
+    } else {
+        0
+    };
+
+    let border_fg = Color::Rgb {
+        r: 120,
+        g: 165,
+        b: 235,
+    };
+    let bg = Color::Rgb {
+        r: 22,
+        g: 28,
+        b: 40,
+    };
+    let fg = Color::Rgb {
+        r: 230,
+        g: 236,
+        b: 244,
+    };
+    let disabled_fg = Color::Rgb {
+        r: 115,
+        g: 122,
+        b: 134,
+    };
+    let hi_bg = Color::Rgb {
+        r: 45,
+        g: 98,
+        b: 175,
+    };
+    let hi_fg = Color::Rgb {
+        r: 255,
+        g: 255,
+        b: 255,
+    };
+
+    let old_clip = screen.clip;
+    screen.clip = CellRect {
+        x: 0,
+        y: 0,
+        width: content_cols,
+        height: content_rows,
+    };
+
+    let top_row = popup_y;
+    let bottom_row = popup_y + popup_h - 1;
+    let right_col = popup_x + popup_w - 1;
+    set_symbol(screen, popup_x, top_row, '┌', border_fg, bg);
+    set_symbol(screen, right_col, top_row, '┐', border_fg, bg);
+    set_symbol(screen, popup_x, bottom_row, '└', border_fg, bg);
+    set_symbol(screen, right_col, bottom_row, '┘', border_fg, bg);
+    for col in popup_x + 1..right_col {
+        set_symbol(screen, col, top_row, '─', border_fg, bg);
+        set_symbol(screen, col, bottom_row, '─', border_fg, bg);
+    }
+
+    for row_off in 0..visible_opts {
+        let opt_idx = scroll_start + usize::from(row_off);
+        let row = popup_y + 1 + row_off;
+        set_symbol(screen, popup_x, row, '│', border_fg, bg);
+        set_symbol(screen, right_col, row, '│', border_fg, bg);
+        if let Some(opt) = options.get(opt_idx) {
+            let is_hi = opt_idx == highlighted_idx && !opt.disabled;
+            let (row_fg, row_bg) = if opt.disabled {
+                (disabled_fg, bg)
+            } else if is_hi {
+                (hi_fg, hi_bg)
+            } else {
+                (fg, bg)
+            };
+            let prefix = if opt.selected { "✓ " } else { "  " };
+            let text = format!("{prefix}{}", opt.label);
+            draw_single_line_form_text(
+                screen,
+                popup_x + 1,
+                row,
+                inner_w,
+                &text,
+                row_fg,
+                row_bg,
+                is_hi,
+                None,
+                None,
+            );
+            screen.select_popup_rects.push((
+                CellRect {
+                    x: popup_x,
+                    y: row,
+                    width: popup_w,
+                    height: 1,
+                },
+                select_id,
+                opt_idx,
+            ));
+        }
+    }
+
+    screen.clip = old_clip;
 }
 
 fn set_link_in_rect(screen: &mut Screen, rect: BoxRect, link: Option<NodeId>) {
@@ -6302,6 +7128,8 @@ mod tests {
             cells: vec![Cell::default(); usize::from(cols) * usize::from(rows)],
             text_lines: Vec::new(),
             button: None,
+            select_popup_rects: Vec::new(),
+            form_overlay: crate::forms::FormRenderOverlay::default(),
             scroll_target: None,
             status: String::new(),
             clip: CellRect {
@@ -6386,6 +7214,7 @@ mod tests {
             false,
             None,
             None,
+            None,
             rect,
             None,
         );
@@ -6416,6 +7245,7 @@ mod tests {
             false,
             false,
             Some(link),
+            None,
             None,
             rect,
             None,
@@ -6464,6 +7294,7 @@ mod tests {
             bold: false,
             italic: false,
             link: None,
+            control: None,
             line_break: false,
         }];
         let mut screen = raster_screen(32, 4);
@@ -6512,6 +7343,7 @@ mod tests {
             false,
             Some(link),
             None,
+            None,
             rect,
             None,
         );
@@ -6524,6 +7356,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             None,
             None,
             rect,
@@ -6565,6 +7398,7 @@ mod tests {
             false,
             Some(link),
             None,
+            None,
             rect,
             None,
         );
@@ -6578,6 +7412,7 @@ mod tests {
             bold: false,
             italic: false,
             link: None,
+            control: None,
             line_break: false,
         }];
         let mut backup = raster_screen(32, 4);
@@ -6736,6 +7571,7 @@ mod tests {
             None,
             true,
             true,
+            None,
             None,
             None,
             None,
@@ -7694,6 +8530,8 @@ mod tests {
             cells: vec![Cell::default(); 12],
             text_lines: Vec::new(),
             button: None,
+            select_popup_rects: Vec::new(),
+            form_overlay: crate::forms::FormRenderOverlay::default(),
             scroll_target: None,
             status: String::new(),
             clip: CellRect {
@@ -9990,6 +10828,8 @@ mod tests {
             cells: vec![Cell::default(); 81 * 10],
             text_lines: Vec::new(),
             button: None,
+            select_popup_rects: Vec::new(),
+            form_overlay: crate::forms::FormRenderOverlay::default(),
             scroll_target: None,
             status: "resize-test".into(),
             clip: CellRect {
@@ -10336,6 +11176,450 @@ mod tests {
         assert!(
             frame.contains("Bandar_Seri_Begawan"),
             "table content must render intact below figure:\n{frame}"
+        );
+    }
+
+    fn find_display_pos(screen: &Screen, max_rows: u16, needle: &str, from_bottom: bool) -> (u16, u16) {
+        let mut rows: Vec<u16> = (0..max_rows).collect();
+        if from_bottom {
+            rows.reverse();
+        }
+        rows.into_iter()
+            .find_map(|r| {
+                let row = screen.row_text(r);
+                row.find(needle)
+                    .map(|byte_idx| (UnicodeWidthStr::width(&row[..byte_idx]) as u16, r))
+            })
+            .unwrap_or_else(|| panic!("could not find {needle:?} in screen:\n{}", visible_frame(screen)))
+    }
+
+    fn resolve_form_html(html: &str, cols: u16, rows: u16) -> HtmlDocument {
+        let mut document = HtmlDocument::from_html(
+            html,
+            crate::configure_page_document(DocumentConfig {
+                viewport: Some(crate::viewport_for_terminal(cols, rows)),
+                ..DocumentConfig::default()
+            }),
+        );
+        crate::configure_terminal_text_layout(&mut document);
+        document.resolve(0.0);
+        document
+    }
+
+    #[test]
+    fn render_form_controls_paints_inputs_checkboxes_radios_selects_and_popups() {
+        let doc = resolve_form_html(
+            r#"<!doctype html><html><body style="margin:0;font:16px/20px monospace">
+                <div>
+                    <input id="cb_off" type="checkbox">
+                    <input id="cb_on" type="checkbox" checked>
+                    <input id="rad_off" type="radio" name="g">
+                    <input id="rad_on" type="radio" name="g" checked>
+                </div>
+                <div>
+                    <input id="txt" type="text" value="hello">
+                    <input id="ph" type="search" placeholder="Search Wikipedia">
+                    <input id="pw" type="password" value="secret">
+                </div>
+                <div>
+                    <textarea id="ta" rows="2" cols="12">line1
+line2</textarea>
+                    <select id="sel">
+                        <option value="ph">Philippines</option>
+                        <option value="sg" disabled>Singapore</option>
+                        <option value="jp">Japan</option>
+                    </select>
+                </div>
+            </body></html>"#,
+            100,
+            24,
+        );
+        let q = |sel: &str| doc.query_selector(sel).unwrap().unwrap();
+        let cb_off = q("#cb_off");
+        let rad_on = q("#rad_on");
+        let txt = q("#txt");
+        let ta = q("#ta");
+        let sel = q("#sel");
+
+        let mut cache = RenderCache::default();
+        let overlay = crate::forms::FormRenderOverlay {
+            focused_text: Some((txt, 2, false)),
+            open_select: Some((sel, 2)),
+        };
+        let mut screen = render_document_at_scroll_with_forms(&doc, 100, 24, "forms", 0.0, &mut cache, overlay);
+        let frame = visible_frame(&screen);
+
+        assert!(frame.contains("[ ]"), "unchecked checkbox missing:\n{frame}");
+        assert!(frame.contains("[x]"), "checked checkbox missing:\n{frame}");
+        assert!(frame.contains("( )"), "unchecked radio missing:\n{frame}");
+        assert!(frame.contains("(o)"), "checked radio missing:\n{frame}");
+        assert!(frame.contains("hello"), "text value missing:\n{frame}");
+        assert!(frame.contains("Search Wikipedia"), "placeholder missing:\n{frame}");
+        assert!(!frame.contains("secret"), "password leaked raw text:\n{frame}");
+        assert!(frame.contains("••••••"), "password bullets missing:\n{frame}");
+        assert!(frame.contains("line1") && frame.contains("line2"), "textarea lines missing:\n{frame}");
+        assert!(frame.contains("Philippines"), "select label/option missing:\n{frame}");
+        assert!(frame.contains("Singapore") && frame.contains("Japan"), "open select popup options missing:\n{frame}");
+
+        let cb_pos = find_display_pos(&screen, 23, "[ ]", false);
+        assert_eq!(screen.control_at(cb_pos.0, cb_pos.1), Some(cb_off));
+
+        let rad_pos = find_display_pos(&screen, 23, "(o)", false);
+        assert_eq!(screen.control_at(rad_pos.0, rad_pos.1), Some(rad_on));
+
+        let txt_pos = find_display_pos(&screen, 23, "hello", false);
+        assert_eq!(screen.control_at(txt_pos.0, txt_pos.1), Some(txt));
+        // Focused caret at byte 2 ('l') must contrast visually with adjacent text cells
+        let caret_cell = screen.cell(txt_pos.0 + 2, txt_pos.1).unwrap();
+        let adj_cell = screen.cell(txt_pos.0, txt_pos.1).unwrap();
+        assert_ne!(
+            caret_cell.background_color(),
+            adj_cell.background_color(),
+            "focused caret cell must have distinct cursor highlight"
+        );
+
+        let ta_pos = find_display_pos(&screen, 23, "line1", false);
+        assert_eq!(screen.control_at(ta_pos.0, ta_pos.1), Some(ta));
+
+        let japan_popup_pos = find_display_pos(&screen, 23, "Japan", true);
+        assert_eq!(
+            screen.select_popup_option_at(japan_popup_pos.0, japan_popup_pos.1),
+            Some((sel, 2))
+        );
+
+        let chrome = crate::chrome::BrowserChrome::new("https://example.test/");
+        screen.prepend_chrome_row(chrome.render_cells(100));
+        assert_eq!(screen.control_at(cb_pos.0, cb_pos.1 + 1), Some(cb_off));
+        assert_eq!(
+            screen.select_popup_option_at(japan_popup_pos.0, japan_popup_pos.1 + 1),
+            Some((sel, 2))
+        );
+    }
+
+    #[test]
+    fn render_form_controls_hides_transparent_checkbox_glyphs_while_keeping_hit_target() {
+        let doc = resolve_form_html(
+            r#"<!doctype html><html><body style="margin:0;font:16px/20px monospace">
+                <div style="position:relative;display:inline-block">
+                    <input id="menu-cb" type="checkbox" style="position:absolute;top:0;left:0;width:100%;height:100%;opacity:0;z-index:1;margin:0;padding:0">
+                    <span>Main menu</span>
+                </div>
+            </body></html>"#,
+            80,
+            10,
+        );
+        let menu_cb = doc.query_selector("#menu-cb").unwrap().unwrap();
+        let mut cache = RenderCache::default();
+        let screen = render_document_at_scroll_with_forms(
+            &doc,
+            80,
+            10,
+            "vector",
+            0.0,
+            &mut cache,
+            crate::forms::FormRenderOverlay::default(),
+        );
+        let frame = visible_frame(&screen);
+        assert!(frame.contains("Main menu"), "label text covered up:\n{frame}");
+        assert!(
+            !frame.contains("[ ]") && !frame.contains("[x]"),
+            "opacity:0 checkbox leaked visible glyphs:\n{frame}"
+        );
+        let pos = find_display_pos(&screen, 9, "Main menu", false);
+        assert_eq!(screen.control_at(pos.0 + 2, pos.1), Some(menu_cb));
+    }
+
+    #[test]
+    fn render_two_row_padded_input_keeps_placeholder_visible() {
+        let doc = resolve_form_html(
+            r#"<!doctype html><html><body style="margin:0;font:16px/20px monospace">
+                <div style="position:relative;width:400px">
+                    <input id="q" type="search" placeholder="Search Wikipedia"
+                        style="box-sizing:border-box;width:100%;height:32px;padding:4px 8px 4px 32px;border:1px solid #72777d;background:#fff">
+                    <span style="position:absolute;left:8px;top:6px;width:16px;height:16px;background:#fff"></span>
+                </div>
+            </body></html>"#,
+            80,
+            10,
+        );
+        let mut cache = RenderCache::default();
+        let screen = render_document_at_scroll_with_forms(
+            &doc,
+            80,
+            10,
+            "searchbox",
+            0.0,
+            &mut cache,
+            crate::forms::FormRenderOverlay::default(),
+        );
+        let frame = visible_frame(&screen);
+        assert!(
+            frame.contains("Search Wikipedia"),
+            "2-row padded input lost placeholder:\n{frame}"
+        );
+    }
+
+    #[test]
+    fn bordered_border_box_input_reserves_inner_text_row_matching_button_height() {
+        let doc = resolve_form_html(
+            r#"<!doctype html><html><body style="margin:0;font:16px/20px monospace">
+                <div style="display:flex;align-items:center">
+                    <input id="q" type="search" placeholder="Search Wikipedia"
+                        style="box-sizing:border-box;height:32px;border:1px solid #72777d;padding:4px 8px;width:240px">
+                    <button id="go" style="min-height:32px;border:1px solid #72777d;padding:4px 12px">Search</button>
+                </div>
+            </body></html>"#,
+            100,
+            12,
+        );
+        let input_rect = crate::element_rect(&doc, "#q").unwrap();
+        let btn_rect = crate::element_rect(&doc, "#go").unwrap();
+        assert!(
+            input_rect.height >= 60.0,
+            "bordered input border-box height should expand to at least 3 terminal rows (60px): {input_rect:?}"
+        );
+        assert_eq!(
+            input_rect.height, btn_rect.height,
+            "bordered input height should match adjacent button height: input={input_rect:?}, btn={btn_rect:?}"
+        );
+
+        let mut cache = RenderCache::default();
+        let screen = render_document_at_scroll_with_forms(
+            &doc,
+            100,
+            12,
+            "flex-search",
+            0.0,
+            &mut cache,
+            crate::forms::FormRenderOverlay::default(),
+        );
+        let frame = visible_frame(&screen);
+        let (_button_left, button_top, _button_width, button_height) = pixel_rect(btn_rect, &screen);
+        assert!(button_height >= 3, "button should have a separate content row: {frame}");
+        assert!(
+            !screen.row_text(button_top).contains("Search")
+                && screen.row_text(button_top + 1).contains("Search"),
+            "aligned-origin button label should occupy its content row:\n{frame}"
+        );
+        let ph_pos = find_display_pos(&screen, 11, "Search Wikipedia", false);
+        assert!(
+            ph_pos.1 >= 1 && ph_pos.1 + 1 < 11,
+            "placeholder row must have room for top and bottom borders:\n{frame}"
+        );
+        let (left, _top, width, _height) = pixel_rect(input_rect, &screen);
+        let top_row_slice: String = (left..left + width)
+            .map(|c| screen.cell(c, ph_pos.1 - 1).unwrap().symbol)
+            .collect();
+        let text_row_slice: String = (left..left + width)
+            .map(|c| screen.cell(c, ph_pos.1).unwrap().symbol)
+            .collect();
+        let bot_row_slice: String = (left..left + width)
+            .map(|c| screen.cell(c, ph_pos.1 + 1).unwrap().symbol)
+            .collect();
+        assert!(
+            top_row_slice.contains('┌') && top_row_slice.contains('─'),
+            "expected top border above placeholder row: {top_row_slice:?}\n{frame}"
+        );
+        assert!(
+            !text_row_slice.contains('─') && !text_row_slice.contains('└'),
+            "placeholder row must not collide with border glyphs: {text_row_slice:?}\n{frame}"
+        );
+        assert!(
+            bot_row_slice.contains('└') && bot_row_slice.contains('─'),
+            "expected bottom border below placeholder row: {bot_row_slice:?}\n{frame}"
+        );
+    }
+
+    #[test]
+    fn terminal_button_and_select_defaults_use_border_box_but_author_content_box_wins() {
+        let doc = resolve_form_html(
+            r#"<!doctype html><html><body style="margin:0;font:16px/20px monospace">
+                <button id="default-button" style="min-height:32px;border:1px solid #72777d;padding:4px 8px">Save</button>
+                <button id="content-box-button" style="box-sizing:content-box;min-height:32px;border:1px solid #72777d;padding:4px 8px">Save</button>
+                <select id="default-select" style="height:32px"><option>One</option></select>
+                <select id="content-box-select" style="box-sizing:content-box;height:32px"><option>One</option></select>
+            </body></html>"#,
+            80,
+            12,
+        );
+
+        for selector in ["#default-button", "#default-select"] {
+            let id = doc.query_selector(selector).unwrap().unwrap();
+            assert_eq!(
+                doc.resolved_style_value(id, "box-sizing"),
+                "border-box",
+                "TUI UA default should use border-box for {selector}"
+            );
+        }
+        for selector in ["#content-box-button", "#content-box-select"] {
+            let id = doc.query_selector(selector).unwrap().unwrap();
+            assert_eq!(
+                doc.resolved_style_value(id, "box-sizing"),
+                "content-box",
+                "author box-sizing should override the TUI UA default for {selector}"
+            );
+        }
+
+        let default_button = crate::element_rect(&doc, "#default-button").unwrap();
+        let content_box_button = crate::element_rect(&doc, "#content-box-button").unwrap();
+        assert_eq!(default_button.height, 60.0, "default button should fit a 3-row field");
+        assert_eq!(
+            content_box_button.height, 72.0,
+            "explicit content-box button should retain its authored sizing"
+        );
+    }
+
+    #[test]
+    fn adjacent_inline_checkbox_boxes_preserve_labels_and_neighboring_text() {
+        let doc = resolve_form_html(
+            r#"<!doctype html><html><body style="margin:0;font:16px/20px monospace">
+                <p id="plain">Plain text stays in order: alpha beta.</p>
+                <div id="controls">
+                    Text before <label><input id="first" type="checkbox" checked> First</label>
+                    Text between <label><input id="second" type="checkbox"> Second</label> Text after
+                </div>
+            </body></html>"#,
+            100,
+            12,
+        );
+        let mut cache = RenderCache::default();
+        let screen = render_document_at_scroll_with_forms(
+            &doc,
+            100,
+            12,
+            "inline-control-gaps",
+            0.0,
+            &mut cache,
+            crate::forms::FormRenderOverlay::default(),
+        );
+        let frame = visible_frame(&screen);
+
+        assert!(
+            frame.contains("Plain text stays in order: alpha beta."),
+            "plain text without inline boxes should keep its text order:\n{frame}"
+        );
+        assert!(frame.contains("Text before"), "leading plain text was lost:\n{frame}");
+        assert!(
+            frame.contains("[x] First"),
+            "text after the first inline checkbox was lost:\n{frame}"
+        );
+        assert!(frame.contains("Text between"), "intervening text was lost:\n{frame}");
+        assert!(
+            frame.contains("[ ] Second"),
+            "text after a non-leading inline checkbox was lost:\n{frame}"
+        );
+        assert!(frame.contains("Text after"), "trailing plain text was lost:\n{frame}");
+    }
+
+    #[test]
+    fn button_labels_stay_inside_borders_after_upstream_form_layout() {
+        let doc = resolve_form_html(
+            include_str!("../tests/fixtures/forms-kitchen-sink.html"),
+            100,
+            45,
+        );
+        let mut cache = RenderCache::default();
+        let screen = render_document_at_scroll_with_forms(
+            &doc,
+            100,
+            45,
+            "form-kitchen-sink-buttons",
+            0.0,
+            &mut cache,
+            crate::forms::FormRenderOverlay::default(),
+        );
+        let frame = visible_frame(&screen);
+
+        for selector in ["#search-submit", "#submit-form", "#reset-form"] {
+            let id = doc.query_selector(selector).unwrap().unwrap();
+            let label = inline_text(&doc, doc.get_node(id).unwrap()).unwrap();
+            let rect = crate::element_rect(&doc, selector).unwrap();
+            let projected = ProjectedCellBox::from_css_rect(rect);
+            let top = projected.top as u16;
+            let height = projected.bottom - projected.top;
+            assert!(height >= 3, "{selector} needs a content row: {rect:?}\n{frame}");
+            assert!(
+                !screen.row_text(top).contains(label.as_str()),
+                "{selector} text {label:?} collided with its top border at row {top}:\n{frame}"
+            );
+            assert!(
+                ((projected.top + 1)..projected.bottom.saturating_sub(1))
+                    .any(|row| screen.row_text(row as u16).contains(label.as_str())),
+                "{selector} text {label:?} is missing from the button interior: {rect:?}\n{frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn borderless_and_zero_height_controls_are_not_inflated() {
+        let doc = resolve_form_html(
+            r#"<!doctype html><html><body style="margin:0;font:16px/20px monospace">
+                <input id="flat" type="text" value="ok" style="border:0;height:20px;padding:0;width:80px">
+                <button id="sr" style="border:0;height:1px;padding:0;overflow:hidden">skip</button>
+                <input id="zero" type="text" style="border:1px solid #999;height:0;box-sizing:border-box;padding:0;width:80px">
+            </body></html>"#,
+            80,
+            12,
+        );
+        let flat = crate::element_rect(&doc, "#flat").unwrap();
+        let sr = crate::element_rect(&doc, "#sr").unwrap();
+        let zero = crate::element_rect(&doc, "#zero").unwrap();
+        assert_eq!(flat.height, 20.0, "borderless 20px input stays 1 row: {flat:?}");
+        assert!(sr.height <= 2.0, "borderless sr-only button stays collapsed: {sr:?}");
+        assert!(
+            zero.height < 60.0,
+            "explicit height:0 input must not be inflated to 3 content rows: {zero:?}"
+        );
+    }
+
+    #[test]
+    fn checkbox_radio_are_borderless_inline_and_select_is_bordered_three_rows() {
+        let doc = resolve_form_html(
+            r#"<!doctype html><html><body style="margin:0;font:16px/20px monospace">
+                <div>
+                    <label><input id="cb" type="checkbox"> Agree</label>
+                    <label><input id="rad" type="radio" name="r" checked> One</label>
+                </div>
+                <div>
+                    <select id="sel"><option>Alpha</option></select>
+                </div>
+            </body></html>"#,
+            80,
+            12,
+        );
+        let cb = crate::element_rect(&doc, "#cb").unwrap();
+        let rad = crate::element_rect(&doc, "#rad").unwrap();
+        let sel = crate::element_rect(&doc, "#sel").unwrap();
+        assert_eq!(cb.width, 24.0, "checkbox width should be 3 cells: {cb:?}");
+        assert_eq!(cb.height, 20.0, "checkbox height should be 1 row (no box border): {cb:?}");
+        assert_eq!(rad.width, 24.0, "radio width should be 3 cells: {rad:?}");
+        assert_eq!(rad.height, 20.0, "radio height should be 1 row: {rad:?}");
+        assert!(sel.height >= 60.0, "default select should be 3 bordered rows: {sel:?}");
+
+        let mut cache = RenderCache::default();
+        let screen = render_document_at_scroll_with_forms(
+            &doc,
+            80,
+            12,
+            "inline-widgets",
+            0.0,
+            &mut cache,
+            crate::forms::FormRenderOverlay::default(),
+        );
+        let frame = visible_frame(&screen);
+        let cb_pos = find_display_pos(&screen, 11, "[ ]", false);
+        assert!(
+            screen.row_text(cb_pos.1).contains("[ ] Agree")
+                && screen.row_text(cb_pos.1).contains("(o) One"),
+            "checkbox and radio should align inline with their labels on one row:\n{frame}"
+        );
+        let alpha_pos = find_display_pos(&screen, 11, "Alpha", false);
+        assert!(
+            alpha_pos.1 >= 1
+                && screen.row_text(alpha_pos.1).contains('▾')
+                && screen.row_text(alpha_pos.1 - 1).contains('─')
+                && screen.row_text(alpha_pos.1 + 1).contains('─'),
+            "select should have Alpha + ▾ cleanly inside top and bottom borders:\n{frame}"
         );
     }
 }

@@ -446,14 +446,14 @@ fn collect_layout_children_with_wrap(
             if tag_name == "textarea" {
                 create_text_editor(doc, container_node_id, true);
                 return;
-            } else if matches!(
-                type_attr,
-                None | Some("text" | "password" | "email" | "number" | "search" | "tel" | "url")
-            ) {
-                create_text_editor(doc, container_node_id, false);
-                return;
             } else if matches!(type_attr, Some("checkbox" | "radio")) {
                 create_checkbox_input(doc, container_node_id);
+                return;
+            } else if !matches!(
+                type_attr,
+                Some("hidden" | "submit" | "reset" | "button" | "image" | "file" | "range" | "color")
+            ) {
+                create_text_editor(doc, container_node_id, false);
                 return;
             }
         }

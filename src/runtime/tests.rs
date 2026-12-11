@@ -322,3 +322,111 @@ fn page_runtime_enters_tokio_context_for_v8_delayed_tasks() {
         "PageRuntime must enter a live Tokio runtime context before creating JsRuntime"
     );
 }
+
+#[test]
+fn form_controls_properties_dialog_popover_and_reset_work_via_js() {
+    let document = page(
+        r#"<!doctype html><html><body>
+            <form id="f">
+              <input id="txt" type="text" value="init">
+              <input id="cb" type="checkbox">
+              <input id="ra" type="radio" name="g" checked>
+              <input id="rb" type="radio" name="g">
+              <select id="sel">
+                <option value="one">One</option>
+                <option value="two">Two</option>
+              </select>
+            </form>
+            <dialog id="dlg">Hi</dialog>
+            <div id="pop" popover>Menu</div>
+        </body></html>"#,
+    );
+    let _runtime = PageRuntime::new(
+        document.clone(),
+        r#"
+        const f = document.getElementById("f");
+        const txt = document.getElementById("txt");
+        const cb = document.getElementById("cb");
+        const ra = document.getElementById("ra");
+        const rb = document.getElementById("rb");
+        const sel = document.getElementById("sel");
+        const dlg = document.getElementById("dlg");
+        const pop = document.getElementById("pop");
+
+        txt.focus();
+        if (document.activeElement !== txt) throw new Error("focus failed");
+        txt.blur();
+        if (document.activeElement === txt) throw new Error("blur failed");
+
+        txt.readOnly = true;
+        if (!txt.readOnly) throw new Error("readOnly getter failed");
+
+        cb.checked = true;
+        if (!cb.checked) throw new Error("checkbox checked failed");
+
+        rb.checked = true;
+        if (!rb.checked || ra.checked) throw new Error("radio exclusivity failed");
+
+        sel.selectedIndex = 1;
+        if (sel.selectedIndex !== 1 || sel.value !== "two") throw new Error("select selectedIndex failed");
+        sel.value = "one";
+        if (sel.selectedIndex !== 0 || sel.value !== "one") throw new Error("select value setter failed");
+
+        txt.value = "changed";
+        sel.selectedIndex = 1;
+        f.reset();
+        if (txt.value !== "init" || cb.checked || sel.value !== "one") throw new Error("form reset failed");
+
+        dlg.showModal();
+        if (!dlg.open) throw new Error("dialog showModal failed");
+        dlg.close();
+        if (dlg.open) throw new Error("dialog close failed");
+
+        pop.showPopover();
+        if (!pop.hasAttribute("data-blitz-popover-open")) throw new Error("showPopover failed");
+        pop.togglePopover();
+        if (pop.hasAttribute("data-blitz-popover-open")) throw new Error("togglePopover failed");
+        "#
+        .to_owned(),
+    )
+    .unwrap();
+    assert!(_runtime.recorded_errors().is_empty(), "errors: {:?}", _runtime.recorded_errors());
+}
+
+#[test]
+fn dispatch_input_change_and_cancelable_reset_events() {
+    let document = page(
+        r#"<!doctype html><html><body>
+            <form id="f"><input id="q" type="text" value="a"></form>
+            <div id="log"></div>
+        </body></html>"#,
+    );
+    let (form_id, q_id, log_id) = {
+        let doc = document.borrow();
+        (
+            doc.get_element_by_id("f").unwrap(),
+            doc.get_element_by_id("q").unwrap(),
+            doc.get_element_by_id("log").unwrap(),
+        )
+    };
+    let mut runtime = PageRuntime::new(
+        document.clone(),
+        r#"
+        const log = document.getElementById("log");
+        document.body.addEventListener("input", (e) => { log.textContent += "I:" + e.target.id + ";"; });
+        document.body.addEventListener("change", (e) => { log.textContent += "C:" + e.target.id + ";"; });
+        document.getElementById("f").addEventListener("reset", (e) => {
+          log.textContent += "R;";
+          if (document.getElementById("q").value === "lock") e.preventDefault();
+        });
+        "#
+        .to_owned(),
+    )
+    .unwrap();
+    runtime.dispatch_input_and_change_isolated(q_id, true, true);
+    assert!(!runtime.dispatch_reset_isolated(form_id));
+    crate::forms::set_text_control_value(&mut document.borrow_mut(), q_id, "lock");
+    assert!(runtime.dispatch_reset_isolated(form_id));
+    let logged = document.borrow().get_node(log_id).unwrap().text_content();
+    assert_eq!(logged, "I:q;C:q;R;R;");
+}

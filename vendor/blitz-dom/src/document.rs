@@ -1004,6 +1004,37 @@ impl BaseDocument {
         }
     }
 
+    /// Set the checked state of a checkbox or radio control and invalidate `:checked` selectors.
+    pub fn set_checkbox_checked(&mut self, target_id: NodeId, checked: bool) -> bool {
+        let mut applied = false;
+        self.snapshot_node_and(target_id, ElementState::CHECKED, |node| {
+            if let Some(el) = node.element_data_mut() {
+                if el.checkbox_input_checked().is_none() {
+                    el.special_data =
+                        crate::node::SpecialElementData::CheckboxInput(checked);
+                }
+                el.set_checkbox_input_checked(checked);
+                applied = true;
+            }
+            node.mark_ancestors_dirty();
+        });
+        if applied {
+            self.shell_provider.request_redraw();
+        }
+        applied
+    }
+
+    /// Sync `:checked` selector state for an `<option>` element without overwriting its default attribute.
+    pub fn set_option_selected(&mut self, target_id: NodeId, selected: bool) {
+        self.snapshot_node_and(target_id, ElementState::CHECKED, |node| {
+            if let Some(el) = node.element_data_mut() {
+                el.element_state.set(ElementState::CHECKED, selected);
+            }
+            node.mark_ancestors_dirty();
+        });
+        self.shell_provider.request_redraw();
+    }
+
     /// Toggle the `open` attribute of a `<details>` element, expanding or
     /// collapsing it. This is the default action triggered when the element's
     /// first `<summary>` child is activated.

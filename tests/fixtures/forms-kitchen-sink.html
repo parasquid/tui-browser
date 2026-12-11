@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Browser showcase</title>
+  <link rel="stylesheet" href="forms-kitchen-sink/showcase.css">
+  <style>
+    html, body {
+      margin: 0;
+      background: #f8fafc;
+      color: #172033;
+      font: 16px/20px monospace;
+    }
+    body { padding: 8px; }
+    main { max-width: 720px; }
+    h1 { margin: 0 0 2px; font: bold 20px/24px monospace; }
+    h2 { margin: 2px 0 4px; font: bold 16px/20px monospace; }
+    p { margin: 0 0 4px; color: #475569; }
+    .intro { margin-bottom: 2px; }
+    .index { margin: 0 0 4px; }
+    .index a { margin-right: 4px; }
+    .field { margin: 0 0 4px; }
+    .field-label { display: block; margin: 0 0 2px; color: #334155; }
+    input[type="text"],
+    input[type="email"],
+    input[type="password"],
+    input[type="search"] {
+      box-sizing: border-box;
+      height: 32px;
+      width: 240px;
+      border: 1px solid #72777d;
+      padding: 4px 8px;
+      font: inherit;
+    }
+    .search-row { display: flex; align-items: center; gap: 8px; }
+    button {
+      min-height: 32px;
+      border: 1px solid #72777d;
+      padding: 4px 12px;
+      font: inherit;
+    }
+    .inline-controls label { margin-right: 16px; }
+    select {
+      height: 32px;
+      min-width: 160px;
+      border: 1px solid #72777d;
+      padding: 4px 8px;
+      font: inherit;
+    }
+    textarea {
+      box-sizing: border-box;
+      width: 240px;
+      height: 80px;
+      border: 1px solid #72777d;
+      padding: 4px 8px;
+      font: inherit;
+    }
+    .actions { display: flex; gap: 8px; }
+    .optional-http { display: none; }
+    .optional-http.server-ready { display: block; }
+  </style>
+  <script>
+    let scriptRuns = 0;
+
+    document.addEventListener("DOMContentLoaded", () => {
+      const pageLocation = globalThis.location;
+      if (pageLocation.protocol === "http:" && ["127.0.0.1", "localhost"].includes(pageLocation.hostname)) {
+        const postForm = document.querySelector("#post-form");
+        postForm.setAttribute("action", `${pageLocation.origin}/submit`);
+        postForm.classList.add("server-ready");
+        document.querySelector("#slow-link").setAttribute("href", `${pageLocation.origin}/slow`);
+      }
+
+      document.querySelector("#run-script").addEventListener("click", () => {
+        scriptRuns += 1;
+        const status = document.querySelector("#script-status");
+        status.textContent = `Page script ran ${scriptRuns} time${scriptRuns === 1 ? "" : "s"}; it changed this live document.`;
+        status.classList.add("updated");
+      });
+
+      document.querySelector("#start-timer").addEventListener("click", () => {
+        const status = document.querySelector("#timer-status");
+        status.textContent = "Waiting for the timer…";
+        setTimeout(() => {
+          status.textContent = "The timer updated this page.";
+        }, 350);
+      });
+
+      document.querySelector("#open-dialog").addEventListener("click", () => {
+        document.querySelector("#sample-dialog").showModal();
+      });
+
+      document.querySelector("#js-validation-form").addEventListener("submit", (event) => {
+        event.preventDefault();
+        const note = document.querySelector("#js-note").value.trim();
+        const status = document.querySelector("#js-validation-status");
+        status.textContent = note ? "JavaScript accepted the note without navigating." : "JavaScript check: enter a note first.";
+        status.classList.add("updated");
+      });
+    });
+  </script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Browser showcase</h1>
+      <p class="intro">Page layout, images, links, forms, scripts, and local navigation.</p>
+      <nav class="index" aria-label="Showcase sections">
+        <a href="#reading">Reading</a>
+        <a href="#form-controls">Forms</a>
+        <a href="#script-features">JavaScript</a>
+        <a href="forms-kitchen-sink/more.html#deep-content">Linked page</a>
+        <a href="#http-demo">HTTP option</a>
+      </nav>
+    </header>
+
+    <section id="form-controls">
+      <h2>Form controls</h2>
+      <form method="get">
+        <div class="field">
+          <label class="field-label" for="name">Name</label>
+          <input id="name" name="name" type="text" value="Ada Lovelace" required>
+        </div>
+        <div class="field">
+          <label class="field-label" for="email">Email</label>
+          <input id="email" name="email" type="email" placeholder="ada@example.test" required>
+        </div>
+        <div class="field">
+          <label class="field-label" for="password">Password (masked)</label>
+          <input id="password" type="password" value="sample">
+        </div>
+        <div class="field">
+          <label class="field-label" for="query">Search with an adjacent button</label>
+          <div class="search-row">
+            <input id="query" name="q" type="search" placeholder="Search Wikipedia">
+            <button id="search-submit" type="submit" name="action" value="search">Search</button>
+          </div>
+        </div>
+        <div class="field inline-controls">
+          <label><input name="updates" type="checkbox" value="yes" checked> Email updates</label>
+          <label><input name="terms" type="checkbox" value="agree" required> Accept terms</label>
+        </div>
+        <div class="field inline-controls">
+          <label><input name="contact" type="radio" value="email" checked> Email</label>
+          <label><input name="contact" type="radio" value="none"> No email</label>
+        </div>
+        <div class="field">
+          <label class="field-label" for="region">Region</label>
+          <select id="region" name="region">
+            <option value="asia" selected>Asia</option>
+            <option value="europe">Europe</option>
+            <option value="americas">Americas</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="message">Message</label>
+          <textarea id="message" name="message" rows="3" cols="28" placeholder="Type a message">I would like to learn
+more, please.</textarea>
+        </div>
+        <div class="actions">
+          <button id="submit-form" type="submit" name="action" value="send">Submit form</button>
+          <button id="reset-form" type="reset">Reset values</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="reading">
+      <h2>Reading and layout</h2>
+      <figure class="float-figure">
+        <img src="wikipedia/en.wikipedia.org/offline-assets/media-0004.png" alt="The coat of arms of the Philippines">
+        <figcaption>Local raster image</figcaption>
+      </figure>
+      <p>Text flows beside a floated image. Try <strong>strong text</strong>, <em>emphasis</em>, <code>inline code</code>, and this <a href="forms-kitchen-sink/more.html#deep-content">cross-page link</a>.</p>
+      <p>The layout stays in document order as the terminal narrows. This line gives the float room to end before the following content.</p>
+      <ul>
+        <li>A bulleted list item</li>
+        <li>A second item with a <a href="#form-controls">fragment link</a></li>
+      </ul>
+      <div class="clear-floats"></div>
+      <figure class="vector-figure">
+        <img src="forms-kitchen-sink/diagram.svg" alt="A small blue and teal geometric illustration">
+        <figcaption>Local SVG image</figcaption>
+      </figure>
+      <div class="clear-floats"></div>
+      <div class="table-demo">
+        <p>Compact table</p>
+        <table class="showcase-table">
+          <tr><th>View</th><th>Action</th></tr>
+          <tr><td>Page</td><td>Follow links</td></tr>
+          <tr><td>Terminal</td><td>Scroll and select</td></tr>
+        </table>
+      </div>
+      <details>
+        <summary>Disclosure section</summary>
+        <p>Summary toggles this content in the live document.</p>
+      </details>
+    </section>
+
+    <section id="script-features">
+      <h2>JavaScript and overlays</h2>
+      <p id="script-status">The page script can update this paragraph.</p>
+      <button id="run-script" type="button">Change page text</button>
+      <button id="start-timer" type="button">Run timer</button>
+      <button id="open-dialog" type="button">Open dialog</button>
+      <button id="open-popover" type="button" popovertarget="help-popover">Open popover</button>
+      <p id="timer-status">Timer is idle.</p>
+      <form id="js-validation-form" method="get" novalidate>
+        <label class="field-label" for="js-note">JavaScript submit check</label>
+        <div class="search-row">
+          <input id="js-note" type="text" placeholder="Enter a short note">
+          <button type="submit">Check with JavaScript</button>
+        </div>
+      </form>
+      <p id="js-validation-status">This form prevents navigation and updates this message.</p>
+      <div id="help-popover" class="popover-surface" popover>Popover content. Press Esc to close and return to its trigger.</div>
+      <dialog id="sample-dialog">
+        <p>Dialog content is shown above the page. Press Esc or choose Close.</p>
+        <button type="button" onclick="document.querySelector('#sample-dialog').close()">Close dialog</button>
+      </dialog>
+    </section>
+
+    <section id="http-demo">
+      <h2>Optional local HTTP flows</h2>
+      <p>Start the dependency-free loopback server from the README to enable POST and progressive loading.</p>
+      <p><a id="slow-link" href="#http-demo">Open streamed response (server required)</a></p>
+      <form id="post-form" class="optional-http" method="post">
+        <label class="field-label" for="post-note">Note for POST</label>
+        <input id="post-note" name="note" type="text" value="Hello from the terminal browser">
+        <button type="submit">Send POST</button>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

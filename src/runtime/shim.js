@@ -270,6 +270,61 @@ function wrapperFor(handle) {
         return !dispatchEventObject(handle, event, -1);
       },
     },
+    checked: {
+      get() { return Boolean(Deno.core.ops.op_dom_get_checked(handle)); },
+      set(v) { Deno.core.ops.op_dom_set_checked(handle, v ? 1 : 0); },
+      enumerable: true,
+    },
+    selectedIndex: {
+      get() { return Deno.core.ops.op_dom_get_selected_index(handle); },
+      set(v) { Deno.core.ops.op_dom_set_selected_index(handle, Math.trunc(Number(v))); },
+      enumerable: true,
+    },
+    readOnly: {
+      get() { return Boolean(Deno.core.ops.op_dom_get_readonly(handle)); },
+      set(v) { Deno.core.ops.op_dom_set_readonly(handle, v ? 1 : 0); },
+      enumerable: true,
+    },
+    blur: {
+      value() { Deno.core.ops.op_dom_blur(handle); },
+    },
+    open: {
+      get() { return Boolean(Deno.core.ops.op_dom_has_attr(handle, "open")); },
+      set(v) {
+        if (v) Deno.core.ops.op_dom_set_attr(handle, "open", "");
+        else Deno.core.ops.op_dom_remove_attr(handle, "open");
+      },
+      enumerable: true,
+    },
+    show: {
+      value() { Deno.core.ops.op_dom_dialog_show(handle); },
+    },
+    showModal: {
+      value() { Deno.core.ops.op_dom_dialog_show(handle); },
+    },
+    close: {
+      value() { Deno.core.ops.op_dom_dialog_close(handle); },
+    },
+    showPopover: {
+      value() { Deno.core.ops.op_dom_popover_action(handle, 0); },
+    },
+    hidePopover: {
+      value() { Deno.core.ops.op_dom_popover_action(handle, 1); },
+    },
+    togglePopover: {
+      value(force) {
+        const action = force === undefined ? 2 : (force ? 0 : 1);
+        return Boolean(Deno.core.ops.op_dom_popover_action(handle, action));
+      },
+    },
+    reset: {
+      value() {
+        const canceled = dispatchEventForHandle(handle, "reset", true, true, -1);
+        if (!canceled) {
+          Deno.core.ops.op_dom_form_reset(handle);
+        }
+      },
+    },
     requestSubmit: {
       value(submitter) {
         const submitterHandle = submitter === undefined || submitter === null

@@ -9,7 +9,7 @@ use blitz_tui_browser::{
         AddressBarAction, BrowserChrome, CHROME_BAR_ROWS, ChromeLayout, ChromeTarget,
         resolve_address_input,
     },
-    diagnostics,
+    diagnostics, forms,
     layout_position, load_document,
     reader::{
         ActiveHtmlStream, BrowserHistory, LinkTarget, NavigationPoll, PageLocation,
@@ -112,11 +112,38 @@ impl StreamingState {
         kind: NavigationKind,
         restore_scroll: Option<(f64, Vec<(u64, f64)>)>,
     ) -> Result<(), String> {
+        self.start_pending_navigation(
+            PendingHttpNavigation::start(location),
+            kind,
+            restore_scroll,
+        )
+    }
+
+    fn start_http_post_navigation(
+        &mut self,
+        location: PageLocation,
+        content_type: String,
+        body: Vec<u8>,
+        kind: NavigationKind,
+    ) -> Result<(), String> {
+        self.start_pending_navigation(
+            PendingHttpNavigation::start_post(location, content_type, body),
+            kind,
+            None,
+        )
+    }
+
+    fn start_pending_navigation(
+        &mut self,
+        pending_result: anyhow::Result<PendingHttpNavigation>,
+        kind: NavigationKind,
+        restore_scroll: Option<(f64, Vec<(u64, f64)>)>,
+    ) -> Result<(), String> {
         self.inflight = None;
         self.active_stream = None;
         self.pending_scroll_delta = 0.0;
         self.loading_stopped = false;
-        match PendingHttpNavigation::start(location) {
+        match pending_result {
             Ok(pending) => {
                 self.inflight = Some(InflightNavigation {
                     pending,
@@ -260,6 +287,7 @@ fn main() -> anyhow::Result<()> {
         pending_viewport_relayout: false,
         scroll_range_cache: ScrollRangeCache::default(),
         render_cache: renderer::RenderCache::default(),
+        forms: forms::FormInteractionState::default(),
         last_resource_resolve: Instant::now() - Duration::from_secs(1),
     };
     state.page_scroll_y = state.history.as_ref().map(|_| 0.0);
@@ -421,6 +449,7 @@ fn pump_navigation_and_resources(
                 state.document = next_document;
                 state.runtime = None;
                 state.runtime_document_id = None;
+                state.forms.reset();
                 state.page_scroll_y = Some(0.0);
                 state.scroll_range_cache = ScrollRangeCache::default();
                 state.render_cache = renderer::RenderCache::default();
@@ -649,6 +678,7 @@ struct BrowserLoopState {
     pending_viewport_relayout: bool,
     scroll_range_cache: ScrollRangeCache,
     render_cache: renderer::RenderCache,
+    forms: forms::FormInteractionState,
     last_resource_resolve: Instant,
 }
 
@@ -714,13 +744,15 @@ fn render_state_screen(state: &mut BrowserLoopState, content_rows: u16) -> rende
     let scroll_y = state
         .page_scroll_y
         .unwrap_or_else(|| page.viewport_scroll().y);
-    let mut screen = renderer::render_document_at_scroll_with_cache(
+    let overlay = state.forms.render_overlay(&page);
+    let mut screen = renderer::render_document_at_scroll_with_forms(
         &page,
         state.cols,
         content_rows,
         &state.status,
         scroll_y,
         &mut state.render_cache,
+        overlay,
     );
     if state.page_scroll_y.is_some() {
         let scale = page.viewport().scale() as f64;
@@ -750,6 +782,7 @@ fn flush_pending_selection_refresh(state: &mut BrowserLoopState, screen: &render
 
 fn navigate_state_history(state: &mut BrowserLoopState, backward: bool, content_rows: u16) {
     state.selection.clear();
+    let before_doc_id = state.document.borrow().id();
     state.status = navigate_history_progressive(
         &mut state.history,
         &state.document,
@@ -761,10 +794,14 @@ fn navigate_state_history(state: &mut BrowserLoopState, backward: bool, content_
         state.cols,
         content_rows,
     );
+    if state.document.borrow().id() != before_doc_id {
+        state.forms.reset();
+    }
 }
 
 fn reload_state_page(state: &mut BrowserLoopState, content_rows: u16) {
     state.selection.clear();
+    let before_doc_id = state.document.borrow().id();
     state.status = reload_current_progressive(
         &state.history,
         &state.document,
@@ -773,6 +810,9 @@ fn reload_state_page(state: &mut BrowserLoopState, content_rows: u16) {
         state.cols,
         content_rows,
     );
+    if state.document.borrow().id() != before_doc_id {
+        state.forms.reset();
+    }
 }
 
 fn scroll_preserving_drag_selection(
@@ -857,6 +897,46 @@ fn handle_copy_shortcut(state: &mut BrowserLoopState) {
         state.dirty = true;
         return;
     }
+    if let Some(focused_id) = active_focused_text_id(state) {
+        let copy_result = {
+            let doc = state.document.borrow();
+            match forms::classify_control(&doc, focused_id) {
+                Some(forms::ControlKind::TextInput { password: true, .. }) => Err(()),
+                Some(forms::ControlKind::TextInput { .. }) => {
+                    let selected = doc
+                        .get_node(focused_id)
+                        .and_then(|n| n.element_data())
+                        .and_then(|e| e.text_input_data())
+                        .and_then(|ti| {
+                            ti.editor
+                                .selected_text()
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        });
+                    Ok(selected.unwrap_or_else(|| forms::text_control_value(&doc, focused_id)))
+                }
+                _ => Ok(String::new()),
+            }
+        };
+        match copy_result {
+            Err(()) => {
+                state.status = "Password field cannot be copied".into();
+                state.dirty = true;
+                return;
+            }
+            Ok(text) => {
+                if text.is_empty() {
+                    state.status = "Input field is empty".into();
+                } else {
+                    let chars = text.chars().count();
+                    state.pending_clipboard_copy = Some(text);
+                    state.status = format!("Copied {chars} chars");
+                }
+                state.dirty = true;
+                return;
+            }
+        }
+    }
     if let Some(screen) = state.last_screen.as_ref()
         && let Some(text) = state.selection.extract_text_from_document(
             &state.document.borrow(),
@@ -875,12 +955,585 @@ fn handle_copy_shortcut(state: &mut BrowserLoopState) {
     state.dirty = true;
 }
 
-fn activate_content_click(state: &mut BrowserLoopState, col: u16, row: u16) {
-    if let Some(link_id) = state
-        .last_screen
-        .as_ref()
-        .and_then(|screen| screen.link_at(col, row))
+fn active_focused_text_id(state: &BrowserLoopState) -> Option<NodeId> {
+    let focused_id = state.forms.focused_text()?;
+    let doc = state.document.borrow();
+    if doc.get_focussed_node_id() != Some(focused_id) {
+        return None;
+    }
+    matches!(
+        forms::classify_control(&doc, focused_id),
+        Some(forms::ControlKind::TextInput { .. })
+    )
+    .then_some(focused_id)
+}
+
+fn flush_dirty_text_change(state: &mut BrowserLoopState, id: NodeId) {
+    if !state.forms.take_text_dirty(id) {
+        return;
+    }
+    if let Some(runtime) = state.runtime.as_mut() {
+        runtime.dispatch_input_and_change_isolated(id, false, true);
+        if runtime.take_dom_dirty() {
+            resolve_after_resource_change(
+                &mut state.document.borrow_mut(),
+                &mut state.pending_viewport_relayout,
+            );
+            state.dirty = true;
+        }
+    }
+}
+
+fn focus_control_or_node(state: &mut BrowserLoopState, target_id: Option<NodeId>) {
+    if let Some(prev) = state.forms.focused_text()
+        && Some(prev) != target_id
     {
+        flush_dirty_text_change(state, prev);
+    }
+    if let Some(id) = target_id {
+        let is_text = {
+            let mut doc = state.document.borrow_mut();
+            doc.set_focus_to(id);
+            let is_text = matches!(
+                forms::classify_control(&doc, id),
+                Some(forms::ControlKind::TextInput { .. })
+            );
+            doc.resolve(0.0);
+            is_text
+        };
+        state.forms.set_focused_text(is_text.then_some(id));
+        reveal_focused(&state.document, &mut state.page_scroll_y);
+    } else {
+        state.document.borrow_mut().clear_focus();
+        state.document.borrow_mut().resolve(0.0);
+        state.forms.set_focused_text(None);
+    }
+    state.dirty = true;
+}
+
+fn step_page_focus(state: &mut BrowserLoopState, forward: bool) {
+    if !state.streaming.page_has_painted {
+        return;
+    }
+    if let Some(prev) = state.forms.focused_text() {
+        flush_dirty_text_change(state, prev);
+    }
+    let next = forms::step_focus(&mut state.document.borrow_mut(), forward);
+    let is_text = next.is_some_and(|id| {
+        matches!(
+            forms::classify_control(&state.document.borrow(), id),
+            Some(forms::ControlKind::TextInput { .. })
+        )
+    });
+    state
+        .forms
+        .set_focused_text(if is_text { next } else { None });
+    state.document.borrow_mut().resolve(0.0);
+    reveal_focused(&state.document, &mut state.page_scroll_y);
+    state.dirty = true;
+}
+
+fn snapshot_open_overlays(doc: &blitz_dom::BaseDocument) -> Vec<(NodeId, bool)> {
+    let mut open = Vec::new();
+    for id in blitz_dom::traversal::TreeTraverser::new(doc) {
+        let Some(el) = doc.get_node(id).and_then(|n| n.element_data()) else {
+            continue;
+        };
+        if el.name.local == local_name!("dialog") && el.has_attr(local_name!("open")) {
+            open.push((id, true));
+        } else if el.has_attr(local_name!("popover")) && forms::is_popover_open(doc, id) {
+            open.push((id, false));
+        }
+    }
+    open
+}
+
+fn record_opened_overlays(
+    state: &mut BrowserLoopState,
+    before: &[(NodeId, bool)],
+    trigger_id: NodeId,
+) {
+    let after = snapshot_open_overlays(&state.document.borrow());
+    for (id, is_dialog) in after {
+        if !before.iter().any(|(prev_id, prev_dlg)| *prev_id == id && *prev_dlg == is_dialog) {
+            state
+                .forms
+                .push_overlay_trigger(id, Some(trigger_id), is_dialog);
+        }
+    }
+}
+
+fn close_top_overlay(state: &mut BrowserLoopState) -> bool {
+    let Some((overlay_id, trigger_id, is_dialog)) =
+        state.forms.top_open_overlay(&state.document.borrow())
+    else {
+        return false;
+    };
+    state.forms.remove_overlay(overlay_id);
+    {
+        let mut doc = state.document.borrow_mut();
+        if is_dialog {
+            forms::close_dialog(&mut doc, overlay_id);
+        } else {
+            forms::set_popover_open(&mut doc, overlay_id, false);
+        }
+        doc.resolve(0.0);
+    }
+    if let Some(trigger) = trigger_id
+        && state.document.borrow().get_node(trigger).is_some()
+    {
+        focus_control_or_node(state, Some(trigger));
+    }
+    state.dirty = true;
+    true
+}
+
+fn text_caret_byte_at_click(
+    doc: &blitz_dom::BaseDocument,
+    control_id: NodeId,
+    screen: &renderer::Screen,
+    col: u16,
+    row: u16,
+    multiline: bool,
+) -> usize {
+    let raw = forms::text_control_value(doc, control_id);
+    let mut inner_left_on_row = None;
+    for c in 0..screen.cols() {
+        if screen.control_at(c, row) == Some(control_id)
+            && screen
+                .cell(c, row)
+                .is_some_and(|cell| !matches!(cell.symbol_char(), '┌' | '┐' | '└' | '┘' | '│' | '─'))
+        {
+            inner_left_on_row = Some(c);
+            break;
+        }
+    }
+    let Some(left_col) = inner_left_on_row else {
+        return raw.len();
+    };
+    let char_offset = usize::from(col.saturating_sub(left_col));
+
+    if !multiline {
+        return raw
+            .char_indices()
+            .nth(char_offset)
+            .map(|(idx, _)| idx)
+            .unwrap_or(raw.len());
+    }
+
+    let mut top_inner_row = row;
+    while top_inner_row > 0
+        && screen.control_at(col, top_inner_row - 1) == Some(control_id)
+        && screen
+            .cell(col, top_inner_row - 1)
+            .is_some_and(|cell| !matches!(cell.symbol_char(), '┌' | '┐' | '└' | '┘' | '│' | '─'))
+    {
+        top_inner_row -= 1;
+    }
+    let line_idx = usize::from(row.saturating_sub(top_inner_row));
+    let mut byte_start = 0usize;
+    for (idx, line) in raw.split('\n').enumerate() {
+        if idx == line_idx {
+            let in_line = line
+                .char_indices()
+                .nth(char_offset)
+                .map(|(b, _)| b)
+                .unwrap_or(line.len());
+            return byte_start + in_line;
+        }
+        byte_start += line.len() + 1;
+    }
+    raw.len()
+}
+
+fn commit_select_popup(state: &mut BrowserLoopState, select_id: NodeId, option_idx: usize) {
+    let changed = forms::set_select_index(&mut state.document.borrow_mut(), select_id, option_idx);
+    state.forms.close_select();
+    state.document.borrow_mut().resolve(0.0);
+    if changed && let Some(runtime) = state.runtime.as_mut() {
+        runtime.dispatch_input_and_change_isolated(select_id, true, true);
+        if runtime.take_dom_dirty() {
+            resolve_after_resource_change(
+                &mut state.document.borrow_mut(),
+                &mut state.pending_viewport_relayout,
+            );
+        }
+    }
+    state.dirty = true;
+}
+
+fn dispatch_click_tracking_overlays(state: &mut BrowserLoopState, target_id: NodeId) -> bool {
+    let Some(runtime) = state.runtime.as_mut() else {
+        return false;
+    };
+    let before = snapshot_open_overlays(&state.document.borrow());
+    let canceled = runtime.dispatch_click_isolated(target_id);
+    if runtime.take_dom_dirty() {
+        resolve_after_resource_change(
+            &mut state.document.borrow_mut(),
+            &mut state.pending_viewport_relayout,
+        );
+    }
+    record_opened_overlays(state, &before, target_id);
+    state.dirty = true;
+    canceled
+}
+
+fn submit_form_for_state(
+    state: &mut BrowserLoopState,
+    form_id: NodeId,
+    submitter_id: Option<NodeId>,
+) {
+    let validation = {
+        let doc = state.document.borrow();
+        forms::validate_form(&doc, form_id, submitter_id)
+    };
+    if let Err(failure) = validation {
+        focus_control_or_node(state, Some(failure.control_id));
+        state.streaming.status_is_transient = false;
+        state.status = failure.message;
+        state.dirty = true;
+        return;
+    }
+
+    if let Some(runtime) = state.runtime.as_mut() {
+        let canceled = runtime
+            .dispatch_submit(submitter_id.unwrap_or(form_id))
+            .unwrap_or(false);
+        if runtime.take_dom_dirty() {
+            resolve_after_resource_change(
+                &mut state.document.borrow_mut(),
+                &mut state.pending_viewport_relayout,
+            );
+            state.dirty = true;
+        }
+        if canceled {
+            return;
+        }
+    }
+
+    let submission = {
+        let doc = state.document.borrow();
+        forms::build_form_submission(&doc, form_id, submitter_id)
+    };
+    let submission = match submission {
+        Ok(sub) => sub,
+        Err(err) => {
+            state.status = format!("Could not submit form: {err}");
+            state.dirty = true;
+            return;
+        }
+    };
+
+    state.selection.clear();
+    match submission.method {
+        forms::FormMethod::Dialog => {
+            let dialog_id = {
+                let doc = state.document.borrow();
+                let mut curr = Some(form_id);
+                let mut found = None;
+                while let Some(id) = curr {
+                    if doc
+                        .get_node(id)
+                        .and_then(|n| n.element_data())
+                        .is_some_and(|e| e.name.local == local_name!("dialog"))
+                    {
+                        found = Some(id);
+                        break;
+                    }
+                    curr = doc.get_node(id).and_then(|n| n.parent);
+                }
+                found
+            };
+            if let Some(dlg) = dialog_id {
+                let trigger = state.forms.remove_overlay(dlg).flatten();
+                {
+                    let mut doc = state.document.borrow_mut();
+                    forms::close_dialog(&mut doc, dlg);
+                    doc.resolve(0.0);
+                }
+                if let Some(t) = trigger
+                    && state.document.borrow().get_node(t).is_some()
+                {
+                    focus_control_or_node(state, Some(t));
+                }
+                state.dirty = true;
+            }
+        }
+        forms::FormMethod::Get => {
+            let resource_root = state
+                .history
+                .as_ref()
+                .filter(|h| {
+                    h.current().location.url.scheme() == "file"
+                        && submission.action.scheme() == "file"
+                })
+                .and_then(|h| h.current().location.resource_root.clone());
+            let location = PageLocation {
+                url: submission.action,
+                resource_root,
+            };
+            navigate_to_location_progressive(state, location);
+        }
+        forms::FormMethod::Post => {
+            if !matches!(submission.action.scheme(), "http" | "https") {
+                state.status = "POST submission requires an http/https action URL".into();
+                state.dirty = true;
+                return;
+            }
+            let content_type = submission.content_type_header();
+            let body = submission.body.unwrap_or_default();
+            let location = PageLocation {
+                url: submission.action,
+                resource_root: None,
+            };
+            state.streaming.status_is_transient = false;
+            state.status = match state.streaming.start_http_post_navigation(
+                location.clone(),
+                content_type,
+                body,
+                NavigationKind::FollowLink,
+            ) {
+                Ok(()) => loading_status_label(&location),
+                Err(error) => format!("Could not submit form: {error}"),
+            };
+            state.dirty = true;
+        }
+    }
+}
+
+fn activate_control(
+    state: &mut BrowserLoopState,
+    raw_control_id: NodeId,
+    click_pos: Option<(u16, u16)>,
+) {
+    let control_id = {
+        let doc = state.document.borrow();
+        if forms::classify_control(&doc, raw_control_id) == Some(forms::ControlKind::Label) {
+            let Some(target) = forms::label_target_for(&doc, raw_control_id) else {
+                return;
+            };
+            target
+        } else {
+            raw_control_id
+        }
+    };
+
+    let (is_disabled, kind, popover_target, popover_action) = {
+        let doc = state.document.borrow();
+        let is_disabled = forms::is_control_disabled(&doc, control_id);
+        let kind = forms::classify_control(&doc, control_id);
+        let el = doc.get_node(control_id).and_then(|n| n.element_data());
+        let popover_target = el
+            .and_then(|e| e.attr(blitz_dom::LocalName::from("popovertarget")))
+            .map(str::to_owned);
+        let popover_action = el
+            .and_then(|e| e.attr(blitz_dom::LocalName::from("popovertargetaction")))
+            .map(|v| v.trim().to_ascii_lowercase());
+        (is_disabled, kind, popover_target, popover_action)
+    };
+    let Some(kind) = kind else {
+        return;
+    };
+    if is_disabled {
+        return;
+    }
+
+    let was_open_select = state.forms.open_select_id() == Some(control_id);
+    if !was_open_select {
+        state.forms.close_select();
+    }
+    focus_control_or_node(state, Some(control_id));
+    state.selection.clear();
+
+    match kind {
+        forms::ControlKind::TextInput { multiline, .. } => {
+            let target_byte = if let (Some((col, row)), Some(screen)) =
+                (click_pos, state.last_screen.as_ref())
+            {
+                let doc = state.document.borrow();
+                text_caret_byte_at_click(&doc, control_id, screen, col, row, multiline)
+            } else {
+                let doc = state.document.borrow();
+                forms::text_control_value(&doc, control_id).len()
+            };
+            forms::set_text_cursor_byte_index(
+                &mut state.document.borrow_mut(),
+                control_id,
+                target_byte,
+            );
+            state.dirty = true;
+        }
+        forms::ControlKind::Checkbox => {
+            if dispatch_click_tracking_overlays(state, control_id) {
+                return;
+            }
+            forms::toggle_checkbox(&mut state.document.borrow_mut(), control_id);
+            state.document.borrow_mut().resolve(0.0);
+            if let Some(runtime) = state.runtime.as_mut() {
+                runtime.dispatch_input_and_change_isolated(control_id, true, true);
+                if runtime.take_dom_dirty() {
+                    resolve_after_resource_change(
+                        &mut state.document.borrow_mut(),
+                        &mut state.pending_viewport_relayout,
+                    );
+                }
+            }
+            state.dirty = true;
+        }
+        forms::ControlKind::Radio => {
+            if dispatch_click_tracking_overlays(state, control_id) {
+                return;
+            }
+            let was_checked = forms::checkbox_checked(&state.document.borrow(), control_id);
+            if !was_checked {
+                forms::select_radio(&mut state.document.borrow_mut(), control_id);
+                state.document.borrow_mut().resolve(0.0);
+                if let Some(runtime) = state.runtime.as_mut() {
+                    runtime.dispatch_input_and_change_isolated(control_id, true, true);
+                    if runtime.take_dom_dirty() {
+                        resolve_after_resource_change(
+                            &mut state.document.borrow_mut(),
+                            &mut state.pending_viewport_relayout,
+                        );
+                    }
+                }
+            }
+            state.dirty = true;
+        }
+        forms::ControlKind::Select => {
+            if was_open_select {
+                state.forms.close_select();
+            } else {
+                let doc = state.document.borrow();
+                state.forms.open_select(&doc, control_id);
+            }
+            state.dirty = true;
+        }
+        forms::ControlKind::Summary => {
+            if dispatch_click_tracking_overlays(state, control_id) {
+                return;
+            }
+            let details_id = {
+                let doc = state.document.borrow();
+                doc.get_node(control_id).and_then(|n| n.parent).filter(|pid| {
+                    doc.get_node(*pid)
+                        .and_then(|pn| pn.element_data())
+                        .is_some_and(|e| e.name.local == local_name!("details"))
+                })
+            };
+            if let Some(did) = details_id {
+                let mut doc = state.document.borrow_mut();
+                doc.toggle_details_open(did);
+                doc.resolve(0.0);
+            }
+            state.dirty = true;
+        }
+        forms::ControlKind::Button(btn_kind) => {
+            if state.history.is_none() {
+                state.status = if let Some(runtime) = state.runtime.as_mut() {
+                    run_page_script(runtime, &state.document)
+                } else {
+                    "Scripts are disabled".into()
+                };
+                state.dirty = true;
+                return;
+            }
+            if dispatch_click_tracking_overlays(state, control_id) {
+                return;
+            }
+            if let Some(target_id_str) = popover_target {
+                let pop_id = state.document.borrow().get_element_by_id(&target_id_str);
+                if let Some(pid) = pop_id {
+                    let is_open = {
+                        let mut doc = state.document.borrow_mut();
+                        let next = match popover_action.as_deref() {
+                            Some("show") => {
+                                forms::set_popover_open(&mut doc, pid, true);
+                                true
+                            }
+                            Some("hide") => {
+                                forms::set_popover_open(&mut doc, pid, false);
+                                false
+                            }
+                            _ => forms::toggle_popover(&mut doc, pid),
+                        };
+                        doc.resolve(0.0);
+                        next
+                    };
+                    if is_open {
+                        state
+                            .forms
+                            .push_overlay_trigger(pid, Some(control_id), false);
+                    } else {
+                        state.forms.remove_overlay(pid);
+                    }
+                    state.dirty = true;
+                    return;
+                }
+            }
+            match btn_kind {
+                forms::ButtonKind::Submit => {
+                    let owner = forms::form_owner_for(&state.document.borrow(), control_id);
+                    if let Some(form_id) = owner {
+                        submit_form_for_state(state, form_id, Some(control_id));
+                    }
+                }
+                forms::ButtonKind::Reset => {
+                    let owner = forms::form_owner_for(&state.document.borrow(), control_id);
+                    if let Some(form_id) = owner {
+                        let canceled = state
+                            .runtime
+                            .as_mut()
+                            .is_some_and(|rt| rt.dispatch_reset_isolated(form_id));
+                        if !canceled {
+                            forms::reset_form(&mut state.document.borrow_mut(), form_id);
+                            state.document.borrow_mut().resolve(0.0);
+                        }
+                        state.dirty = true;
+                    }
+                }
+                forms::ButtonKind::Button => {}
+            }
+        }
+        forms::ControlKind::Label => {}
+    }
+}
+
+fn activate_content_click(state: &mut BrowserLoopState, col: u16, row: u16) {
+    if state.forms.open_select_id().is_some() {
+        if let Some((select_id, opt_idx)) = state
+            .last_screen
+            .as_ref()
+            .and_then(|screen| screen.select_popup_option_at(col, row))
+        {
+            commit_select_popup(state, select_id, opt_idx);
+            return;
+        }
+        state.forms.close_select();
+        state.dirty = true;
+        return;
+    }
+
+    let (link_id, control_id, control_is_label) = {
+        let Some(screen) = state.last_screen.as_ref() else {
+            return;
+        };
+        let link = screen.link_at(col, row);
+        let control = screen.control_at(col, row);
+        let is_label = control.is_some_and(|cid| {
+            forms::classify_control(&state.document.borrow(), cid)
+                == Some(forms::ControlKind::Label)
+        });
+        (link, control, is_label)
+    };
+
+    if let Some(link_id) = link_id
+        && (control_id.is_none() || control_is_label)
+    {
+        if state.forms.focused_text().is_some() {
+            focus_control_or_node(state, None);
+        }
         if let Some(chrome) = state.chrome.as_mut() {
             chrome.cancel_edit();
         }
@@ -888,6 +1541,16 @@ fn activate_content_click(state: &mut BrowserLoopState, col: u16, row: u16) {
         state.dirty = true;
         return;
     }
+
+    if let Some(control_id) = control_id {
+        if let Some(chrome) = state.chrome.as_mut() {
+            chrome.cancel_edit();
+        }
+        activate_control(state, control_id, Some((col, row)));
+        state.dirty = true;
+        return;
+    }
+
     if state
         .last_screen
         .as_ref()
@@ -900,11 +1563,14 @@ fn activate_content_click(state: &mut BrowserLoopState, col: u16, row: u16) {
             .ok()
             .flatten();
         if let Some(button_id) = button_id {
-            state.document.borrow_mut().set_focus_to(button_id);
-            state.document.borrow_mut().resolve(0.0);
-            activate_button(state, button_id);
+            activate_control(state, button_id, Some((col, row)));
         }
         state.dirty = true;
+        return;
+    }
+
+    if state.forms.focused_text().is_some() {
+        focus_control_or_node(state, None);
     }
 }
 
@@ -977,10 +1643,96 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
                 state.dirty = true;
                 return false;
             }
+            if let Some(popup) = state.forms.select_popup() {
+                match key.code {
+                    KeyCode::Up => {
+                        state.forms.step_select(&state.document.borrow(), -1);
+                    }
+                    KeyCode::Down => {
+                        state.forms.step_select(&state.document.borrow(), 1);
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        commit_select_popup(state, popup.select_id, popup.highlighted_index);
+                        return false;
+                    }
+                    KeyCode::Esc => {
+                        state.forms.close_select();
+                    }
+                    _ => {}
+                }
+                state.dirty = true;
+                return false;
+            }
+            if let Some(focused_text_id) = active_focused_text_id(state) {
+                match key.code {
+                    KeyCode::Tab => {
+                        step_page_focus(state, true);
+                        return false;
+                    }
+                    KeyCode::BackTab => {
+                        step_page_focus(state, false);
+                        return false;
+                    }
+                    _ => {}
+                }
+                let Some(forms::ControlKind::TextInput {
+                    multiline,
+                    readonly,
+                    ..
+                }) = forms::classify_control(&state.document.borrow(), focused_text_id)
+                else {
+                    return false;
+                };
+                let outcome = forms::apply_text_key(
+                    &mut state.document.borrow_mut(),
+                    focused_text_id,
+                    key,
+                    multiline,
+                    readonly,
+                );
+                match outcome {
+                    forms::TextEditOutcome::Edited => {
+                        state.forms.mark_text_dirty(focused_text_id);
+                        if let Some(runtime) = state.runtime.as_mut() {
+                            runtime.dispatch_input_and_change_isolated(focused_text_id, true, false);
+                            if runtime.take_dom_dirty() {
+                                resolve_after_resource_change(
+                                    &mut state.document.borrow_mut(),
+                                    &mut state.pending_viewport_relayout,
+                                );
+                            }
+                        } else {
+                            state.document.borrow_mut().resolve(0.0);
+                        }
+                    }
+                    forms::TextEditOutcome::SubmitRequested => {
+                        flush_dirty_text_change(state, focused_text_id);
+                        let owner =
+                            forms::form_owner_for(&state.document.borrow(), focused_text_id);
+                        if let Some(form_id) = owner {
+                            submit_form_for_state(state, form_id, None);
+                        }
+                        return false;
+                    }
+                    forms::TextEditOutcome::BlurRequested => {
+                        focus_control_or_node(state, None);
+                        return false;
+                    }
+                    forms::TextEditOutcome::ReadOnlyBlocked => {
+                        state.status = "Field is read-only".into();
+                    }
+                    forms::TextEditOutcome::Unchanged => {}
+                }
+                state.dirty = true;
+                return false;
+            }
             let content_rows = content_rows_for(state.rows, state.chrome.is_some());
             match key.code {
                 KeyCode::Char('q') => return true,
                 KeyCode::Esc => {
+                    if close_top_overlay(state) {
+                        return false;
+                    }
                     if state.selection.is_active() {
                         state.selection.clear();
                         state.dirty = true;
@@ -1042,11 +1794,10 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
                     }
                 }
                 KeyCode::Tab => {
-                    if state.streaming.page_has_painted {
-                        state.document.borrow_mut().focus_next_node();
-                        state.document.borrow_mut().resolve(0.0);
-                        reveal_focused(&state.document, &mut state.page_scroll_y);
-                    }
+                    step_page_focus(state, true);
+                }
+                KeyCode::BackTab => {
+                    step_page_focus(state, false);
                 }
                 KeyCode::PageDown => {
                     let page_delta = -f64::from(content_rows.saturating_sub(2))
@@ -1076,11 +1827,17 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
                     reload_state_page(state, content_rows);
                 }
                 KeyCode::Enter | KeyCode::Char(' ') => {
-                    let focused_link = focused_link(&state.document);
-                    if let Some((id, _)) = focused_link {
+                    let focused_ctrl = {
+                        let doc = state.document.borrow();
+                        doc.get_focussed_node_id()
+                            .filter(|id| forms::classify_control(&doc, *id).is_some())
+                    };
+                    if let Some(ctrl_id) = focused_ctrl {
+                        activate_control(state, ctrl_id, None);
+                    } else if let Some((id, _)) = focused_link(&state.document) {
                         activate_link(state, id);
                     } else if let Some(button_id) = focused_button_id(&state.document) {
-                        activate_button(state, button_id);
+                        activate_control(state, button_id, None);
                     }
                 }
                 KeyCode::Left if key.modifiers.contains(KeyModifiers::ALT) => {
@@ -2267,6 +3024,7 @@ fn activate_link(state: &mut BrowserLoopState, link_id: blitz_dom::NodeId) {
         }
     }
     state.selection.clear();
+    let before_doc_id = state.document.borrow().id();
     let content_rows = content_rows_for(state.rows, state.chrome.is_some());
     state.status = follow_link_progressive(
         link_id,
@@ -2279,6 +3037,9 @@ fn activate_link(state: &mut BrowserLoopState, link_id: blitz_dom::NodeId) {
         state.cols,
         content_rows,
     );
+    if state.document.borrow().id() != before_doc_id {
+        state.forms.reset();
+    }
 }
 
 fn content_rows_for(rows: u16, has_chrome: bool) -> u16 {
@@ -2342,6 +3103,7 @@ fn navigate_to_location_progressive(state: &mut BrowserLoopState, location: Page
                 state.history = Some(BrowserHistory::new(effective_location.clone()));
             }
             *state.document.borrow_mut() = opened;
+            state.forms.reset();
             state.page_scroll_y = Some(0.0);
             state.scroll_range_cache = ScrollRangeCache::default();
             state.render_cache = renderer::RenderCache::default();
@@ -2392,29 +3154,7 @@ fn handle_chrome_click(state: &mut BrowserLoopState, col: u16) {
     }
 }
 
-fn activate_button(state: &mut BrowserLoopState, button_id: blitz_dom::NodeId) {
-    if state.history.is_none() {
-        state.status = if let Some(runtime) = state.runtime.as_mut() {
-            run_page_script(runtime, &state.document)
-        } else {
-            "Scripts are disabled".into()
-        };
-        return;
-    }
-    if let Some(runtime) = state.runtime.as_mut() {
-        let _ = runtime.dispatch_click_isolated(button_id);
-        if runtime.take_dom_dirty() {
-            resolve_after_resource_change(
-                &mut state.document.borrow_mut(),
-                &mut state.pending_viewport_relayout,
-            );
-            if let Some(history) = state.history.as_ref() {
-                state.status = page_label(&state.document, &history.current().location);
-            }
-            state.dirty = true;
-        }
-    }
-}
+
 
 fn focused_button_id(document: &SharedDocument) -> Option<blitz_dom::NodeId> {
     let document = document.borrow();
@@ -4060,6 +4800,7 @@ mod reader_scroll_tests {
             pending_viewport_relayout: false,
             scroll_range_cache: ScrollRangeCache::default(),
             render_cache: renderer::RenderCache::default(),
+            forms: forms::FormInteractionState::default(),
             last_resource_resolve: Instant::now(),
         };
 
@@ -4163,6 +4904,7 @@ mod reader_scroll_tests {
             pending_viewport_relayout: false,
             scroll_range_cache: ScrollRangeCache::default(),
             render_cache: renderer::RenderCache::default(),
+            forms: forms::FormInteractionState::default(),
             last_resource_resolve: Instant::now(),
         };
 
@@ -4229,6 +4971,7 @@ mod reader_scroll_tests {
             pending_viewport_relayout: false,
             scroll_range_cache: ScrollRangeCache::default(),
             render_cache: renderer::RenderCache::default(),
+            forms: forms::FormInteractionState::default(),
             last_resource_resolve: Instant::now(),
         };
         sync_page_runtime(&mut placeholder_state);
@@ -4292,6 +5035,7 @@ mod reader_scroll_tests {
             pending_viewport_relayout: false,
             scroll_range_cache: ScrollRangeCache::default(),
             render_cache: renderer::RenderCache::default(),
+            forms: forms::FormInteractionState::default(),
             last_resource_resolve: Instant::now(),
         };
 
@@ -4425,6 +5169,7 @@ mod reader_scroll_tests {
             pending_viewport_relayout: false,
             scroll_range_cache: ScrollRangeCache::default(),
             render_cache: renderer::RenderCache::default(),
+            forms: forms::FormInteractionState::default(),
             last_resource_resolve: Instant::now(),
         };
 
@@ -4581,6 +5326,7 @@ mod reader_scroll_tests {
             pending_viewport_relayout: false,
             scroll_range_cache: ScrollRangeCache::default(),
             render_cache,
+            forms: forms::FormInteractionState::default(),
             last_resource_resolve: Instant::now(),
         };
 
@@ -4732,6 +5478,7 @@ mod reader_scroll_tests {
             pending_viewport_relayout: false,
             scroll_range_cache: ScrollRangeCache::default(),
             render_cache: renderer::RenderCache::default(),
+            forms: forms::FormInteractionState::default(),
             last_resource_resolve: Instant::now(),
         };
 
@@ -5092,6 +5839,7 @@ mod reader_scroll_tests {
             pending_viewport_relayout: false,
             scroll_range_cache: ScrollRangeCache::default(),
             render_cache: renderer::RenderCache::default(),
+            forms: forms::FormInteractionState::default(),
             last_resource_resolve: Instant::now(),
         };
 
@@ -5284,6 +6032,7 @@ mod reader_scroll_tests {
             pending_viewport_relayout: false,
             scroll_range_cache: ScrollRangeCache::default(),
             render_cache: renderer::RenderCache::default(),
+            forms: forms::FormInteractionState::default(),
             last_resource_resolve: Instant::now(),
         };
 
@@ -5455,6 +6204,7 @@ mod reader_scroll_tests {
             pending_viewport_relayout: false,
             scroll_range_cache: ScrollRangeCache::default(),
             render_cache: renderer::RenderCache::default(),
+            forms: forms::FormInteractionState::default(),
             last_resource_resolve: Instant::now(),
         };
         let started = Instant::now();
@@ -5475,5 +6225,452 @@ mod reader_scroll_tests {
 
         stopping.store(true, Ordering::Release);
         let _ = server_thread.join();
+    }
+
+    fn make_form_test_state(name: &str, html: &str, cols: u16, rows: u16) -> (std::path::PathBuf, BrowserLoopState) {
+        let dir = std::env::temp_dir().join(format!(
+            "blitz-tui-forms-test-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let page = dir.join("index.html");
+        std::fs::write(&page, html).unwrap();
+        let location = PageLocation::from_path(&page).unwrap();
+        let content_rows = content_rows_for(rows, true);
+        let (opened, effective) = load_location_with_final_url(&location, cols, content_rows).unwrap();
+        let document = Rc::new(RefCell::new(opened));
+        let chrome = BrowserChrome::new(effective.url.as_str());
+        let status = page_label(&document, &effective);
+        let mut state = BrowserLoopState {
+            document,
+            history: Some(BrowserHistory::new(effective)),
+            runtime: None,
+            runtime_document_id: None,
+            chrome: Some(chrome),
+            status,
+            streaming: StreamingState {
+                inflight: None,
+                active_stream: None,
+                pending_scroll_restore: None,
+                pending_scroll_delta: 0.0,
+                page_has_painted: true,
+                status_is_transient: false,
+                loading_stopped: false,
+            },
+            cols,
+            rows,
+            last_drawn_size: None,
+            dirty: true,
+            rendered_generation: None,
+            last_screen: None,
+            page_scroll_y: Some(0.0),
+            scrollbar_drag: None,
+            selection: TextSelection::default(),
+            pending_clipboard_copy: None,
+            pending_selection_refresh: false,
+            pending_viewport_relayout: false,
+            scroll_range_cache: ScrollRangeCache::default(),
+            render_cache: renderer::RenderCache::default(),
+            forms: forms::FormInteractionState::default(),
+            last_resource_resolve: Instant::now(),
+        };
+        sync_page_runtime(&mut state);
+        refresh_form_test_screen(&mut state);
+        (dir, state)
+    }
+
+    fn refresh_form_test_screen(state: &mut BrowserLoopState) {
+        let content_rows = content_rows_for(state.rows, state.chrome.is_some());
+        let screen = render_state_screen(state, content_rows);
+        state.last_screen = Some(screen);
+    }
+
+    fn press_key(state: &mut BrowserLoopState, code: KeyCode, modifiers: KeyModifiers) -> bool {
+        let quit = handle_terminal_event(
+            state,
+            Event::Key(crossterm::event::KeyEvent::new(code, modifiers)),
+        );
+        refresh_form_test_screen(state);
+        quit
+    }
+
+    fn click_text(state: &mut BrowserLoopState, needle: &str) {
+        refresh_form_test_screen(state);
+        let (col, row) = {
+            let screen = state.last_screen.as_ref().unwrap();
+            (1..screen.rows().saturating_sub(1))
+                .find_map(|r| {
+                    let text = screen.row_text(r);
+                    text.find(needle).map(|byte_idx| {
+                        (unicode_width::UnicodeWidthStr::width(&text[..byte_idx]) as u16 + 1, r)
+                    })
+                })
+                .unwrap_or_else(|| {
+                    let dump = (0..screen.rows())
+                        .map(|r| format!("{r:02} {}", screen.row_text(r)))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    panic!("could not find {needle:?} in screen:\n{dump}");
+                })
+        };
+        let down = Event::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        let up = Event::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!handle_terminal_event(state, down));
+        assert!(!handle_terminal_event(state, up));
+        refresh_form_test_screen(state);
+    }
+
+    #[test]
+    fn focused_text_input_captures_shortcut_keys_and_readonly_allows_copy_only() {
+        let (dir, mut state) = make_form_test_state(
+            "text-shortcuts",
+            r#"<!doctype html><html><body style="margin:0">
+                <input id="q" type="text" placeholder="Search here">
+                <input id="ro" type="text" readonly value="secret-ro">
+            </body></html>"#,
+            100,
+            20,
+        );
+        let q_id = state.document.borrow().query_selector("#q").unwrap().unwrap();
+        let ro_id = state.document.borrow().query_selector("#ro").unwrap().unwrap();
+
+        click_text(&mut state, "Search here");
+        for ch in ['q', ' ', 'b', 'f', 'r'] {
+            assert!(!press_key(&mut state, KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(forms::text_control_value(&state.document.borrow(), q_id), "q bfr");
+
+        click_text(&mut state, "secret-ro");
+        assert!(!press_key(&mut state, KeyCode::Left, KeyModifiers::NONE));
+        assert!(!press_key(&mut state, KeyCode::Char('X'), KeyModifiers::NONE));
+        assert_eq!(forms::text_control_value(&state.document.borrow(), ro_id), "secret-ro");
+        assert!(!press_key(&mut state, KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(state.pending_clipboard_copy.as_deref(), Some("secret-ro"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn textarea_inserts_newline_label_activates_target_and_nested_link_follows_href() {
+        let (dir, mut state) = make_form_test_state(
+            "textarea-label",
+            r#"<!doctype html><html><body style="margin:0">
+                <textarea id="ta" rows="3" cols="15">one</textarea>
+                <div><label id="lbl" for="cb">AgreeBox</label><input id="cb" type="checkbox"></div>
+                <div><label><input id="wrap" type="checkbox"> TermsWrap <a id="terms" href="terms.html">ReadTerms</a></label></div>
+            </body></html>"#,
+            100,
+            24,
+        );
+        std::fs::write(
+            dir.join("terms.html"),
+            "<!doctype html><html><title>Terms</title><body><p>TermsBody</p></body></html>",
+        )
+        .unwrap();
+        let ta_id = state.document.borrow().query_selector("#ta").unwrap().unwrap();
+        let cb_id = state.document.borrow().query_selector("#cb").unwrap().unwrap();
+        let wrap_id = state.document.borrow().query_selector("#wrap").unwrap().unwrap();
+
+        click_text(&mut state, "one");
+        assert!(!press_key(&mut state, KeyCode::End, KeyModifiers::NONE));
+        assert!(!press_key(&mut state, KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!press_key(&mut state, KeyCode::Char('2'), KeyModifiers::NONE));
+        assert_eq!(forms::text_control_value(&state.document.borrow(), ta_id), "one\n2");
+
+        click_text(&mut state, "AgreeBox");
+        assert!(forms::checkbox_checked(&state.document.borrow(), cb_id));
+
+        click_text(&mut state, "ReadTerms");
+        assert!(
+            !forms::checkbox_checked(&state.document.borrow(), wrap_id),
+            "clicking link inside <label> must follow link rather than toggle checkbox"
+        );
+        let url = state.history.as_ref().unwrap().current().location.url.as_str();
+        assert!(url.ends_with("terms.html"), "expected navigation to terms.html, got {url}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn select_popup_keyboard_and_mouse_commit_and_esc_cancels() {
+        let (dir, mut state) = make_form_test_state(
+            "select-popup",
+            r#"<!doctype html><html><body style="margin:0">
+                <select id="sel">
+                    <option value="ph" selected>Philippines</option>
+                    <option value="sg" disabled>Singapore</option>
+                    <option value="jp">Japan</option>
+                </select>
+                <div id="ev"></div>
+                <script>
+                    const sel = document.getElementById("sel");
+                    sel.addEventListener("change", () => {
+                        document.getElementById("ev").textContent = "changed:" + sel.value;
+                    });
+                </script>
+            </body></html>"#,
+            100,
+            24,
+        );
+        let sel_id = state.document.borrow().query_selector("#sel").unwrap().unwrap();
+        let ev_id = state.document.borrow().query_selector("#ev").unwrap().unwrap();
+
+        click_text(&mut state, "Philippines");
+        assert_eq!(state.forms.open_select_id(), Some(sel_id));
+        assert!(!press_key(&mut state, KeyCode::Down, KeyModifiers::NONE));
+        // Esc cancels without changing value
+        assert!(!press_key(&mut state, KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(state.forms.open_select_id(), None);
+        assert_eq!(forms::select_value(&state.document.borrow(), sel_id), "ph");
+
+        // Reopen and press Down + Enter -> skips disabled Singapore and commits Japan
+        click_text(&mut state, "Philippines");
+        assert!(!press_key(&mut state, KeyCode::Down, KeyModifiers::NONE));
+        assert!(!press_key(&mut state, KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(state.forms.open_select_id(), None);
+        assert_eq!(forms::select_value(&state.document.borrow(), sel_id), "jp");
+        assert_eq!(
+            state.document.borrow().get_node(ev_id).unwrap().text_content(),
+            "changed:jp"
+        );
+
+        // Reopen and click "Philippines" in the popup (popup appears below select, so rev search picks popup row!)
+        click_text(&mut state, "Japan");
+        let (pcol, prow) = {
+            let screen = state.last_screen.as_ref().unwrap();
+            (1..screen.rows().saturating_sub(1))
+                .rev()
+                .find_map(|r| {
+                    let t = screen.row_text(r);
+                    t.find("Philippines").map(|b| (unicode_width::UnicodeWidthStr::width(&t[..b]) as u16 + 1, r))
+                })
+                .unwrap()
+        };
+        assert!(!handle_terminal_event(&mut state, Event::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left), column: pcol, row: prow, modifiers: KeyModifiers::NONE
+        })));
+        assert!(!handle_terminal_event(&mut state, Event::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left), column: pcol, row: prow, modifiers: KeyModifiers::NONE
+        })));
+        refresh_form_test_screen(&mut state);
+        assert_eq!(forms::select_value(&state.document.borrow(), sel_id), "ph");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn esc_closes_dialog_and_popover_and_restores_trigger_focus() {
+        let (dir, mut state) = make_form_test_state(
+            "overlays",
+            r#"<!doctype html><html><body style="margin:0">
+                <button id="pop-btn" popovertarget="pop">OpenPop</button>
+                <div id="pop" popover>PopoverBody</div>
+                <button id="dlg-btn" onclick="document.getElementById('dlg').showModal()">OpenDlg</button>
+                <dialog id="dlg">DialogBody</dialog>
+            </body></html>"#,
+            100,
+            24,
+        );
+        let pop_btn = state.document.borrow().query_selector("#pop-btn").unwrap().unwrap();
+        let pop_id = state.document.borrow().query_selector("#pop").unwrap().unwrap();
+        let dlg_btn = state.document.borrow().query_selector("#dlg-btn").unwrap().unwrap();
+        let dlg_id = state.document.borrow().query_selector("#dlg").unwrap().unwrap();
+
+        click_text(&mut state, "OpenPop");
+        assert!(forms::is_popover_open(&state.document.borrow(), pop_id));
+        assert!(!press_key(&mut state, KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!forms::is_popover_open(&state.document.borrow(), pop_id));
+        assert_eq!(state.document.borrow().get_focussed_node_id(), Some(pop_btn));
+
+        click_text(&mut state, "OpenDlg");
+        assert!(state.document.borrow().get_node(dlg_id).unwrap().data.has_attr(local_name!("open")));
+        assert!(!press_key(&mut state, KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!state.document.borrow().get_node(dlg_id).unwrap().data.has_attr(local_name!("open")));
+        assert_eq!(state.document.borrow().get_focussed_node_id(), Some(dlg_btn));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn form_validation_cancelable_submit_reset_and_local_http_get_post_submission() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<String>();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut expected_total = None;
+                loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 { break; }
+                    raw.extend_from_slice(&buf[..n]);
+                    if expected_total.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let hdr = String::from_utf8_lossy(&raw[..pos]);
+                        let len = hdr.lines().find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok()).flatten()
+                        }).unwrap_or(0);
+                        expected_total = Some(pos + 4 + len);
+                    }
+                    if let Some(total) = expected_total && raw.len() >= total { break; }
+                }
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                let _ = req_tx.send(text.clone());
+                let first_line = text.lines().next().unwrap_or("");
+                let resp_html = if first_line.starts_with("POST ") {
+                    "<!doctype html><html><title>PostDone</title><body><p>PostReceived</p></body></html>".to_string()
+                } else if first_line.starts_with("GET /find") {
+                    "<!doctype html><html><title>GetDone</title><body><p>GetReceived</p></body></html>".to_string()
+                } else {
+                    format!(
+                        r#"<!doctype html><html><title>FormHost</title><body style="margin:0">
+                            <form id="gf" action="/find" method="get">
+                                <input id="q" type="text" name="q" required>
+                                <input id="opt" type="checkbox" name="opt" value="yes">
+                                <button id="go" type="submit">GoGet</button>
+                                <button id="rst" type="reset">ResetAll</button>
+                            </form>
+                            <form id="pf" action="http://{addr}/save" method="post">
+                                <input id="item" type="text" name="item" value="coffee">
+                                <button id="send" type="submit">SendPost</button>
+                            </form>
+                            <script>
+                                window.__blockSubmit = false;
+                                document.getElementById("gf").addEventListener("submit", (e) => {{
+                                    if (window.__blockSubmit) e.preventDefault();
+                                }});
+                            </script>
+                        </body></html>"#
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_html.len(),
+                    resp_html
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let start_loc = PageLocation::from_url(blitz_traits::net::Url::parse(&format!("http://{addr}/")).unwrap()).unwrap();
+        let placeholder = Rc::new(RefCell::new(empty_reader_document(&start_loc, 140, 23).unwrap()));
+        let mut streaming = StreamingState {
+            loading_stopped: false,
+            page_has_painted: false,
+            status_is_transient: true,
+            ..StreamingState::default()
+        };
+        let status = match streaming.start_http_navigation(start_loc.clone(), NavigationKind::Initial, None) {
+            Ok(()) => loading_status_label(&start_loc),
+            Err(e) => panic!("{e}"),
+        };
+        let mut observed_gen = resource_completion_generation();
+        let mut state = BrowserLoopState {
+            document: placeholder,
+            history: Some(BrowserHistory::new(start_loc.clone())),
+            runtime: None,
+            runtime_document_id: None,
+            chrome: Some(BrowserChrome::new(start_loc.url.as_str())),
+            status,
+            streaming,
+            cols: 140,
+            rows: 24,
+            last_drawn_size: None,
+            dirty: true,
+            rendered_generation: None,
+            last_screen: None,
+            page_scroll_y: Some(0.0),
+            scrollbar_drag: None,
+            selection: TextSelection::default(),
+            pending_clipboard_copy: None,
+            pending_selection_refresh: false,
+            pending_viewport_relayout: false,
+            scroll_range_cache: ScrollRangeCache::default(),
+            render_cache: renderer::RenderCache::default(),
+            forms: forms::FormInteractionState::default(),
+            last_resource_resolve: Instant::now(),
+        };
+        let pump_until = |state: &mut BrowserLoopState, obs: &mut u64, title: &str| {
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(3) {
+                sync_page_runtime(state);
+                pump_navigation_and_resources(state, obs);
+                let (gen_id, ready) = reconcile_layout_scroll_and_chrome(state);
+                if let Some(screen) = render_frame_if_needed(state, gen_id, ready) {
+                    state.last_screen = Some(screen);
+                }
+                if !is_navigation_loading(state)
+                    && state.streaming.page_has_painted
+                    && state.last_screen.as_ref().is_some_and(|s| s.row_text(23).contains(title))
+                {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("timed out waiting for title {title:?}, status={:?}", state.status);
+        };
+
+        pump_until(&mut state, &mut observed_gen, "FormHost");
+        let _initial_req = req_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // 1. Validation failure blocks submit when required field is empty
+        click_text(&mut state, "GoGet");
+        assert!(!is_navigation_loading(&state));
+        assert!(state.status.contains("fill out"), "expected validation msg, got {:?}", state.status);
+
+        // 2. Fill text, toggle checkbox, cancel submit via JS listener -> stays on FormHost; Reset restores empty/unchecked
+        let q_id = state.document.borrow().query_selector("#q").unwrap().unwrap();
+        let opt_id = state.document.borrow().query_selector("#opt").unwrap().unwrap();
+        forms::set_text_control_value(&mut state.document.borrow_mut(), q_id, "manila");
+        forms::toggle_checkbox(&mut state.document.borrow_mut(), opt_id);
+        state.runtime.as_mut().unwrap().execute_script_isolated("block", "window.__blockSubmit = true;".into()).unwrap();
+        click_text(&mut state, "GoGet");
+        assert!(!is_navigation_loading(&state));
+
+        click_text(&mut state, "ResetAll");
+        assert_eq!(forms::text_control_value(&state.document.borrow(), q_id), "");
+        assert!(!forms::checkbox_checked(&state.document.borrow(), opt_id));
+
+        // 3. Unblock JS, fill & toggle, press Enter in input -> real GET submission
+        state.runtime.as_mut().unwrap().execute_script_isolated("unblock", "window.__blockSubmit = false;".into()).unwrap();
+        forms::set_text_control_value(&mut state.document.borrow_mut(), q_id, "cebu");
+        forms::toggle_checkbox(&mut state.document.borrow_mut(), opt_id);
+        state.document.borrow_mut().set_focus_to(q_id);
+        state.forms.set_focused_text(Some(q_id));
+        assert!(!press_key(&mut state, KeyCode::Enter, KeyModifiers::NONE));
+        pump_until(&mut state, &mut observed_gen, "GetDone");
+        let get_req = req_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(get_req.starts_with("GET /find?q=cebu&opt=yes "), "get_req={get_req}");
+
+        // 4. Go Back to FormHost, submit POST form -> real POST body received
+        navigate_state_history(&mut state, true, 23);
+        pump_until(&mut state, &mut observed_gen, "FormHost");
+        let _back_req = req_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        click_text(&mut state, "SendPost");
+        pump_until(&mut state, &mut observed_gen, "PostDone");
+        let post_req = req_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(post_req.starts_with("POST /save HTTP/1.1"), "post_req={post_req}");
+        assert!(post_req.ends_with("item=coffee"), "post_req={post_req}");
+
+        let _ = server.join();
     }
 }

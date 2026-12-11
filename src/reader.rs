@@ -749,23 +749,55 @@ pub enum NavigationPoll {
     Error(String),
 }
 
+#[derive(Clone, Debug)]
+pub struct HttpRequestBody {
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+}
+
 impl PendingHttpNavigation {
     pub fn start(location: PageLocation) -> anyhow::Result<Self> {
+        Self::start_request(location, None)
+    }
+
+    pub fn start_post(
+        location: PageLocation,
+        content_type: String,
+        body: Vec<u8>,
+    ) -> anyhow::Result<Self> {
+        Self::start_request(
+            location,
+            Some(HttpRequestBody {
+                content_type,
+                bytes: body,
+            }),
+        )
+    }
+
+    fn start_request(
+        location: PageLocation,
+        body: Option<HttpRequestBody>,
+    ) -> anyhow::Result<Self> {
         let runtime = shared_http_runtime().map_err(anyhow::Error::new)?;
         let (sender, receiver) = mpsc::unbounded_channel();
         let (cancellation, mut cancellation_rx) = watch::channel(false);
         let base_location = location.clone();
 
         runtime.spawn(async move {
-            let mut response =
-                match open_http_response_cancellable(&location.url, &mut cancellation_rx).await {
-                    Ok(response) => response,
-                    Err(HttpRequestError::Cancelled) => return,
-                    Err(error) => {
-                        let _ = sender.send(DocumentStreamMessage::Error(error));
-                        return;
-                    }
-                };
+            let mut response = match open_http_request_cancellable(
+                &location.url,
+                body.as_ref(),
+                &mut cancellation_rx,
+            )
+            .await
+            {
+                Ok(response) => response,
+                Err(HttpRequestError::Cancelled) => return,
+                Err(error) => {
+                    let _ = sender.send(DocumentStreamMessage::Error(error));
+                    return;
+                }
+            };
 
             if !(200..300).contains(&response.head.status) {
                 let _ = sender.send(DocumentStreamMessage::Error(
@@ -1307,21 +1339,37 @@ async fn wait_retry_delay(delay: Duration, cancellation: &mut watch::Receiver<bo
     !*cancellation.borrow()
 }
 
-async fn open_http_response_cancellable(
+async fn open_http_request_cancellable(
     url: &Url,
+    body: Option<&HttpRequestBody>,
     cancellation: &mut watch::Receiver<bool>,
 ) -> Result<HttpResponseStream, HttpRequestError> {
     ensure_http_scheme(url)?;
     if *cancellation.borrow() {
         return Err(HttpRequestError::Cancelled);
     }
-    let request = shared_http_client()?.get(url.clone()).send();
+    let client = shared_http_client()?;
+    let request = match body {
+        Some(payload) => client
+            .post(url.clone())
+            .header(CONTENT_TYPE, payload.content_type.as_str())
+            .body(payload.bytes.clone())
+            .send(),
+        None => client.get(url.clone()).send(),
+    };
     let response = tokio::select! {
         biased;
         _ = cancellation.changed() => return Err(HttpRequestError::Cancelled),
         response = request => response.map_err(classify_reqwest_error)?,
     };
     Ok(response_stream(response))
+}
+
+async fn open_http_response_cancellable(
+    url: &Url,
+    cancellation: &mut watch::Receiver<bool>,
+) -> Result<HttpResponseStream, HttpRequestError> {
+    open_http_request_cancellable(url, None, cancellation).await
 }
 
 async fn next_chunk_cancellable(
@@ -3173,5 +3221,113 @@ mod tests {
             frame.contains("Before inline") && frame.contains("After inline"),
             "expected surrounding inline text:\n{frame}"
         );
+    }
+
+    #[test]
+    fn http_post_submits_content_type_and_body_to_server() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut expected_total = None;
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if expected_total.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let headers = String::from_utf8_lossy(&raw[..pos]);
+                    let len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    expected_total = Some(pos + 4 + len);
+                }
+                if let Some(total) = expected_total
+                    && raw.len() >= total
+                {
+                    break;
+                }
+            }
+            let req = String::from_utf8_lossy(&raw).into_owned();
+            let _ = tx.send(req);
+            let resp_body = "<!doctype html><html><head><title>Posted</title></head><body><p id=\"res\">OK</p></body></html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let location = PageLocation::from_url(
+            Url::parse(&format!("http://{addr}/submit")).unwrap(),
+        )
+        .unwrap();
+        let mut inflight = Some(
+            PendingHttpNavigation::start_post(
+                location,
+                "application/x-www-form-urlencoded; charset=utf-8".into(),
+                b"q=hello+world&n=2".to_vec(),
+            )
+            .unwrap(),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut ready = None;
+        while std::time::Instant::now() < deadline {
+            match inflight.take().unwrap().poll(80, 24) {
+                Ok(NavigationPoll::Ready {
+                    document,
+                    mut stream,
+                    ..
+                }) => {
+                    while !stream.is_finished() && std::time::Instant::now() < deadline {
+                        let res = stream.poll_batch();
+                        if let Some(err) = res.error {
+                            panic!("unexpected stream error: {err}");
+                        }
+                        if stream.is_finished() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    document.borrow_mut().resolve(0.0);
+                    ready = Some(document);
+                    break;
+                }
+                Ok(NavigationPoll::Error(err)) => panic!("unexpected POST error: {err}"),
+                Err(still) => {
+                    inflight = Some(still);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        let doc = ready.expect("POST navigation should finish");
+        let received = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(received.starts_with("POST /submit HTTP/1.1"), "req={received}");
+        let lower = received.to_ascii_lowercase();
+        assert!(
+            lower.contains("content-type: application/x-www-form-urlencoded; charset=utf-8"),
+            "req={received}"
+        );
+        assert!(received.ends_with("q=hello+world&n=2"), "req={received}");
+        let borrowed = doc.borrow();
+        let res_id = borrowed.query_selector("#res").unwrap().unwrap();
+        assert_eq!(borrowed.get_node(res_id).unwrap().text_content(), "OK");
+        let _ = server.join();
     }
 }

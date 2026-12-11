@@ -1,0 +1,55 @@
+main { max-width: 720px; }
+
+nav a { margin-right: 5px; }
+
+.float-figure {
+  float: left;
+  width: 128px;
+  margin: 0 12px 6px 0;
+  padding: 4px;
+  border: 1px solid #94a3b8;
+  background: #fff;
+}
+
+.float-figure img {
+  display: block;
+  width: 96px;
+  height: 108px;
+  object-fit: contain;
+}
+
+figcaption { color: #475569; font-size: 12px; }
+
+.vector-figure { margin: 4px 0; }
+.vector-figure img { width: 120px; height: 64px; }
+
+.clear-floats { clear: both; height: 0; margin: 0; }
+
+.table-demo { clear: both; }
+
+.showcase-table {
+  border-collapse: separate;
+  border-spacing: 0;
+  width: 256px;
+  border: 1px solid #64748b;
+  font: 16px/20px monospace;
+  margin: 4px 0;
+}
+
+.showcase-table th,
+.showcase-table td { padding: 3px 6px; text-align: left; }
+
+.updated { color: #075985; background: #e0f2fe; }
+
+.popover-surface {
+  border: 1px solid #64748b;
+  padding: 4px 8px;
+  background: #fff;
+}
+
+.optional-http { margin-top: 4px; }
+
+@media (max-width: 600px) {
+  .float-figure { float: none; margin-bottom: 6px; }
+  .showcase-table { max-width: 100%; }
+}

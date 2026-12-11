@@ -413,6 +413,39 @@ impl PageRuntime {
         let result = deno_core::v8::Local::<deno_core::v8::Value>::new(scope, &result);
         Ok(result.is_true())
     }
+    pub fn dispatch_input_and_change_isolated(
+        &mut self,
+        node_id: NodeId,
+        emit_input: bool,
+        emit_change: bool,
+    ) -> bool {
+        let _tokio_guard = enter_v8_tokio_context().ok().flatten();
+        let mut any_error = false;
+        if emit_input {
+            if let Err(err) = self.dispatch_event(node_id, "input", true, false) {
+                self.record_error("input", err.to_string());
+                any_error = true;
+            }
+        }
+        if emit_change {
+            if let Err(err) = self.dispatch_event(node_id, "change", true, false) {
+                self.record_error("change", err.to_string());
+                any_error = true;
+            }
+        }
+        !any_error
+    }
+
+    pub fn dispatch_reset_isolated(&mut self, form_id: NodeId) -> bool {
+        let _tokio_guard = enter_v8_tokio_context().ok().flatten();
+        match self.dispatch_event(form_id, "reset", true, true) {
+            Ok(canceled) => canceled,
+            Err(err) => {
+                self.record_error("reset", err.to_string());
+                false
+            }
+        }
+    }
 }
 
 fn js_string_literal(value: &str) -> String {

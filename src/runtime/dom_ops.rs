@@ -499,6 +499,8 @@ fn op_dom_get_value(state: &mut OpState, #[smi] raw_id: i32) -> String {
         return text_input.editor.raw_text().to_owned();
     }
     match element.name.local.as_ref() {
+        "select" => crate::forms::select_value(&document, id),
+        "textarea" => crate::forms::text_control_value(&document, id),
         "input" => element
             .attr(blitz_dom::local_name!(value))
             .map(str::to_owned)
@@ -535,11 +537,16 @@ fn op_dom_set_value(state: &mut OpState, #[smi] raw_id: i32, #[string] value: St
         let tag = element.name.local.to_string();
         let has_text_editor = element.text_input_data().is_some();
         match tag.as_str() {
+            "select" => {
+                crate::forms::set_select_value(&mut document, id, &value);
+                0
+            }
             "input" | "textarea" if has_text_editor => {
-                document.with_text_input(id, |mut editor| {
-                    editor.select_all();
-                    editor.insert_or_replace_selection(&value);
-                });
+                crate::forms::set_text_control_value(&mut document, id, &value);
+                0
+            }
+            "textarea" => {
+                crate::forms::set_text_control_value(&mut document, id, &value);
                 0
             }
             "input" | "button" => {
@@ -684,6 +691,216 @@ fn op_dom_validate_request_submit(
     0
 }
 
+#[op2(fast)]
+#[smi]
+fn op_dom_get_checked(state: &mut OpState, #[smi] raw_id: i32) -> i32 {
+    let Some(id) = live_node_for(state, raw_id) else {
+        return 0;
+    };
+    let document = state.borrow::<SharedDocument>().borrow();
+    i32::from(crate::forms::checkbox_checked(&document, id))
+}
+
+#[op2(fast)]
+#[smi]
+fn op_dom_set_checked(state: &mut OpState, #[smi] raw_id: i32, #[smi] checked: i32) -> i32 {
+    let Some(id) = live_node_for(state, raw_id) else {
+        return 1;
+    };
+    let shared = Rc::clone(state.borrow::<SharedDocument>());
+    {
+        let mut document = shared.borrow_mut();
+        match crate::forms::classify_control(&document, id) {
+            Some(crate::forms::ControlKind::Radio) if checked != 0 => {
+                crate::forms::select_radio(&mut document, id);
+            }
+            Some(crate::forms::ControlKind::Checkbox | crate::forms::ControlKind::Radio) => {
+                let is_checked = checked != 0;
+                if document
+                    .get_node(id)
+                    .and_then(|n| n.element_data())
+                    .and_then(|e| e.checkbox_input_checked())
+                    .is_some()
+                {
+                    document.set_checkbox_checked(id, is_checked);
+                } else if is_checked {
+                    document.mutate().set_attribute(
+                        id,
+                        QualName::new(None, ns!(), blitz_dom::local_name!(checked)),
+                        "",
+                    );
+                } else {
+                    document.mutate().clear_attribute(
+                        id,
+                        QualName::new(None, ns!(), blitz_dom::local_name!(checked)),
+                    );
+                }
+            }
+            _ => return 2,
+        }
+    }
+    mark_dom_dirty(state);
+    0
+}
+
+#[op2(fast)]
+#[smi]
+fn op_dom_get_selected_index(state: &mut OpState, #[smi] raw_id: i32) -> i32 {
+    let Some(id) = live_node_for(state, raw_id) else {
+        return -1;
+    };
+    let document = state.borrow::<SharedDocument>().borrow();
+    crate::forms::select_selected_index(&document, id)
+        .map(|idx| idx as i32)
+        .unwrap_or(-1)
+}
+
+#[op2(fast)]
+#[smi]
+fn op_dom_set_selected_index(state: &mut OpState, #[smi] raw_id: i32, #[smi] index: i32) -> i32 {
+    let Some(id) = live_node_for(state, raw_id) else {
+        return 1;
+    };
+    if index < 0 {
+        return 0;
+    }
+    let shared = Rc::clone(state.borrow::<SharedDocument>());
+    let changed = {
+        let mut document = shared.borrow_mut();
+        crate::forms::set_select_index(&mut document, id, index as usize)
+    };
+    if changed {
+        mark_dom_dirty(state);
+    }
+    0
+}
+
+#[op2(fast)]
+#[smi]
+fn op_dom_get_readonly(state: &mut OpState, #[smi] raw_id: i32) -> i32 {
+    let Some(id) = live_node_for(state, raw_id) else {
+        return 0;
+    };
+    let document = state.borrow::<SharedDocument>().borrow();
+    i32::from(
+        document
+            .get_node(id)
+            .and_then(|n| n.element_data())
+            .is_some_and(|e| e.has_attr(blitz_dom::local_name!("readonly"))),
+    )
+}
+
+#[op2(fast)]
+#[smi]
+fn op_dom_set_readonly(state: &mut OpState, #[smi] raw_id: i32, #[smi] readonly: i32) -> i32 {
+    let Some(id) = live_node_for(state, raw_id) else {
+        return 1;
+    };
+    let shared = Rc::clone(state.borrow::<SharedDocument>());
+    {
+        let mut document = shared.borrow_mut();
+        let attr = QualName::new(None, ns!(), blitz_dom::local_name!("readonly"));
+        if readonly != 0 {
+            document.mutate().set_attribute(id, attr, "");
+        } else {
+            document.mutate().clear_attribute(id, attr);
+        }
+    }
+    mark_dom_dirty(state);
+    0
+}
+
+#[op2(fast)]
+#[smi]
+fn op_dom_blur(state: &mut OpState, #[smi] raw_id: i32) -> i32 {
+    let Some(id) = live_node_for(state, raw_id) else {
+        return 1;
+    };
+    let shared = Rc::clone(state.borrow::<SharedDocument>());
+    {
+        let mut document = shared.borrow_mut();
+        if document.get_focussed_node_id() == Some(id) {
+            document.clear_focus();
+        }
+    }
+    mark_dom_dirty(state);
+    0
+}
+
+#[op2(fast)]
+#[smi]
+fn op_dom_form_reset(state: &mut OpState, #[smi] raw_id: i32) -> i32 {
+    let Some(id) = live_node_for(state, raw_id) else {
+        return 1;
+    };
+    let shared = Rc::clone(state.borrow::<SharedDocument>());
+    let did_reset = {
+        let mut document = shared.borrow_mut();
+        crate::forms::reset_form(&mut document, id)
+    };
+    if did_reset {
+        mark_dom_dirty(state);
+        0
+    } else {
+        2
+    }
+}
+
+#[op2(fast)]
+#[smi]
+fn op_dom_dialog_show(state: &mut OpState, #[smi] raw_id: i32) -> i32 {
+    let Some(id) = live_node_for(state, raw_id) else {
+        return 1;
+    };
+    let shared = Rc::clone(state.borrow::<SharedDocument>());
+    {
+        let mut document = shared.borrow_mut();
+        crate::forms::show_dialog(&mut document, id);
+    }
+    mark_dom_dirty(state);
+    0
+}
+
+#[op2(fast)]
+#[smi]
+fn op_dom_dialog_close(state: &mut OpState, #[smi] raw_id: i32) -> i32 {
+    let Some(id) = live_node_for(state, raw_id) else {
+        return 1;
+    };
+    let shared = Rc::clone(state.borrow::<SharedDocument>());
+    {
+        let mut document = shared.borrow_mut();
+        crate::forms::close_dialog(&mut document, id);
+    }
+    mark_dom_dirty(state);
+    0
+}
+
+#[op2(fast)]
+#[smi]
+fn op_dom_popover_action(state: &mut OpState, #[smi] raw_id: i32, #[smi] action: i32) -> i32 {
+    let Some(id) = live_node_for(state, raw_id) else {
+        return 0;
+    };
+    let shared = Rc::clone(state.borrow::<SharedDocument>());
+    let open = {
+        let mut document = shared.borrow_mut();
+        match action {
+            0 => {
+                crate::forms::set_popover_open(&mut document, id, true);
+                true
+            }
+            1 => {
+                crate::forms::set_popover_open(&mut document, id, false);
+                false
+            }
+            _ => crate::forms::toggle_popover(&mut document, id),
+        }
+    };
+    mark_dom_dirty(state);
+    i32::from(open)
+}
+
 pub(crate) const DOM_OPS: &[OpDecl] = &[
     op_console_log(),
     op_dom_root_element(),
@@ -712,4 +929,15 @@ pub(crate) const DOM_OPS: &[OpDecl] = &[
     op_dom_focus(),
     op_dom_active_element(),
     op_dom_validate_request_submit(),
+    op_dom_get_checked(),
+    op_dom_set_checked(),
+    op_dom_get_selected_index(),
+    op_dom_set_selected_index(),
+    op_dom_get_readonly(),
+    op_dom_set_readonly(),
+    op_dom_blur(),
+    op_dom_form_reset(),
+    op_dom_dialog_show(),
+    op_dom_dialog_close(),
+    op_dom_popover_action(),
 ];

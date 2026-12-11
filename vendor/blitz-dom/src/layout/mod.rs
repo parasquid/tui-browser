@@ -13,7 +13,10 @@ use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use style::Atom;
+use style::properties::ComputedValues;
 use style::values::computed::CSSPixelLength;
+use stylo_taffy::TaffyStyloStyle;
+use crate::node::ComputedStyleRef;
 use style::values::computed::length_percentage::CalcLengthPercentage;
 use stylo_taffy::CopyStyleGetters;
 use taffy::{
@@ -39,6 +42,102 @@ pub(crate) mod writing_mode;
 use self::terminal::{TerminalLayoutPolicy, TerminalLayoutStyle};
 
 #[inline]
+fn lp_length(val: taffy::LengthPercentage) -> f32 {
+    let raw = val.into_raw();
+    if raw.tag() == taffy::CompactLength::LENGTH_TAG {
+        raw.value()
+    } else {
+        0.0
+    }
+}
+
+/// Ensure bordered form controls preserve enough block height for quantized borders plus at
+/// least one content row (or `rows` lines for `<textarea>`) even when author CSS specifies a
+/// compact `border-box` height designed for sub-pixel GUI borders.
+fn apply_terminal_form_control_min_block(node: &Node, style: &mut TerminalLayoutStyle<'_>) {
+    let Some(policy) = style.policy.filter(|p| p.is_active()) else {
+        return;
+    };
+    let Some(el) = node.element_data() else {
+        return;
+    };
+    let tag = &el.name.local;
+    let content_rows = if *tag == local_name!("textarea") {
+        el.attr(local_name!("rows"))
+            .and_then(|val| val.trim().parse::<u32>().ok())
+            .filter(|&rows| rows > 0)
+            .unwrap_or(2) as f32
+    } else if *tag == local_name!("input") {
+        let is_non_text_input = el
+            .attr(local_name!("type"))
+            .map(str::trim)
+            .is_some_and(|t| {
+                t.eq_ignore_ascii_case("hidden")
+                    || t.eq_ignore_ascii_case("checkbox")
+                    || t.eq_ignore_ascii_case("radio")
+                    || t.eq_ignore_ascii_case("file")
+            });
+        if is_non_text_input {
+            return;
+        }
+        1.0
+    } else if *tag == local_name!("select") || *tag == local_name!("button") {
+        1.0
+    } else {
+        return;
+    };
+
+    let border = style.border();
+    let border_top = lp_length(border.top);
+    let border_bottom = lp_length(border.bottom);
+    if border_top <= 0.0 && border_bottom <= 0.0 {
+        return;
+    }
+
+    let raw_height = style.size().height.into_raw();
+    if raw_height.tag() == taffy::CompactLength::LENGTH_TAG && raw_height.value() <= 0.0 {
+        return;
+    }
+    let raw_max_height = style.max_size().height.into_raw();
+    if raw_max_height.tag() == taffy::CompactLength::LENGTH_TAG && raw_max_height.value() <= 0.0 {
+        return;
+    }
+
+    let (_, block_cell) = policy.axis_cell_sizes(style.inline_is_vertical);
+    let content_min = content_rows * block_cell;
+    let floor = match style.box_sizing() {
+        taffy::BoxSizing::BorderBox => {
+            let padding = style.padding();
+            border_top
+                + border_bottom
+                + lp_length(padding.top)
+                + lp_length(padding.bottom)
+                + content_min
+        }
+        taffy::BoxSizing::ContentBox => content_min,
+    };
+    style.set_min_block_size_override(floor);
+}
+
+#[inline]
+fn build_terminal_layout_style<'a>(
+    node: &'a Node,
+    inner: TaffyStyloStyle<ComputedStyleRef<'a>>,
+    styles: &ComputedValues,
+    policy: Option<TerminalLayoutPolicy>,
+    collapsed_table_cell: bool,
+) -> TerminalLayoutStyle<'a> {
+    let mut style = TerminalLayoutStyle::new_with_collapsed_cell(
+        inner,
+        styles,
+        policy,
+        collapsed_table_cell,
+    );
+    apply_terminal_form_control_min_block(node, &mut style);
+    style
+}
+
+#[inline]
 fn wrap_node_style<'a>(
     node: &'a Node,
     policy: Option<TerminalLayoutPolicy>,
@@ -47,7 +146,7 @@ fn wrap_node_style<'a>(
         .try_stylo_element_data()
         .and_then(|stylo| stylo.computed_styles())
         .expect("wrap_node_style() called on a node without computed styles");
-    TerminalLayoutStyle::new(node.layout_style(), &styles, policy)
+    build_terminal_layout_style(node, node.layout_style(), &styles, policy, false)
 }
 
 use self::replaced::{
@@ -276,11 +375,17 @@ impl LayoutPassState<'_> {
         {
             let mut inner = node.layout_style_in(self.layout_wm);
             inner.align_axis_is_inline = self.current_align_axis_is_inline;
-            TerminalLayoutStyle::new(inner, &styles, self.doc.terminal_layout_policy)
+            build_terminal_layout_style(node, inner, &styles, self.doc.terminal_layout_policy, false)
         }
         #[cfg(not(feature = "writing-mode"))]
         {
-            TerminalLayoutStyle::new(node.layout_style(), &styles, self.doc.terminal_layout_policy)
+            build_terminal_layout_style(
+                node,
+                node.layout_style(),
+                &styles,
+                self.doc.terminal_layout_policy,
+                false,
+            )
         }
     }
 
@@ -316,7 +421,8 @@ impl LayoutPassState<'_> {
             .try_stylo_element_data()
             .and_then(|stylo| stylo.computed_styles())
             .expect("node_layout_style() called on a node without computed styles");
-        TerminalLayoutStyle::new_with_collapsed_cell(
+        build_terminal_layout_style(
+            node,
             node.layout_style(),
             &styles,
             self.doc.terminal_layout_policy,
@@ -337,7 +443,8 @@ impl LayoutPassState<'_> {
             .try_stylo_element_data()
             .and_then(|stylo| stylo.computed_styles())
             .expect("node_layout_style_in() called on a node without computed styles");
-        TerminalLayoutStyle::new_with_collapsed_cell(
+        build_terminal_layout_style(
+            node,
             node.layout_style_in(layout_wm),
             &styles,
             self.doc.terminal_layout_policy,
@@ -702,6 +809,47 @@ impl LayoutPassState<'_> {
         output
     }
 
+    fn measure_select_terminal_cols(&self, select_id: blitz_traits::node_id::NodeId) -> usize {
+        let mut stack = self.nodes[select_id]
+            .children
+            .iter()
+            .copied()
+            .rev()
+            .collect::<Vec<_>>();
+        let mut max_label_chars = 4usize;
+
+        while let Some(id) = stack.pop() {
+            let node = &self.nodes[id];
+            if let Some(el) = node.element_data() {
+                if el.name.local == local_name!("option") {
+                    let label_len = if let Some(attr_label) = el.attr(local_name!("label")) {
+                        attr_label.trim().chars().count()
+                    } else {
+                        let mut text_stack = node.children.iter().copied().rev().collect::<Vec<_>>();
+                        let mut raw = String::new();
+                        while let Some(tid) = text_stack.pop() {
+                            let tn = &self.nodes[tid];
+                            if let NodeData::Text(data) = &tn.data {
+                                raw.push_str(&data.content);
+                            }
+                            for &child in tn.children.iter().rev() {
+                                text_stack.push(child);
+                            }
+                        }
+                        raw.split_whitespace().collect::<Vec<_>>().join(" ").chars().count()
+                    };
+                    max_label_chars = max_label_chars.max(label_len);
+                    continue;
+                }
+            }
+            for &child in node.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+
+        max_label_chars + 3
+    }
+
     fn dispatch_child_layout(
         &mut self,
         node_id: NodeId,
@@ -710,6 +858,15 @@ impl LayoutPassState<'_> {
     ) -> taffy::tree::LayoutOutput {
         let orthogonal_percent_basis = self.orthogonal_percent_basis_of(dom_node_id(node_id));
         let terminal_policy = self.doc.terminal_layout_policy;
+        let select_cols = if terminal_policy.is_some_and(|p| p.is_active())
+            && self.nodes[dom_node_id(node_id)]
+                .element_data()
+                .is_some_and(|el| el.name.local == local_name!("select"))
+        {
+            Some(self.measure_select_terminal_cols(dom_node_id(node_id)))
+        } else {
+            None
+        };
         let node = &mut self.nodes[dom_node_id(node_id)];
 
         let font_styles = node.primary_styles().map(|style| {
@@ -768,6 +925,27 @@ impl LayoutPassState<'_> {
                 // })
             }
             NodeData::Element(element_data) | NodeData::AnonymousBlock(element_data) => {
+                if *element_data.name.local == *"select"
+                    && let Some(cols) = select_cols
+                    && let Some(policy) = terminal_policy.filter(|p| p.is_active())
+                {
+                    let preferred_width = cols as f32 * policy.cell_width_px;
+                    return compute_leaf_layout(
+                        inputs,
+                        &wrap_node_style(node, terminal_policy),
+                        resolve_calc_value,
+                        |_known_size, available_space| taffy::Size {
+                            width: match available_space.width {
+                                AvailableSpace::Definite(limit) => limit.min(preferred_width),
+                                AvailableSpace::MinContent | AvailableSpace::MaxContent => {
+                                    preferred_width
+                                }
+                            },
+                            height: policy.cell_height_px,
+                        },
+                    );
+                }
+
                 // TODO: deduplicate with single-line text input
                 if *element_data.name.local == *"textarea" {
                     let rows = element_data
@@ -778,16 +956,25 @@ impl LayoutPassState<'_> {
                     let cols = element_data
                         .attr(local_name!("cols"))
                         .and_then(|val| val.parse::<f32>().ok());
+                    let active_policy = terminal_policy.filter(|p| p.is_active());
+                    let col_px = active_policy
+                        .map(|p| p.cell_width_px)
+                        .unwrap_or_else(|| font_size.unwrap_or(16.0) * 0.6);
+                    let default_w = active_policy
+                        .map(|_| 20.0 * col_px)
+                        .unwrap_or(300.0);
+                    let row_px = active_policy
+                        .map(|p| p.cell_height_px)
+                        .or(resolved_line_height)
+                        .unwrap_or(16.0);
 
                     let output = compute_leaf_layout(
                         inputs,
                         &wrap_node_style(node, terminal_policy),
                         resolve_calc_value,
                         |_known_size, _available_space| taffy::Size {
-                            width: cols
-                                .map(|cols| cols * font_size.unwrap_or(16.0) * 0.6)
-                                .unwrap_or(300.0),
-                            height: resolved_line_height.unwrap_or(16.0) * rows,
+                            width: cols.map(|cols| cols * col_px).unwrap_or(default_w),
+                            height: row_px * rows,
                         },
                     );
                     if inputs.run_mode == RunMode::PerformLayout {
@@ -820,12 +1007,15 @@ impl LayoutPassState<'_> {
                 }
 
                 if *element_data.name.local == *"input" {
-                    match element_data.attr(local_name!("type")) {
+                    let input_type = element_data
+                        .attr(local_name!("type"))
+                        .map(|v| v.trim().to_ascii_lowercase());
+                    match input_type.as_deref() {
                         // if the input type is hidden, hide it
                         Some("hidden") => {
                             return taffy::LayoutOutput::HIDDEN;
                         }
-                        Some("checkbox") => {
+                        Some("checkbox") | Some("radio") => {
                             let checkbox_style = wrap_node_style(node, terminal_policy);
                             let checkbox_size = checkbox_style.size();
                             return compute_leaf_layout(
@@ -842,30 +1032,65 @@ impl LayoutPassState<'_> {
                                         inputs.parent_size.height,
                                         resolve_calc_value,
                                     );
-                                    let min_size = width.min(height);
-                                    taffy::Size {
-                                        width: min_size,
-                                        height: min_size,
+                                    if let Some(policy) = terminal_policy.filter(|p| p.is_active()) {
+                                        let w = if size.width.is_auto() {
+                                            3.0 * policy.cell_width_px
+                                        } else {
+                                            width
+                                        };
+                                        let h = if size.height.is_auto() {
+                                            policy.cell_height_px
+                                        } else {
+                                            height
+                                        };
+                                        taffy::Size {
+                                            width: w,
+                                            height: h,
+                                        }
+                                    } else {
+                                        let min_size = width.min(height);
+                                        taffy::Size {
+                                            width: min_size,
+                                            height: min_size,
+                                        }
                                     }
                                 },
                             );
                         }
-                        None | Some("text" | "password" | "email" | "tel" | "url" | "search") => {
+                        Some("submit" | "reset" | "button" | "image" | "file") => {}
+                        _ => {
+                            let active_policy = terminal_policy.filter(|p| p.is_active());
+                            let preferred_w = element_data
+                                .attr(local_name!("size"))
+                                .and_then(|val| val.trim().parse::<f32>().ok())
+                                .map(|cols| {
+                                    let col_px = active_policy
+                                        .map(|p| p.cell_width_px)
+                                        .unwrap_or(8.0);
+                                    cols * col_px
+                                })
+                                .unwrap_or_else(|| {
+                                    active_policy
+                                        .map(|p| 20.0 * p.cell_width_px)
+                                        .unwrap_or(300.0)
+                                });
                             return compute_leaf_layout(
                                 inputs,
                                 &wrap_node_style(node, terminal_policy),
                                 resolve_calc_value,
                                 |_known_size, _available_space| taffy::Size {
                                     width: match inputs.available_space.width {
-                                        AvailableSpace::Definite(limit) => limit.min(300.0),
+                                        AvailableSpace::Definite(limit) => limit.min(preferred_w),
                                         AvailableSpace::MinContent => 0.0,
-                                        AvailableSpace::MaxContent => 300.0,
+                                        AvailableSpace::MaxContent => preferred_w,
                                     },
-                                    height: resolved_line_height.unwrap_or(16.0),
+                                    height: active_policy
+                                        .map(|p| p.cell_height_px)
+                                        .or(resolved_line_height)
+                                        .unwrap_or(16.0),
                                 },
                             );
                         }
-                        _ => {}
                     }
                 }
 

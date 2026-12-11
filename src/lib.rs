@@ -9,6 +9,7 @@ use unicode_width::UnicodeWidthStr;
 
 pub mod chrome;
 pub mod diagnostics;
+pub mod forms;
 pub mod reader;
 pub mod renderer;
 pub mod runtime;
