@@ -1173,6 +1173,7 @@ fn is_element_focusable_target(doc: &BaseDocument, node_id: NodeId) -> bool {
     match el.name.local.as_ref() {
         "a" => el.has_attr(local_name!("href")),
         "button" | "select" | "textarea" | "summary" => true,
+        "video" => el.has_attr(local_name!("controls")),
         "input" => normalize_input_type(el.attr(local_name!("type"))).as_deref() != Some("hidden"),
         _ => false,
     }

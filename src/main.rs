@@ -10,11 +10,13 @@ use blitz_tui_browser::{
         AddressBarAction, BrowserChrome, CHROME_BAR_ROWS, ChromeLayout, ChromeTarget,
         resolve_address_input,
     },
-    diagnostics, forms,
-    layout_position, load_document,
+    diagnostics, forms, layout_position, load_document,
+    media::{PlaybackTimeline, SeekPoint, VideoFrame, WebmVp9Decoder, initialization_prefix_end},
     reader::{
-        ActiveHtmlStream, BrowserHistory, LinkTarget, NavigationPoll, PageLocation,
-        PendingHttpNavigation, document_has_resolved_layout, empty_reader_document, load_location,
+        ActiveHtmlStream, BrowserHistory, HttpResponseStream, LinkTarget, NavigationPoll,
+        PageLocation, PendingHttpNavigation, document_has_resolved_layout,
+        empty_reader_document, load_location, open_http_media_response,
+        HTTP_MEDIA_ACTIVE_READ_TIMEOUT,
         load_location_with_final_url, resource_completion_generation,
     },
     renderer,
@@ -33,12 +35,19 @@ use crossterm::terminal::{
     enable_raw_mode,
 };
 use crossterm::{event::DisableMouseCapture, event::EnableMouseCapture};
-use std::io::{self, Write};
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::{
     cell::RefCell,
     env,
     path::Path,
     rc::Rc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender, TryRecvError},
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -90,6 +99,835 @@ struct PendingFragmentScroll {
     applied: bool,
 }
 
+enum VideoWorkerMessage {
+    Frame(VideoFrame),
+    Failed(String),
+    End,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum VideoSource {
+    LocalFile(std::path::PathBuf),
+    Http(Url),
+}
+
+#[derive(Default)]
+struct VideoSeekIndex {
+    metadata_ready: bool,
+    range_supported: bool,
+    total_bytes: Option<u64>,
+    cues: Vec<SeekPoint>,
+    initialization_prefix: Option<Vec<u8>>,
+}
+
+#[derive(Clone)]
+struct VideoSeekPlan {
+    target_ms: i64,
+    point: SeekPoint,
+    total_bytes: u64,
+    initialization_prefix: Vec<u8>,
+}
+
+struct LocalVideoPlayback {
+    page_id: usize,
+    node_id: NodeId,
+    src: String,
+    source: Option<VideoSource>,
+    receiver: Option<Receiver<VideoWorkerMessage>>,
+    cancelled: Arc<AtomicBool>,
+    worker_error: Arc<Mutex<Option<String>>>,
+    seek_index: Arc<Mutex<VideoSeekIndex>>,
+    current_frame: Option<VideoFrame>,
+    next_frame: Option<VideoFrame>,
+    timeline: PlaybackTimeline,
+    playing: bool,
+    ended: bool,
+    end_received: bool,
+    error: Option<String>,
+    buffering: bool,
+    seek_unavailable: bool,
+    active_control: bool,
+}
+
+impl LocalVideoPlayback {
+    fn local_file(page_id: usize, node_id: NodeId, src: String, path: std::path::PathBuf) -> Self {
+        let (sender, receiver) = mpsc::sync_channel(2);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let worker_error = Arc::new(Mutex::new(None));
+        let seek_index = Arc::new(Mutex::new(VideoSeekIndex::default()));
+        let worker_error_slot = Arc::clone(&worker_error);
+        let worker_path = path.clone();
+        let spawn_result = thread::Builder::new()
+            .name("tui-video-decode".into())
+            .spawn(move || {
+                run_local_video_worker(worker_path, sender, worker_cancelled, worker_error_slot)
+            });
+        match spawn_result {
+            Ok(_worker) => Self {
+                page_id,
+                node_id,
+                src,
+                source: Some(VideoSource::LocalFile(path)),
+                receiver: Some(receiver),
+                cancelled,
+                worker_error,
+                seek_index,
+                current_frame: None,
+                next_frame: None,
+                timeline: PlaybackTimeline::new(0),
+                playing: false,
+                ended: false,
+                end_received: false,
+                error: None,
+                buffering: false,
+                seek_unavailable: false,
+                active_control: false,
+            },
+            Err(error) => Self::failed(page_id, node_id, src, error.to_string()),
+        }
+    }
+
+    fn failed(page_id: usize, node_id: NodeId, src: String, error: String) -> Self {
+        Self {
+            page_id,
+            node_id,
+            src,
+            source: None,
+            receiver: None,
+            cancelled: Arc::new(AtomicBool::new(true)),
+            worker_error: Arc::new(Mutex::new(None)),
+            seek_index: Arc::new(Mutex::new(VideoSeekIndex::default())),
+            current_frame: None,
+            next_frame: None,
+            timeline: PlaybackTimeline::new(0),
+            playing: false,
+            ended: false,
+            end_received: true,
+            error: Some(error),
+            buffering: false,
+            seek_unavailable: false,
+            active_control: false,
+        }
+    }
+
+    fn http(page_id: usize, node_id: NodeId, src: String, url: Url) -> Self {
+        let seek_index = Arc::new(Mutex::new(VideoSeekIndex::default()));
+        Self::start_http(page_id, node_id, src, url, None, seek_index)
+    }
+
+    fn start_http(
+        page_id: usize,
+        node_id: NodeId,
+        src: String,
+        url: Url,
+        seek_plan: Option<VideoSeekPlan>,
+        seek_index: Arc<Mutex<VideoSeekIndex>>,
+    ) -> Self {
+        let (sender, receiver) = mpsc::sync_channel(2);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let worker_error = Arc::new(Mutex::new(None));
+        let worker_error_slot = Arc::clone(&worker_error);
+        let worker_index = Arc::clone(&seek_index);
+        let worker_url = url.clone();
+        let spawn_result = thread::Builder::new()
+            .name("tui-http-video-decode".into())
+            .spawn(move || {
+                run_http_video_worker(
+                    worker_url,
+                    seek_plan,
+                    sender,
+                    worker_cancelled,
+                    worker_index,
+                    worker_error_slot,
+                )
+            });
+        match spawn_result {
+            Ok(_worker) => Self {
+                page_id,
+                node_id,
+                src,
+                source: Some(VideoSource::Http(url)),
+                receiver: Some(receiver),
+                cancelled,
+                worker_error,
+                seek_index,
+                current_frame: None,
+                next_frame: None,
+                timeline: PlaybackTimeline::new(0),
+                playing: false,
+                ended: false,
+                end_received: false,
+                error: None,
+                buffering: false,
+                seek_unavailable: false,
+                active_control: false,
+            },
+            Err(error) => Self::failed(page_id, node_id, src, error.to_string()),
+        }
+    }
+
+    fn matches(&self, page_id: usize, node_id: NodeId, src: &str) -> bool {
+        self.page_id == page_id && self.node_id == node_id && self.src == src
+    }
+
+    fn poll(&mut self) -> bool {
+        let mut changed = false;
+        if self.error.is_none()
+            && let Ok(mut error) = self.worker_error.lock()
+            && let Some(error) = error.take()
+        {
+            self.error = Some(error);
+            self.playing = false;
+            changed = true;
+        }
+        let mut received_frame = false;
+        if self.current_frame.is_none() {
+            match self.try_receive() {
+                Some(VideoWorkerMessage::Frame(frame)) => {
+                    let was_playing = self.playing;
+                    self.timeline = PlaybackTimeline::new(frame.pts_ms);
+                    if was_playing {
+                        self.timeline.play_at(Instant::now());
+                    }
+                    self.current_frame = Some(frame);
+                    received_frame = true;
+                    changed = true;
+                }
+                Some(VideoWorkerMessage::Failed(error)) => {
+                    self.error = Some(error);
+                    self.playing = false;
+                    changed = true;
+                }
+                Some(VideoWorkerMessage::End) => {
+                    self.end_received = true;
+                    self.ended = true;
+                    changed = true;
+                }
+                None => {}
+            }
+        }
+
+        if !self.playing {
+            return changed;
+        }
+        let now = Instant::now();
+        let target_ms = self.timeline.position_at(now);
+        loop {
+            if self.next_frame.is_none() && !self.end_received {
+                match self.try_receive() {
+                    Some(VideoWorkerMessage::Frame(frame)) => {
+                        self.next_frame = Some(frame);
+                        received_frame = true;
+                    }
+                    Some(VideoWorkerMessage::Failed(error)) => {
+                        self.error = Some(error);
+                        self.end_received = true;
+                    }
+                    Some(VideoWorkerMessage::End) => self.end_received = true,
+                    None => break,
+                }
+            }
+            let Some(next) = self.next_frame.as_ref() else {
+                break;
+            };
+            if next.pts_ms > target_ms {
+                break;
+            }
+            self.current_frame = self.next_frame.take();
+            changed = true;
+        }
+        if self.end_received && self.next_frame.is_none() {
+            self.timeline.pause_at(now);
+            self.playing = false;
+            self.ended = true;
+            changed = true;
+        }
+        if received_frame && self.buffering {
+            self.buffering = false;
+            if self.playing {
+                self.timeline.play_at(now);
+            }
+            changed = true;
+        }
+        if self.playing
+            && self.next_frame.is_none()
+            && !self.end_received
+            && self.current_frame.as_ref().is_some_and(|frame| {
+                target_ms.saturating_sub(frame.pts_ms) > 250
+            })
+            && !self.buffering
+        {
+            self.buffering = true;
+            if let Some(frame) = self.current_frame.as_ref() {
+                self.timeline = PlaybackTimeline::new(frame.pts_ms);
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    fn try_receive(&mut self) -> Option<VideoWorkerMessage> {
+        match self.receiver.as_ref()?.try_recv() {
+            Ok(message) => Some(message),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.end_received = true;
+                None
+            }
+        }
+    }
+
+    fn toggle(&mut self) {
+        if self.ended {
+            self.replay();
+            return;
+        }
+        let now = Instant::now();
+        self.playing = !self.playing;
+        self.active_control = true;
+        self.buffering = false;
+        if self.playing {
+            self.timeline.play_at(now);
+        } else {
+            self.timeline.pause_at(now);
+        }
+    }
+
+    fn replay(&mut self) {
+        let Some(source) = self.source.clone() else {
+            return;
+        };
+        let page_id = self.page_id;
+        let node_id = self.node_id;
+        let src = self.src.clone();
+        *self = match source {
+            VideoSource::LocalFile(path) => Self::local_file(page_id, node_id, src, path),
+            VideoSource::Http(url) => Self::http(page_id, node_id, src, url),
+        };
+        self.playing = true;
+        self.active_control = true;
+        self.timeline.replay_at(Instant::now());
+    }
+
+    fn seek_by(&mut self, delta_ms: i64) {
+        let current_ms = self.current_frame.as_ref().map_or(0, |frame| frame.pts_ms);
+        self.seek_to(current_ms.saturating_add(delta_ms).max(0));
+    }
+
+    fn seek_to(&mut self, target_ms: i64) -> bool {
+        let plan = self.seek_index.lock().ok().and_then(|index| {
+            if !index.range_supported {
+                return None;
+            }
+            let total_bytes = index.total_bytes?;
+            let initialization_prefix = index.initialization_prefix.clone()?;
+            let point = index
+                .cues
+                .iter()
+                .filter(|cue| cue.time_ms <= target_ms)
+                .max_by_key(|cue| cue.time_ms)
+                .copied()?;
+            Some(VideoSeekPlan {
+                target_ms,
+                point,
+                total_bytes,
+                initialization_prefix,
+            })
+        });
+        let (Some(plan), Some(VideoSource::Http(url))) = (plan, self.source.clone()) else {
+            self.seek_unavailable = true;
+            return false;
+        };
+        let page_id = self.page_id;
+        let node_id = self.node_id;
+        let src = self.src.clone();
+        let index = Arc::clone(&self.seek_index);
+        self.cancelled.store(true, Ordering::Release);
+        *self = Self::start_http(page_id, node_id, src, url, Some(plan), index);
+        self.playing = true;
+        self.active_control = true;
+        self.timeline.play_at(Instant::now());
+        true
+    }
+
+    fn controls_label(&self) -> String {
+        if let Some(error) = self.error.as_deref() {
+            return format!("Video unavailable · {error}");
+        }
+        let action = if self.playing {
+            "Ⅱ Pause"
+        } else if self.ended {
+            "↻ Replay"
+        } else {
+            "▶ Play"
+        };
+        let time = self.current_frame.as_ref().map_or(0, |frame| frame.pts_ms);
+        let buffer = if self.buffering { " · Buffering" } else { "" };
+        let seek = self.seek_index.lock().map_or("", |index| {
+            if index.metadata_ready && !index.range_supported {
+                " · sequential · no seek"
+            } else if self.seek_unavailable {
+                " · no seek"
+            } else if index.range_supported
+                && index.initialization_prefix.is_some()
+                && !index.cues.is_empty()
+            {
+                " · ←/→ ±5s"
+            } else {
+                ""
+            }
+        });
+        format!("{action} · {:.1}s{buffer}{seek}", time.max(0) as f64 / 1000.0)
+    }
+}
+
+impl Drop for LocalVideoPlayback {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+fn resolve_video_source(location: &PageLocation, src: &str) -> anyhow::Result<VideoSource> {
+    if location.url.scheme() == "file" {
+        return resolve_local_video_path(location, src).map(VideoSource::LocalFile);
+    }
+    anyhow::ensure!(
+        matches!(location.url.scheme(), "http" | "https")
+            && is_loopback_url(&location.url)
+            && location.url.username().is_empty()
+            && location.url.password().is_none(),
+        "HTTP video playback is limited to loopback pages"
+    );
+    let source = location.url.join(src.trim())?;
+    anyhow::ensure!(
+        matches!(source.scheme(), "http" | "https")
+            && source.origin() == location.url.origin()
+            && is_loopback_url(&source)
+            && source.username().is_empty()
+            && source.password().is_none(),
+        "HTTP video source must stay on the loopback page origin"
+    );
+    Ok(VideoSource::Http(source))
+}
+
+fn is_loopback_url(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
+fn run_local_video_worker(
+    path: std::path::PathBuf,
+    sender: SyncSender<VideoWorkerMessage>,
+    cancelled: Arc<AtomicBool>,
+    worker_error: Arc<Mutex<Option<String>>>,
+) {
+    let result = (|| -> anyhow::Result<()> {
+        let mut source: Box<dyn Read + Send> = Box::new(File::open(path)?);
+        let mut decoder = WebmVp9Decoder::new(160, 90);
+        let mut buffer = [0u8; 16 * 1024];
+        loop {
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let count = source.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            let mut receiver_closed = false;
+            decoder.push(&buffer[..count], |frame| {
+                if sender.send(VideoWorkerMessage::Frame(frame)).is_err() {
+                    receiver_closed = true;
+                    cancelled.store(true, Ordering::Release);
+                }
+            })?;
+            if receiver_closed {
+                return Ok(());
+            }
+        }
+        let mut receiver_closed = false;
+        decoder.finish(|frame| {
+            if sender.send(VideoWorkerMessage::Frame(frame)).is_err() {
+                receiver_closed = true;
+                cancelled.store(true, Ordering::Release);
+            }
+        })?;
+        if !receiver_closed {
+            let _ = sender.send(VideoWorkerMessage::End);
+        }
+        Ok(())
+    })();
+    if let Err(error) = result
+        && !cancelled.load(Ordering::Acquire)
+    {
+        if let Ok(mut slot) = worker_error.lock() {
+            *slot = Some(error.to_string());
+        }
+        let _ = sender.try_send(VideoWorkerMessage::Failed(error.to_string()));
+    }
+}
+
+const MAX_CACHED_VIDEO_PREFIX: usize = 2 * 1024 * 1024;
+const MAX_VIDEO_RANGE_BYTES: u64 = 32 * 1024 * 1024;
+
+struct HttpMediaReader {
+    runtime: tokio::runtime::Runtime,
+    response: HttpResponseStream,
+    pending: Vec<u8>,
+    pending_offset: usize,
+    received: u64,
+    expected_length: Option<u64>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl HttpMediaReader {
+    fn open(url: &Url, cancelled: Arc<AtomicBool>) -> anyhow::Result<(Self, bool, Option<u64>)> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let response = open_video_http_response(&runtime, url, None, Arc::clone(&cancelled))?;
+        anyhow::ensure!(response.head.status == 200, "video request returned HTTP {}", response.head.status);
+        anyhow::ensure!(
+            response.head.final_url.origin() == url.origin(),
+            "video redirect changed origin"
+        );
+        anyhow::ensure!(
+            response.head.content_type.as_deref().is_some_and(|kind| kind
+                .split(';')
+                .next()
+                .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("video/webm"))),
+            "video response is not WebM"
+        );
+        if let Some(length) = response.head.content_length {
+            anyhow::ensure!(
+                length <= MAX_VIDEO_RANGE_BYTES,
+                "video exceeds the 32 MiB playback limit"
+            );
+        }
+        let length = response.head.content_length;
+        let range_supported = response.accepts_byte_ranges() && length.is_some();
+        Ok((
+            Self {
+                runtime,
+                response,
+                pending: Vec::new(),
+                pending_offset: 0,
+                received: 0,
+                expected_length: length,
+                cancelled,
+            },
+            range_supported,
+            length,
+        ))
+    }
+}
+
+impl Read for HttpMediaReader {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if output.is_empty() || self.cancelled.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        if self.pending_offset == self.pending.len() {
+            let cancelled = Arc::clone(&self.cancelled);
+            let response = &mut self.response;
+            let result = self.runtime.block_on(async move {
+                tokio::select! {
+                    biased;
+                    _ = wait_for_video_cancel(cancelled) => Ok(None),
+                    result = response.next_chunk_with_timeout(HTTP_MEDIA_ACTIVE_READ_TIMEOUT) => result,
+                }
+            });
+            match result {
+                Ok(Some(chunk)) => {
+                    self.pending = chunk.to_vec();
+                    self.pending_offset = 0;
+                }
+                Ok(None) => {
+                    if let Some(expected) = self.expected_length
+                        && self.received != expected
+                        && !self.cancelled.load(Ordering::Acquire)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "video response ended before Content-Length",
+                        ));
+                    }
+                    return Ok(0);
+                }
+                Err(error) => return Err(io::Error::other(error)),
+            }
+        }
+        let count = output.len().min(self.pending.len() - self.pending_offset);
+        output[..count]
+            .copy_from_slice(&self.pending[self.pending_offset..self.pending_offset + count]);
+        self.pending_offset += count;
+        self.received = self.received.saturating_add(count as u64);
+        Ok(count)
+    }
+}
+
+async fn wait_for_video_cancel(cancelled: Arc<AtomicBool>) {
+    while !cancelled.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn open_video_http_response(
+    runtime: &tokio::runtime::Runtime,
+    url: &Url,
+    range: Option<(u64, u64)>,
+    cancelled: Arc<AtomicBool>,
+) -> Result<HttpResponseStream, blitz_tui_browser::reader::HttpRequestError> {
+    let url = url.clone();
+    runtime.block_on(async move {
+        tokio::select! {
+            biased;
+            _ = wait_for_video_cancel(cancelled) => {
+                Err(blitz_tui_browser::reader::HttpRequestError::Cancelled)
+            }
+            result = open_http_media_response(&url, range) => result,
+        }
+    })
+}
+
+struct HttpRangeReader {
+    runtime: tokio::runtime::Runtime,
+    response: HttpResponseStream,
+    pending: Vec<u8>,
+    pending_offset: usize,
+    received: u64,
+    expected_length: u64,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl HttpRangeReader {
+    fn open(
+        url: &Url,
+        start: u64,
+        total_bytes: u64,
+        cancelled: Arc<AtomicBool>,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(start < total_bytes, "video range starts past end of media");
+        let requested_length = total_bytes - start;
+        anyhow::ensure!(
+            requested_length <= MAX_VIDEO_RANGE_BYTES,
+            "video range exceeds the 32 MiB playback limit"
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let response = open_video_http_response(
+            &runtime,
+            url,
+            Some((start, total_bytes - 1)),
+            Arc::clone(&cancelled),
+        )?;
+        anyhow::ensure!(
+            response.head.status == 206,
+            "server did not honor the video byte range"
+        );
+        anyhow::ensure!(
+            response.head.final_url.origin() == url.origin(),
+            "video redirect changed origin"
+        );
+        let (range_start, range_end, range_total) = response
+            .content_range()
+            .and_then(parse_video_content_range)
+            .ok_or_else(|| anyhow::anyhow!("video range response has invalid Content-Range"))?;
+        anyhow::ensure!(
+            range_start == start && range_total == total_bytes && range_end + 1 == total_bytes,
+            "video range response did not match the requested byte interval"
+        );
+        let expected = range_end - range_start + 1;
+        anyhow::ensure!(
+            response.head.content_length == Some(expected),
+            "video range Content-Length did not match Content-Range"
+        );
+        Ok(Self {
+            runtime,
+            response,
+            pending: Vec::new(),
+            pending_offset: 0,
+            received: 0,
+            expected_length: expected,
+            cancelled,
+        })
+    }
+}
+
+impl Read for HttpRangeReader {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if output.is_empty() || self.cancelled.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        if self.pending_offset == self.pending.len() {
+            let cancelled = Arc::clone(&self.cancelled);
+            let response = &mut self.response;
+            let result = self.runtime.block_on(async move {
+                tokio::select! {
+                    biased;
+                    _ = wait_for_video_cancel(cancelled) => Ok(None),
+                    result = response.next_chunk_with_timeout(HTTP_MEDIA_ACTIVE_READ_TIMEOUT) => result,
+                }
+            });
+            match result {
+                Ok(Some(chunk)) => {
+                    if self.received.saturating_add(chunk.len() as u64) > self.expected_length {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "video range body exceeded its declared interval",
+                        ));
+                    }
+                    self.pending = chunk.to_vec();
+                    self.pending_offset = 0;
+                }
+                Ok(None) => {
+                    if self.received != self.expected_length
+                        && !self.cancelled.load(Ordering::Acquire)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "video range body ended before its declared interval",
+                        ));
+                    }
+                    return Ok(0);
+                }
+                Err(error) => return Err(io::Error::other(error)),
+            }
+        }
+        let count = output.len().min(self.pending.len() - self.pending_offset);
+        output[..count]
+            .copy_from_slice(&self.pending[self.pending_offset..self.pending_offset + count]);
+        self.pending_offset += count;
+        self.received = self.received.saturating_add(count as u64);
+        Ok(count)
+    }
+}
+
+fn parse_video_content_range(value: &str) -> Option<(u64, u64, u64)> {
+    let value = value.strip_prefix("bytes ")?;
+    let (interval, total) = value.split_once('/')?;
+    let (start, end) = interval.split_once('-')?;
+    let start = start.parse().ok()?;
+    let end = end.parse().ok()?;
+    let total = total.parse().ok()?;
+    (end >= start && total > end).then_some((start, end, total))
+}
+
+fn run_http_video_worker(
+    url: Url,
+    seek_plan: Option<VideoSeekPlan>,
+    sender: SyncSender<VideoWorkerMessage>,
+    cancelled: Arc<AtomicBool>,
+    seek_index: Arc<Mutex<VideoSeekIndex>>,
+    worker_error: Arc<Mutex<Option<String>>>,
+) {
+    let result = (|| -> anyhow::Result<()> {
+        let mut decoder = WebmVp9Decoder::new(160, 90);
+        let is_seek = seek_plan.is_some();
+        let target_ms = seek_plan.as_ref().map(|plan| plan.target_ms);
+        let mut source: Box<dyn Read + Send>;
+        let mut cached_prefix = Vec::new();
+        let mut capture_prefix = !is_seek;
+        if let Some(plan) = seek_plan {
+            decoder.push(&plan.initialization_prefix, |frame| {
+                if target_ms.is_none_or(|target| frame.pts_ms >= target) {
+                    let _ = sender.send(VideoWorkerMessage::Frame(frame));
+                }
+            })?;
+            source = Box::new(HttpRangeReader::open(
+                &url,
+                plan.point.cluster_offset,
+                plan.total_bytes,
+                Arc::clone(&cancelled),
+            )?);
+        } else {
+            let (reader, range_supported, total_bytes) =
+                HttpMediaReader::open(&url, Arc::clone(&cancelled))?;
+            if let Ok(mut index) = seek_index.lock() {
+                index.metadata_ready = true;
+                index.range_supported = range_supported;
+                index.total_bytes = total_bytes;
+            }
+            source = Box::new(reader);
+        }
+
+        let mut buffer = [0u8; 16 * 1024];
+        loop {
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let count = source.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            if capture_prefix {
+                if cached_prefix.len().saturating_add(count) <= MAX_CACHED_VIDEO_PREFIX {
+                    cached_prefix.extend_from_slice(&buffer[..count]);
+                    if let Some(end) = initialization_prefix_end(&cached_prefix) {
+                        if let Ok(mut index) = seek_index.lock()
+                            && index.initialization_prefix.is_none()
+                        {
+                            index.initialization_prefix = Some(cached_prefix[..end].to_vec());
+                        }
+                        capture_prefix = false;
+                    }
+                } else {
+                    cached_prefix.clear();
+                    capture_prefix = false;
+                }
+            }
+            let mut receiver_closed = false;
+            decoder.push(&buffer[..count], |frame| {
+                if target_ms.is_none_or(|target| frame.pts_ms >= target)
+                    && sender.send(VideoWorkerMessage::Frame(frame)).is_err()
+                {
+                    receiver_closed = true;
+                    cancelled.store(true, Ordering::Release);
+                }
+            })?;
+            if receiver_closed {
+                return Ok(());
+            }
+            if let Ok(mut index) = seek_index.lock() {
+                index.cues.clear();
+                index
+                    .cues
+                    .extend(decoder.seek_points().iter().take(4096).copied());
+            }
+        }
+        if !cancelled.load(Ordering::Acquire) {
+            let mut receiver_closed = false;
+            decoder.finish(|frame| {
+                if target_ms.is_none_or(|target| frame.pts_ms >= target)
+                    && sender.send(VideoWorkerMessage::Frame(frame)).is_err()
+                {
+                    receiver_closed = true;
+                    cancelled.store(true, Ordering::Release);
+                }
+            })?;
+            if !receiver_closed {
+                let _ = sender.send(VideoWorkerMessage::End);
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = result
+        && !cancelled.load(Ordering::Acquire)
+    {
+        if let Ok(mut slot) = worker_error.lock() {
+            *slot = Some(error.to_string());
+        }
+        let _ = sender.try_send(VideoWorkerMessage::Failed(error.to_string()));
+    }
+}
+
 #[derive(Default)]
 struct StreamingState {
     inflight: Option<InflightNavigation>,
@@ -100,6 +938,7 @@ struct StreamingState {
     page_has_painted: bool,
     status_is_transient: bool,
     loading_stopped: bool,
+    video_playback: Option<LocalVideoPlayback>,
 }
 
 impl StreamingState {
@@ -112,6 +951,7 @@ impl StreamingState {
         self.page_has_painted = true;
         self.status_is_transient = false;
         self.loading_stopped = false;
+        self.video_playback = None;
     }
 
     fn start_http_navigation(
@@ -158,6 +998,7 @@ impl StreamingState {
         self.pending_fragment_scroll = None;
         self.pending_scroll_delta = 0.0;
         self.loading_stopped = false;
+        self.video_playback = None;
         match pending_result {
             Ok(pending) => {
                 self.inflight = Some(InflightNavigation {
@@ -189,79 +1030,19 @@ fn main() -> anyhow::Result<()> {
     let mut observed_resource_generation = resource_completion_generation();
     let (cols, rows) = terminal::size().context("read terminal size")?;
     let target = parse_target()?;
-    let (document, history, runtime, status, streaming) =
-        if let Some(location) = target {
-            let content_rows = content_rows_for(rows, true);
-            if location.resource_root.is_some() {
-                let (opened, effective_location) =
-                    load_location_with_final_url(&location, cols, content_rows)?;
-                let document = Rc::new(RefCell::new(opened));
-                let runtime = attach_page_runtime(&document, &effective_location);
-                let status = page_label(&document, &effective_location);
-                (
-                    document,
-                    Some(BrowserHistory::new(effective_location)),
-                    runtime,
-                    status,
-                    StreamingState {
-                        inflight: None,
-                        active_stream: None,
-                        pending_scroll_restore: None,
-                        pending_fragment_scroll: None,
-                            pending_scroll_delta: 0.0,
-                        page_has_painted: true,
-                        status_is_transient: false,
-                        loading_stopped: false,
-                    },
-                )
-            } else {
-                let placeholder =
-                    Rc::new(RefCell::new(empty_reader_document(&location, cols, content_rows)?));
-                let mut streaming = StreamingState {
-                    inflight: None,
-                    active_stream: None,
-                    pending_scroll_restore: None,
-                    pending_fragment_scroll: None,
-                    pending_scroll_delta: 0.0,
-                    page_has_painted: false,
-                    status_is_transient: true,
-                    loading_stopped: false,
-                };
-                let status = match streaming.start_http_navigation(
-                    location.clone(),
-                    NavigationKind::Initial,
-                    None,
-                ) {
-                    Ok(()) => loading_status_label(&location),
-                    Err(error) => format!("Could not open page: {error}"),
-                };
-                (
-                    placeholder,
-                    Some(BrowserHistory::new(location)),
-                    None,
-                    status,
-                    streaming,
-                )
-            }
-        } else {
-            let document: SharedDocument = Rc::new(RefCell::new(load_document(cols, rows)));
-            let page_script = {
-                let document = document.borrow();
-                let script_id = document
-                    .query_selector("script")
-                    .map_err(|error| anyhow::anyhow!("find demo script: {error:?}"))?
-                    .context("demo page has no script element")?;
-                document
-                    .get_node(script_id)
-                    .context("read demo script node")?
-                    .text_content()
-            };
-            let runtime = PageRuntime::new(document.clone(), page_script)?;
+    let (document, history, runtime, status, streaming) = if let Some(location) = target {
+        let content_rows = content_rows_for(rows, true);
+        if location.resource_root.is_some() {
+            let (opened, effective_location) =
+                load_location_with_final_url(&location, cols, content_rows)?;
+            let document = Rc::new(RefCell::new(opened));
+            let runtime = attach_page_runtime(&document, &effective_location);
+            let status = page_label(&document, &effective_location);
             (
                 document,
-                None,
-                Some(runtime),
-                format!("{cols}×{rows}"),
+                Some(BrowserHistory::new(effective_location)),
+                runtime,
+                status,
                 StreamingState {
                     inflight: None,
                     active_stream: None,
@@ -271,9 +1052,74 @@ fn main() -> anyhow::Result<()> {
                     page_has_painted: true,
                     status_is_transient: false,
                     loading_stopped: false,
+                    video_playback: None,
                 },
             )
+        } else {
+            let placeholder = Rc::new(RefCell::new(empty_reader_document(
+                &location,
+                cols,
+                content_rows,
+            )?));
+            let mut streaming = StreamingState {
+                inflight: None,
+                active_stream: None,
+                pending_scroll_restore: None,
+                pending_fragment_scroll: None,
+                pending_scroll_delta: 0.0,
+                page_has_painted: false,
+                status_is_transient: true,
+                loading_stopped: false,
+                video_playback: None,
+            };
+            let status = match streaming.start_http_navigation(
+                location.clone(),
+                NavigationKind::Initial,
+                None,
+            ) {
+                Ok(()) => loading_status_label(&location),
+                Err(error) => format!("Could not open page: {error}"),
+            };
+            (
+                placeholder,
+                Some(BrowserHistory::new(location)),
+                None,
+                status,
+                streaming,
+            )
+        }
+    } else {
+        let document: SharedDocument = Rc::new(RefCell::new(load_document(cols, rows)));
+        let page_script = {
+            let document = document.borrow();
+            let script_id = document
+                .query_selector("script")
+                .map_err(|error| anyhow::anyhow!("find demo script: {error:?}"))?
+                .context("demo page has no script element")?;
+            document
+                .get_node(script_id)
+                .context("read demo script node")?
+                .text_content()
         };
+        let runtime = PageRuntime::new(document.clone(), page_script)?;
+        (
+            document,
+            None,
+            Some(runtime),
+            format!("{cols}×{rows}"),
+            StreamingState {
+                inflight: None,
+                active_stream: None,
+                pending_scroll_restore: None,
+                pending_fragment_scroll: None,
+                pending_scroll_delta: 0.0,
+                page_has_painted: true,
+                status_is_transient: false,
+                loading_stopped: false,
+                video_playback: None,
+            },
+        )
+    };
     let _terminal = TerminalGuard::enter()?;
     let mut stdout = io::stdout();
     if streaming.page_has_painted {
@@ -320,6 +1166,8 @@ fn main() -> anyhow::Result<()> {
         flush_pending_clipboard_copy(&mut stdout, &mut state)?;
 
         pump_navigation_and_resources(&mut state, &mut observed_resource_generation);
+        sync_local_video_playback(&mut state);
+        pump_video_playback(&mut state);
 
         if drain_pending_events(&mut state, None)? {
             break;
@@ -623,10 +1471,9 @@ fn reconcile_layout_scroll_and_chrome(state: &mut BrowserLoopState) -> ((u64, u6
             let mut scrolled = false;
             for &(raw_id, y) in &scroll_nodes {
                 let id = NodeId::from_u64(raw_id);
-                if page
-                    .get_node(id)
-                    .is_some_and(|node| node.try_layout_data().is_some() && node.is_scroll_container())
-                {
+                if page.get_node(id).is_some_and(|node| {
+                    node.try_layout_data().is_some() && node.is_scroll_container()
+                }) {
                     page.scroll_to(id, 0.0, y, ScrollBehavior::Instant);
                     scrolled = true;
                 }
@@ -726,7 +1573,73 @@ struct BrowserLoopState {
     last_resource_resolve: Instant,
 }
 
-fn drain_pending_events(state: &mut BrowserLoopState, first: Option<Event>) -> anyhow::Result<bool> {
+fn sync_local_video_playback(state: &mut BrowserLoopState) {
+    let page_id = state.document.borrow().id();
+    let selected = {
+        let document = state.document.borrow();
+        document
+            .query_selector("video")
+            .ok()
+            .flatten()
+            .and_then(|node_id| {
+                let src = document
+                    .get_node(node_id)?
+                    .element_data()?
+                    .attr(local_name!("src"))?
+                    .trim()
+                    .to_owned();
+                (!src.is_empty()).then_some((node_id, src))
+            })
+    };
+    let Some((node_id, src)) = selected else {
+        if state.streaming.video_playback.take().is_some() {
+            state.dirty = true;
+        }
+        return;
+    };
+    if state
+        .streaming
+        .video_playback
+        .as_ref()
+        .is_some_and(|video| video.matches(page_id, node_id, &src))
+    {
+        return;
+    }
+
+    let location = state
+        .history
+        .as_ref()
+        .map(|history| history.current().location.clone());
+    let video = match location
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("video requires a loaded page"))
+        .and_then(|location| resolve_video_source(location, &src))
+    {
+        Ok(VideoSource::LocalFile(path)) => {
+            LocalVideoPlayback::local_file(page_id, node_id, src, path)
+        }
+        Ok(VideoSource::Http(url)) => LocalVideoPlayback::http(page_id, node_id, src, url),
+        Err(error) => LocalVideoPlayback::failed(page_id, node_id, src, error.to_string()),
+    };
+    state.streaming.video_playback = Some(video);
+    state.dirty = true;
+}
+
+fn pump_video_playback(state: &mut BrowserLoopState) {
+    if state
+        .streaming
+        .video_playback
+        .as_mut()
+        .is_some_and(LocalVideoPlayback::poll)
+    {
+        state.dirty = true;
+    }
+}
+
+fn drain_pending_events(
+    state: &mut BrowserLoopState,
+    first: Option<Event>,
+) -> anyhow::Result<bool> {
     let mut events = Vec::new();
     if let Some(event) = first {
         events.push(event);
@@ -798,6 +1711,17 @@ fn render_state_screen(state: &mut BrowserLoopState, content_rows: u16) -> rende
         &mut state.render_cache,
         overlay,
     );
+    if let Some(video) = state.streaming.video_playback.as_ref() {
+        let controls = video.controls_label();
+        renderer::draw_video_node(
+            &page,
+            video.node_id,
+            &mut screen,
+            &mut state.render_cache,
+            video.current_frame.as_ref(),
+            &controls,
+        );
+    }
     if state.page_scroll_y.is_some() {
         let scale = page.viewport().scale() as f64;
         screen.configure_scrollbar(
@@ -1152,9 +2076,9 @@ fn text_caret_byte_at_click(
     let mut inner_left_on_row = None;
     for c in 0..screen.cols() {
         if screen.control_at(c, row) == Some(control_id)
-            && screen
-                .cell(c, row)
-                .is_some_and(|cell| !matches!(cell.symbol_char(), '┌' | '┐' | '└' | '┘' | '│' | '─'))
+            && screen.cell(c, row).is_some_and(|cell| {
+                !matches!(cell.symbol_char(), '┌' | '┐' | '└' | '┘' | '│' | '─')
+            })
         {
             inner_left_on_row = Some(c);
             break;
@@ -1576,6 +2500,11 @@ fn activate_content_click(state: &mut BrowserLoopState, col: u16, row: u16) {
         if let Some(chrome) = state.chrome.as_mut() {
             chrome.cancel_edit();
         }
+        if is_video_node(&state.document.borrow(), control_id) {
+            focus_control_or_node(state, Some(control_id));
+            toggle_video_playback(state, false);
+            return;
+        }
         activate_control(state, control_id, Some((col, row)));
         state.dirty = true;
         return;
@@ -1601,6 +2530,46 @@ fn activate_content_click(state: &mut BrowserLoopState, col: u16, row: u16) {
 
     if state.forms.focused_text().is_some() {
         focus_control_or_node(state, None);
+    }
+}
+
+fn is_video_node(document: &blitz_dom::BaseDocument, node_id: NodeId) -> bool {
+    document
+        .get_node(node_id)
+        .and_then(|node| node.element_data())
+        .is_some_and(|element| element.name.local == local_name!("video"))
+}
+
+fn toggle_video_playback(state: &mut BrowserLoopState, replay: bool) {
+    if let Some(video) = state.streaming.video_playback.as_mut() {
+        if replay {
+            video.replay();
+        } else {
+            video.toggle();
+        }
+        state.dirty = true;
+    }
+}
+
+fn focused_video_node(state: &BrowserLoopState) -> bool {
+    let page = state.document.borrow();
+    page.get_focussed_node_id()
+        .is_some_and(|node_id| is_video_node(&page, node_id))
+}
+
+fn video_control_active(state: &BrowserLoopState) -> bool {
+    focused_video_node(state)
+        || state
+            .streaming
+            .video_playback
+            .as_ref()
+            .is_some_and(|video| video.active_control)
+}
+
+fn seek_video_by(state: &mut BrowserLoopState, delta_ms: i64) {
+    if let Some(video) = state.streaming.video_playback.as_mut() {
+        video.seek_by(delta_ms);
+        state.dirty = true;
     }
 }
 
@@ -1826,8 +2795,19 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
                 KeyCode::Tab => {
                     step_page_focus(state, true);
                 }
+                KeyCode::Left | KeyCode::Right
+                    if key.modifiers.is_empty() && video_control_active(state) =>
+                {
+                    seek_video_by(state, if key.code == KeyCode::Right { 5_000 } else { -5_000 });
+                }
                 KeyCode::BackTab => {
                     step_page_focus(state, false);
+                }
+                KeyCode::Char('v' | 'V') if key.modifiers.is_empty() => {
+                    toggle_video_playback(state, false);
+                }
+                KeyCode::Char('R') if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                    toggle_video_playback(state, true);
                 }
                 KeyCode::PageDown => {
                     let page_delta = -f64::from(content_rows.saturating_sub(2))
@@ -1857,6 +2837,15 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
                     reload_state_page(state, content_rows);
                 }
                 KeyCode::Enter | KeyCode::Char(' ') => {
+                    let focused_video = {
+                        let page = state.document.borrow();
+                        page.get_focussed_node_id()
+                            .is_some_and(|id| is_video_node(&page, id))
+                    };
+                    if focused_video {
+                        toggle_video_playback(state, false);
+                        return false;
+                    }
                     let focused_ctrl = {
                         let doc = state.document.borrow();
                         doc.get_focussed_node_id()
@@ -2187,6 +3176,36 @@ fn parse_target() -> anyhow::Result<Option<PageLocation>> {
         return PageLocation::from_url(url).map(Some);
     }
     PageLocation::from_path(Path::new(argument)).map(Some)
+}
+
+fn resolve_local_video_path(
+    location: &PageLocation,
+    src: &str,
+) -> anyhow::Result<std::path::PathBuf> {
+    anyhow::ensure!(
+        location.url.scheme() == "file" && location.resource_root.is_some(),
+        "video playback is limited to files beside a local page"
+    );
+    let url = location.url.join(src.trim())?;
+    anyhow::ensure!(
+        url.scheme() == "file",
+        "video source must be a local file URL"
+    );
+    let requested = url
+        .to_file_path()
+        .map_err(|_| anyhow::anyhow!("video source is not a local file path"))?;
+    let root = location
+        .resource_root
+        .as_ref()
+        .expect("checked above")
+        .canonicalize()?;
+    let path = requested.canonicalize()?;
+    anyhow::ensure!(
+        path.starts_with(&root),
+        "video source is outside the local page directory"
+    );
+    anyhow::ensure!(path.is_file(), "video source is not a file");
+    Ok(path)
 }
 
 fn page_label(document: &SharedDocument, location: &PageLocation) -> String {
@@ -5164,6 +6183,7 @@ mod reader_scroll_tests {
                 page_has_painted: false,
                 status_is_transient: true,
                 loading_stopped: false,
+                video_playback: None,
             },
             cols: 120,
             rows: 20,
@@ -5269,6 +6289,7 @@ mod reader_scroll_tests {
                 page_has_painted: true,
                 status_is_transient: false,
                 loading_stopped: false,
+                video_playback: None,
             },
             cols: 80,
             rows: 20,
@@ -5337,6 +6358,7 @@ mod reader_scroll_tests {
                 page_has_painted: false,
                 status_is_transient: true,
                 loading_stopped: false,
+                video_playback: None,
             },
             cols: 80,
             rows: 20,
@@ -5402,6 +6424,7 @@ mod reader_scroll_tests {
                 page_has_painted: true,
                 status_is_transient: false,
                 loading_stopped: false,
+                video_playback: None,
             },
             cols: 80,
             rows: 20,
@@ -5537,6 +6560,7 @@ mod reader_scroll_tests {
                 page_has_painted: true,
                 status_is_transient: false,
                 loading_stopped: false,
+                video_playback: None,
             },
             cols: 80,
             rows: 20,
@@ -5695,6 +6719,7 @@ mod reader_scroll_tests {
                 page_has_painted: true,
                 status_is_transient: false,
                 loading_stopped: false,
+                video_playback: None,
             },
             cols: 80,
             rows: 12,
@@ -5848,6 +6873,7 @@ mod reader_scroll_tests {
                 page_has_painted: true,
                 status_is_transient: false,
                 loading_stopped: false,
+                video_playback: None,
             },
             cols: 80,
             rows: 12,
@@ -6210,6 +7236,7 @@ mod reader_scroll_tests {
                 page_has_painted: false,
                 status_is_transient: true,
                 loading_stopped: false,
+                video_playback: None,
             },
             cols: 100,
             rows: 20,
@@ -6389,6 +7416,7 @@ mod reader_scroll_tests {
         let placeholder = Rc::new(RefCell::new(empty_reader_document(&loc_a, 140, 19).unwrap()));
         let mut streaming = StreamingState {
             loading_stopped: false,
+            video_playback: None,
             page_has_painted: false,
             status_is_transient: true,
             ..StreamingState::default()
@@ -6587,6 +7615,7 @@ mod reader_scroll_tests {
         let placeholder_err = Rc::new(RefCell::new(empty_reader_document(&loc_err, 140, 19).unwrap()));
         let mut err_streaming = StreamingState {
             loading_stopped: false,
+            video_playback: None,
             page_has_painted: false,
             status_is_transient: false,
             ..StreamingState::default()
@@ -6675,6 +7704,7 @@ mod reader_scroll_tests {
                 page_has_painted: true,
                 status_is_transient: false,
                 loading_stopped: false,
+                video_playback: None,
             },
             cols,
             rows,
@@ -6790,7 +7820,15 @@ mod reader_scroll_tests {
                     let text = screen.row_text(row);
                     text.find("iota").map(|index| (row, index))
                 })
-                .unwrap_or_else(|| panic!("iota should be visible after internal scrolling:\n{}", (0..screen.rows().saturating_sub(1)).map(|r| screen.row_text(r)).collect::<Vec<_>>().join("\n")));
+                .unwrap_or_else(|| {
+                    panic!(
+                        "iota should be visible after internal scrolling:\n{}",
+                        (0..screen.rows().saturating_sub(1))
+                            .map(|r| screen.row_text(r))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    )
+                });
             let row_text = screen.row_text(row);
             let col = unicode_width::UnicodeWidthStr::width(&row_text[..byte_idx]) as u16 + 1;
             let expected = raw.find("iota").unwrap() + 1;
@@ -7112,7 +8150,9 @@ mod reader_scroll_tests {
 
         let server = std::thread::spawn(move || {
             for _ in 0..4 {
-                let Ok((mut stream, _)) = listener.accept() else { break };
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
                 let mut raw = Vec::new();
                 let mut buf = [0u8; 4096];
                 let mut expected_total = None;
@@ -7180,6 +8220,7 @@ mod reader_scroll_tests {
         let placeholder = Rc::new(RefCell::new(empty_reader_document(&start_loc, 140, 23).unwrap()));
         let mut streaming = StreamingState {
             loading_stopped: false,
+            video_playback: None,
             page_has_painted: false,
             status_is_transient: true,
             ..StreamingState::default()
@@ -7281,5 +8322,401 @@ mod reader_scroll_tests {
         );
 
         let _ = server.join();
+    }
+}
+
+#[cfg(test)]
+mod inline_video_tests {
+    use super::*;
+    use std::fs;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+    use std::{path::PathBuf, thread};
+
+    struct MediaTestServer(Child);
+
+    impl Drop for MediaTestServer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn start_media_server(
+        first_bytes: usize,
+        stall_ms: u64,
+        seek_stall_ms: u64,
+    ) -> (MediaTestServer, Url) {
+        let server_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/forms-kitchen-sink/server.mjs");
+        let mut child = Command::new("node")
+            .arg(server_path)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .env("PORT", "0")
+            .env("MEDIA_FIRST_BYTES", first_bytes.to_string())
+            .env("MEDIA_STALL_MS", stall_ms.to_string())
+            .env("MEDIA_RANGE_STALL_MS", stall_ms.to_string())
+            .env("MEDIA_RANGE_SEEK_STALL_MS", seek_stall_ms.to_string())
+            .env("MEDIA_TIMING", "0")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("Node is available through mise for the local video server test");
+        let stdout = child.stdout.take().expect("server stdout is piped");
+        let mut lines = BufReader::new(stdout);
+        let mut line = String::new();
+        lines.read_line(&mut line).expect("read server startup line");
+        let address = line
+            .split_whitespace()
+            .find(|part| part.starts_with("http://127.0.0.1:"))
+            .expect("server prints its loopback address");
+        (
+            MediaTestServer(child),
+            Url::parse(address).expect("server address is a URL"),
+        )
+    }
+
+    #[test]
+    fn kitchen_sink_exposes_controlled_video_and_accessible_jump_link() {
+        let html = fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/forms-kitchen-sink.html"
+        ))
+        .unwrap();
+        assert!(html.contains("href=\"#kitchen-video\""));
+        assert!(html.contains("<video id=\"kitchen-video\" controls"));
+        assert!(html.contains("aria-label=\"Moving VP9 test pattern\""));
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/forms-kitchen-sink/video-vp9-testsrc2.webm");
+        assert!(fixture.is_file());
+    }
+
+    #[test]
+    fn local_video_resolution_allows_only_files_inside_a_local_page_root() {
+        let page_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/forms-kitchen-sink.html");
+        let local = PageLocation::from_path(&page_path).unwrap();
+        let video =
+            resolve_local_video_path(&local, "forms-kitchen-sink/video-vp9-testsrc2.webm").unwrap();
+        assert_eq!(
+            video.file_name().and_then(|name| name.to_str()),
+            Some("video-vp9-testsrc2.webm")
+        );
+        assert!(resolve_local_video_path(&local, "file:///etc/passwd").is_err());
+        let remote =
+            PageLocation::from_url(Url::parse("https://example.test/page.html").unwrap()).unwrap();
+        assert!(resolve_local_video_path(&remote, "file:///etc/passwd").is_err());
+        assert!(resolve_local_video_path(&local, "https://example.test/video.webm").is_err());
+    }
+
+    #[test]
+    fn http_video_sources_are_same_origin_loopback_only() {
+        let page = PageLocation::from_url(Url::parse("http://127.0.0.1:4173/page.html").unwrap())
+            .unwrap();
+        assert_eq!(
+            resolve_video_source(&page, "/media/range.webm").unwrap(),
+            VideoSource::Http(Url::parse("http://127.0.0.1:4173/media/range.webm").unwrap())
+        );
+        assert!(resolve_video_source(&page, "http://127.0.0.1:4174/video.webm").is_err());
+        assert!(resolve_video_source(&page, "http://example.test/video.webm").is_err());
+        let remote = PageLocation::from_url(Url::parse("https://example.test/page.html").unwrap())
+            .unwrap();
+        assert!(resolve_video_source(&remote, "https://example.test/video.webm").is_err());
+    }
+
+    #[test]
+    fn http_active_body_read_keeps_a_per_read_timeout() {
+        let (_server, origin) = start_media_server(16 * 1024, 500, 0);
+        let url = origin.join("/media/progressive.webm").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut response = runtime
+            .block_on(open_http_media_response(&url, None))
+            .unwrap();
+        let mut received = 0usize;
+        while received < 16 * 1024 {
+            received += runtime
+                .block_on(response.next_chunk())
+                .unwrap()
+                .expect("first burst remains open")
+                .len();
+        }
+        let next = runtime.block_on(
+            response.next_chunk_with_timeout(Duration::from_millis(50)),
+        );
+        assert!(matches!(
+            next,
+            Err(blitz_tui_browser::reader::HttpRequestError::Transport(
+                blitz_tui_browser::reader::HttpTransportCategory::Timeout
+            ))
+        ), "active body read should time out, got {next:?}");
+    }
+
+    #[test]
+    fn http_playback_freezes_at_buffering_and_resumes_from_the_held_timestamp() {
+        let (_server, origin) = start_media_server(16 * 1024, 2500, 0);
+        let url = origin.join("/media/progressive.webm").unwrap();
+        let mut video = LocalVideoPlayback::http(
+            1,
+            NodeId::from_u64(20),
+            url.path().to_owned(),
+            url,
+        );
+        video.toggle();
+        let buffering_deadline = Instant::now() + Duration::from_secs(3);
+        while !video.buffering && Instant::now() < buffering_deadline {
+            video.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(video.buffering, "the deliberate HTTP stall becomes visible");
+        assert!(video.controls_label().contains("Buffering"));
+        let held_pts = video.current_frame.as_ref().unwrap().pts_ms;
+
+        let held_deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < held_deadline {
+            video.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            video.current_frame.as_ref().unwrap().pts_ms,
+            held_pts,
+            "the playback clock remains frozen for the duration of the stall"
+        );
+
+        video.toggle();
+        assert!(!video.buffering, "pausing during a stall clears buffering state");
+        let paused_pts = video.current_frame.as_ref().unwrap().pts_ms;
+        thread::sleep(Duration::from_millis(200));
+        video.poll();
+        assert_eq!(video.current_frame.as_ref().unwrap().pts_ms, paused_pts);
+        video.toggle();
+
+        let recovery_deadline = Instant::now() + Duration::from_secs(3);
+        while (video.buffering
+            || video
+                .current_frame
+                .as_ref()
+                .is_none_or(|frame| frame.pts_ms <= held_pts))
+            && Instant::now() < recovery_deadline
+        {
+            video.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!video.buffering, "buffer state clears when body data returns");
+        assert!(
+            video.current_frame.as_ref().unwrap().pts_ms > held_pts,
+            "playback resumes after the held timestamp"
+        );
+    }
+
+    #[test]
+    fn http_media_does_not_expire_while_bounded_frame_delivery_is_paused() {
+        let (_server, origin) = start_media_server(16 * 1024, 0, 0);
+        let url = origin.join("/media/progressive.webm").unwrap();
+        let mut video = LocalVideoPlayback::http(
+            1,
+            NodeId::from_u64(21),
+            url.path().to_owned(),
+            url,
+        );
+        let frame_deadline = Instant::now() + Duration::from_secs(3);
+        while video.current_frame.is_none() && Instant::now() < frame_deadline {
+            video.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(video.current_frame.is_some(), "initial response chunk decodes");
+        video.toggle();
+        thread::sleep(Duration::from_millis(100));
+        video.toggle();
+        let paused_pts = video.current_frame.as_ref().unwrap().pts_ms;
+
+        thread::sleep(Duration::from_secs(16));
+        video.toggle();
+        let resume_deadline = Instant::now() + Duration::from_secs(4);
+        while video.error.is_none()
+            && video
+                .current_frame
+                .as_ref()
+                .is_some_and(|frame| frame.pts_ms <= paused_pts)
+            && Instant::now() < resume_deadline
+        {
+            video.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+        video.poll();
+        assert!(
+            video.error.is_none(),
+            "bounded frame backpressure may pause body consumption beyond the request's total deadline: {:?}",
+            video.error
+        );
+        assert!(
+            video.current_frame.as_ref().is_some_and(|frame| frame.pts_ms > paused_pts),
+            "playback should continue after the user resumes"
+        );
+    }
+
+    #[test]
+    fn http_range_seek_decodes_from_partial_data_and_sequential_route_reports_unavailable() {
+        let (_server, origin) = start_media_server(48 * 1024, 1200, 1200);
+        let redirect_url = origin.join("/media/redirect.webm").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let redirect = runtime
+            .block_on(open_http_media_response(&redirect_url, None))
+            .unwrap();
+        assert_eq!(redirect.head.status, 302, "cross-origin redirect is stopped");
+        assert_eq!(redirect.head.final_url.origin(), origin.origin());
+
+        let range_url = origin.join("/media/range.webm").unwrap();
+        let mut video = LocalVideoPlayback::http(
+            1,
+            NodeId::from_u64(18),
+            range_url.path().to_owned(),
+            range_url,
+        );
+        video.toggle();
+        let metadata_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < metadata_deadline {
+            video.poll();
+            let indexed = video.seek_index.lock().is_ok_and(|index| {
+                index.range_supported
+                    && index.initialization_prefix.is_some()
+                    && !index.cues.is_empty()
+            });
+            if indexed && video.current_frame.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(video.current_frame.is_some(), "video should decode before EOF");
+        assert!(video.seek_index.lock().unwrap().initialization_prefix.is_some());
+        let advance_deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < advance_deadline {
+            video.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+        let before_stall_recovery = video.current_frame.as_ref().unwrap().pts_ms;
+        assert!(
+            before_stall_recovery >= 250,
+            "TUI playback should advance from the initial burst before recovery, got {before_stall_recovery} ms"
+        );
+        assert!(video.seek_to(8_250), "front Cues should enable a byte-range seek");
+
+        let frame_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < frame_deadline {
+            video.poll();
+            if video
+                .current_frame
+                .as_ref()
+                .is_some_and(|frame| frame.pts_ms >= 8_250)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let actual = video.current_frame.as_ref().expect("seek emits a frame");
+        assert!(actual.pts_ms >= 8_250, "seek landed at {} ms", actual.pts_ms);
+        assert!(
+            !video.end_received,
+            "seek should deliver a decoded frame before the range response reaches EOF"
+        );
+        let fixture = fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/forms-kitchen-sink/video-vp9-testsrc2.webm"
+        ))
+        .unwrap();
+        let mut decoder = WebmVp9Decoder::new(160, 90);
+        let mut baseline = Vec::new();
+        for chunk in fixture.chunks(1024) {
+            decoder
+                .push(chunk, |frame| baseline.push(frame))
+                .unwrap();
+        }
+        decoder.finish(|frame| baseline.push(frame)).unwrap();
+        assert_eq!(
+            actual.rgb,
+            baseline
+                .iter()
+                .find(|frame| frame.pts_ms == actual.pts_ms)
+                .expect("uninterrupted decode contains seek timestamp")
+                .rgb,
+            "range seek must resume with the same pixels as uninterrupted playback"
+        );
+
+        let sequential_url = origin.join("/media/sequential.webm").unwrap();
+        let mut sequential = LocalVideoPlayback::http(
+            1,
+            NodeId::from_u64(19),
+            sequential_url.path().to_owned(),
+            sequential_url,
+        );
+        sequential.toggle();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while sequential.current_frame.is_none() && Instant::now() < deadline {
+            sequential.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(sequential.current_frame.is_some());
+        assert!(!sequential.seek_to(8_250));
+        assert!(sequential.controls_label().contains("sequential · no seek"));
+    }
+
+    #[test]
+    fn local_worker_advances_frames_holds_pause_resumes_and_replays() {
+        let page_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/forms-kitchen-sink.html");
+        let location = PageLocation::from_path(&page_path).unwrap();
+        let video_path =
+            resolve_local_video_path(&location, "forms-kitchen-sink/video-vp9-testsrc2.webm")
+                .unwrap();
+        let mut video = LocalVideoPlayback::local_file(
+            1,
+            NodeId::from_u64(17),
+            "forms-kitchen-sink/video-vp9-testsrc2.webm".into(),
+            video_path,
+        );
+        let wait_for_frame = |video: &mut LocalVideoPlayback| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while video.current_frame.is_none() && Instant::now() < deadline {
+                video.poll();
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for_frame(&mut video);
+        assert_eq!(
+            video.current_frame.as_ref().map(|frame| frame.pts_ms),
+            Some(0)
+        );
+
+        video.toggle();
+        thread::sleep(Duration::from_millis(400));
+        video.poll();
+        let playing_pts = video.current_frame.as_ref().unwrap().pts_ms;
+        assert!(
+            playing_pts >= 250,
+            "frame clock should advance, got {playing_pts} ms"
+        );
+
+        video.toggle();
+        let paused_pts = video.current_frame.as_ref().unwrap().pts_ms;
+        thread::sleep(Duration::from_millis(250));
+        video.poll();
+        assert_eq!(video.current_frame.as_ref().unwrap().pts_ms, paused_pts);
+
+        video.toggle();
+        thread::sleep(Duration::from_millis(250));
+        video.poll();
+        assert!(video.current_frame.as_ref().unwrap().pts_ms > paused_pts);
+
+        video.replay();
+        wait_for_frame(&mut video);
+        assert_eq!(
+            video.current_frame.as_ref().map(|frame| frame.pts_ms),
+            Some(0)
+        );
     }
 }

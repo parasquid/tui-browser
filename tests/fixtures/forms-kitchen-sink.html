@@ -72,6 +72,7 @@
         document.querySelector("#slow-link").setAttribute("href", `${pageLocation.origin}/slow`);
         const cookieDemo = document.querySelector("#cookie-demo");
         cookieDemo.classList.add("server-ready");
+        document.querySelector("#video-routes").classList.add("server-ready");
         document.querySelector("#cookie-set").setAttribute("href", `${pageLocation.origin}/cookie/set`);
         document.querySelector("#cookie-check").setAttribute("href", `${pageLocation.origin}/cookie/check`);
         document.querySelector("#cookie-clear").setAttribute("href", `${pageLocation.origin}/cookie/clear`);
@@ -113,6 +114,7 @@
       <p class="intro">Page layout, images, links, forms, scripts, and local navigation.</p>
       <nav class="index" aria-label="Showcase sections">
         <a href="#reading">Reading</a>
+        <a href="#kitchen-video">Video</a>
         <a href="#form-controls">Forms</a>
         <a href="#script-features">JavaScript</a>
         <a href="forms-kitchen-sink/more.html#deep-content">Linked page</a>
@@ -172,6 +174,19 @@ more, please.</textarea>
 
     <section id="reading">
       <h2>Reading and layout</h2>
+      <div class="video-demo">
+        <p><a href="#kitchen-video">Jump to the inline video</a></p>
+        <video id="kitchen-video" controls aria-label="Moving VP9 test pattern" src="forms-kitchen-sink/video-vp9-testsrc2.webm" width="640" height="360">
+          Inline video preview. Click the frame or press V to play or pause; press Shift+R to replay.
+        </video>
+        <div id="video-routes" class="optional-http">
+          <p>Loopback stream examples:</p>
+          <a href="/?media=progressive#kitchen-video">Known length with a stall</a> ·
+          <a href="/?media=chunked#kitchen-video">Chunked without a length</a> ·
+          <a href="/?media=range#kitchen-video">Seekable byte ranges</a> ·
+          <a href="/?media=sequential#kitchen-video">Sequential only</a>
+        </div>
+      </div>
       <figure class="float-figure">
         <img src="wikipedia/en.wikipedia.org/offline-assets/media-0004.png" alt="The coat of arms of the Philippines">
         <figcaption>Local raster image</figcaption>

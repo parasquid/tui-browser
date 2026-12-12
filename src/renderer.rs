@@ -714,6 +714,123 @@ impl Screen {
             .get(usize::from(row) * usize::from(self.cols) + usize::from(col))
     }
 
+    pub fn draw_video_frame(
+        &mut self,
+        rect: BoxRect,
+        control_id: NodeId,
+        frame: Option<&crate::media::VideoFrame>,
+        controls: &str,
+    ) {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let projected = ProjectedCellBox::from_css_rect(rect);
+        let full_width = projected.right.saturating_sub(projected.left).max(0) as u16;
+        let full_height = projected.bottom.saturating_sub(projected.top).max(0) as u16;
+        if full_width == 0 || full_height == 0 {
+            return;
+        }
+        let picture_rows = full_height.saturating_sub(1);
+        let (source_width, source_height) = frame.map(|f| (f.width, f.height)).unwrap_or((16, 9));
+        let fitted = fit_video_cell_region(full_width, picture_rows, source_width, source_height);
+        let left = projected.left + i32::from(fitted.x);
+        let top = projected.top + i32::from(fitted.y);
+        let right = left + i32::from(fitted.width);
+        let bottom = top + i32::from(fitted.height);
+        let visible_left = projected.left.max(i32::from(self.clip.x)).max(0);
+        let visible_top = projected.top.max(i32::from(self.clip.y)).max(0);
+        let visible_right = projected
+            .right
+            .min(i32::from(self.clip.x.saturating_add(self.clip.width)))
+            .min(i32::from(self.content_cols));
+        let visible_bottom = projected
+            .bottom
+            .min(i32::from(self.clip.y.saturating_add(self.clip.height)))
+            .min(i32::from(self.rows.saturating_sub(1)));
+        if visible_right <= visible_left || visible_bottom <= visible_top {
+            return;
+        }
+
+        let pixels = frame.and_then(|f| {
+            let expected = (f.width as usize)
+                .checked_mul(f.height as usize)?
+                .checked_mul(3)?;
+            (f.rgb.len() >= expected).then_some(f)
+        });
+        for row in visible_top..visible_bottom {
+            for col in visible_left..visible_right {
+                clear_text_cluster_at(self, col as u16, row as u16);
+                let Some(cell) = get_cell_mut(self, col as u16, row as u16) else {
+                    continue;
+                };
+                cell.symbol = ' ';
+                cell.grapheme_tail = None;
+                cell.foreground = Color::White;
+                cell.background = Color::Black;
+                cell.bold = false;
+                cell.italic = false;
+                cell.border_directions = 0;
+                cell.continuation = false;
+                cell.link = None;
+                cell.control = Some(control_id);
+                cell.image = true;
+                cell.text_meta = None;
+                cell.textarea_byte_offset = None;
+                if col < left || col >= right || row < top || row >= bottom {
+                    continue;
+                }
+                let Some(frame) = pixels else {
+                    continue;
+                };
+                let local_x = (col - left) as usize;
+                let local_y = (row - top) as usize;
+                let sample = |half: usize| {
+                    let sx = local_x * frame.width as usize / fitted.width.max(1) as usize;
+                    let sy = (local_y * 2 + half) * frame.height as usize
+                        / (fitted.height.max(1) as usize * 2);
+                    let offset = (sy.min(frame.height as usize - 1) * frame.width as usize
+                        + sx.min(frame.width as usize - 1))
+                        * 3;
+                    [
+                        f64::from(frame.rgb[offset]),
+                        f64::from(frame.rgb[offset + 1]),
+                        f64::from(frame.rgb[offset + 2]),
+                    ]
+                };
+                let (symbol, foreground, background) = fit_half_block_cell(&[sample(0), sample(1)]);
+                cell.symbol = symbol;
+                cell.foreground = foreground;
+                cell.background = background;
+            }
+        }
+
+        let controls_row = projected.bottom.saturating_sub(1);
+        if controls_row >= visible_top && controls_row < visible_bottom {
+            let mut col = visible_left;
+            for ch in controls.chars() {
+                if col >= visible_right {
+                    break;
+                }
+                if let Some(cell) = get_cell_mut(self, col as u16, controls_row as u16) {
+                    cell.symbol = ch;
+                    cell.grapheme_tail = None;
+                    cell.foreground = Color::White;
+                    cell.background = Color::DarkGrey;
+                    cell.bold = true;
+                    cell.italic = false;
+                    cell.border_directions = 0;
+                    cell.continuation = false;
+                    cell.link = None;
+                    cell.control = Some(control_id);
+                    cell.image = true;
+                    cell.text_meta = None;
+                    cell.textarea_byte_offset = None;
+                }
+                col += UnicodeWidthChar::width(ch).unwrap_or(1).min(2) as i32;
+            }
+        }
+    }
+
     fn allocate_fallback_dom_order(&mut self) -> u32 {
         let order = self.fallback_dom_order_counter;
         self.fallback_dom_order_counter = self.fallback_dom_order_counter.saturating_add(1);
@@ -1468,6 +1585,46 @@ impl Screen {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VideoCellRegion {
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+}
+
+fn fit_video_cell_region(
+    area_width: u16,
+    area_height: u16,
+    source_width: u32,
+    source_height: u32,
+) -> VideoCellRegion {
+    if area_width == 0 || area_height == 0 || source_width == 0 || source_height == 0 {
+        return VideoCellRegion {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+    }
+    let cell_aspect =
+        (source_width as f64 / source_height as f64) * LINE_HEIGHT_PX as f64 / CHAR_WIDTH_PX as f64;
+    let area_aspect = f64::from(area_width) / f64::from(area_height);
+    let (width, height) = if area_aspect > cell_aspect {
+        (f64::from(area_height) * cell_aspect, f64::from(area_height))
+    } else {
+        (f64::from(area_width), f64::from(area_width) / cell_aspect)
+    };
+    let width = (width.round() as u16).clamp(1, area_width);
+    let height = (height.round() as u16).clamp(1, area_height);
+    VideoCellRegion {
+        x: (area_width - width) / 2,
+        y: (area_height - height) / 2,
+        width,
+        height,
+    }
+}
+
 pub fn render_document(
     document: &BaseDocument,
     cols: u16,
@@ -1593,6 +1750,32 @@ pub fn render_document_at_scroll_with_forms(
         element_rect(document, "button").and_then(|rect| visible_cell_rect(rect, &screen));
     draw_status(&mut screen);
     screen
+}
+
+pub fn draw_video_node(
+    document: &BaseDocument,
+    node_id: NodeId,
+    screen: &mut Screen,
+    cache: &mut RenderCache,
+    frame: Option<&crate::media::VideoFrame>,
+    controls: &str,
+) -> bool {
+    let Some(node) = document.get_node(node_id) else {
+        return false;
+    };
+    let Some(element) = node.element_data() else {
+        return false;
+    };
+    if element.name.local != blitz_dom::local_name!("video") || node.try_layout_data().is_none() {
+        return false;
+    }
+    cache.prepare(document);
+    if cache.style_flags(document, node_id).hidden {
+        return false;
+    }
+    let rect = node_rect(document, node, screen, false, cache);
+    screen.draw_video_frame(rect, node_id, frame, controls);
+    true
 }
 
 /// Render a blank terminal screen with only the status bar (used while waiting
@@ -6072,6 +6255,46 @@ mod tests {
     };
 
     static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn video_frame_fit_preserves_display_aspect_inside_control_box() {
+        let fit = fit_video_cell_region(80, 40, 16, 9);
+        assert_eq!((fit.x, fit.y, fit.width, fit.height), (0, 11, 80, 18));
+    }
+
+    #[test]
+    fn video_pixels_and_click_targets_stay_inside_the_clipped_box() {
+        let mut screen = raster_screen(12, 8);
+        let node = NodeId::from_u64(7);
+        let frame = crate::media::VideoFrame {
+            pts_ms: 0,
+            source_offset: 1,
+            width: 2,
+            height: 1,
+            rgb: vec![255, 0, 0, 0, 0, 255],
+        };
+        screen.draw_video_frame(
+            BoxRect {
+                x: 16.0,
+                y: 20.0,
+                width: 64.0,
+                height: 100.0,
+            },
+            node,
+            Some(&frame),
+            "▶ Play · V · R replay",
+        );
+        assert_eq!(screen.control_at(2, 2), Some(node));
+        assert_eq!(screen.control_at(9, 5), Some(node));
+        assert_eq!(screen.control_at(1, 2), None);
+        assert_eq!(screen.control_at(10, 5), None);
+        assert!(
+            screen
+                .cells
+                .iter()
+                .any(|cell| cell.control == Some(node) && cell.image)
+        );
+    }
 
     #[test]
     fn scrollbar_geometry_clamps_track_clicks_and_preserves_drag_offset() {

@@ -46,6 +46,16 @@ cargo run --locked -- http://127.0.0.1:4173/
 
 The server binds to loopback only. It serves the same local assets, receives a bounded form POST, and streams a short response in two chunks. Set `PORT` to use another port; the page derives its POST and stream links from the opened local address.
 
+### Inline video
+
+Follow **Video** in the kitchen sink. Press **v** to play or pause and **Shift+R** to replay. The silent [VP9 test pattern](tests/fixtures/forms-kitchen-sink/VIDEO_FIXTURE.md) uses colored character cells and works over SSH and tmux. Playback uses linked Rust code. You don't need FFmpeg to run the browser.
+
+With the loopback server running, open [progressive](http://127.0.0.1:4173/?media=progressive#kitchen-video) or [chunked](http://127.0.0.1:4173/?media=chunked#kitchen-video) and press **v** promptly to see the deliberate stall and automatic recovery. On [seekable byte ranges](http://127.0.0.1:4173/?media=range#kitchen-video), press **v** then **Right** within the first few seconds. **Left** and **Right** move five seconds when the player shows ±5s. The [sequential example](http://127.0.0.1:4173/?media=sequential#kitchen-video) has no seeking. Start the server with `MEDIA_TIMING=1` to see response offsets and status codes.
+
+This version handles one inline WebM/VP9 video at a time, up to 1920×1080, 8-bit 4:2:0. Sources are confined to the local page directory or the same loopback origin (32 MiB HTTP limit). Audio, MP4, AV1, adaptive streaming and hosted players are outside this version.
+
+### Cookies
+
 The HTTP section also has a cookie roundtrip: choose **Set and check** to follow a redirect that sets an HttpOnly cookie, then reload with **r** or choose **Check again** to confirm it remains present. Choose **Clear and check** to expire it and follow the redirect to the absent status. The server reports only whether the cookie is present.
 
 ### Browser-shell walkthrough

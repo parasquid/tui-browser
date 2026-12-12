@@ -23,6 +23,16 @@ figcaption { color: #475569; font-size: 12px; }
 .vector-figure { margin: 4px 0; }
 .vector-figure img { width: 120px; height: 64px; }
 
+.video-demo { clear: both; margin: 8px 0; }
+.video-demo video {
+  display: block;
+  width: 100%;
+  max-width: 640px;
+  height: 360px;
+  border: 1px solid #64748b;
+  background: #020617;
+}
+
 .clear-floats { clear: both; height: 0; margin: 0; }
 
 .table-demo { clear: both; }

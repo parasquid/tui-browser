@@ -11,7 +11,10 @@ use html5ever::{
 use reqwest::{
     Client, StatusCode,
     cookie::{CookieStore as ReqwestCookieStore, Jar},
-    header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, RETRY_AFTER},
+    header::{
+        ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderValue,
+        RANGE, RETRY_AFTER,
+    },
     redirect::Policy,
 };
 use std::{
@@ -41,6 +44,7 @@ static HTTP_RUNTIME: OnceLock<Result<tokio::runtime::Runtime, ()>> = OnceLock::n
 pub const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+pub const HTTP_MEDIA_ACTIVE_READ_TIMEOUT: Duration = HTTP_REQUEST_TIMEOUT;
 const HTTP_WORKERS: usize = 4;
 const MAX_GET_ATTEMPTS: u8 = 2;
 const DEFAULT_RETRY_DELAY: Duration = Duration::from_millis(500);
@@ -122,9 +126,19 @@ pub struct HttpResponseStream {
     pub head: HttpResponseHead,
     response: reqwest::Response,
     body_bytes: usize,
+    content_range: Option<String>,
+    accepts_byte_ranges: bool,
 }
 
 impl HttpResponseStream {
+    pub fn content_range(&self) -> Option<&str> {
+        self.content_range.as_deref()
+    }
+
+    pub fn accepts_byte_ranges(&self) -> bool {
+        self.accepts_byte_ranges
+    }
+
     pub async fn next_chunk(&mut self) -> Result<Option<Bytes>, HttpRequestError> {
         if self
             .head
@@ -149,6 +163,18 @@ impl HttpResponseStream {
         }
         self.body_bytes = next_total;
         Ok(Some(chunk))
+    }
+
+    /// Wait for the next body chunk with a deadline that starts only while the
+    /// consumer is actively reading. Callers may safely apply backpressure
+    /// between calls without expiring a long-lived media response.
+    pub async fn next_chunk_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<Bytes>, HttpRequestError> {
+        tokio::time::timeout(timeout, self.next_chunk())
+            .await
+            .map_err(|_| HttpRequestError::Transport(HttpTransportCategory::Timeout))?
     }
 
     pub async fn read_all(mut self) -> Result<(HttpResponseHead, Vec<u8>), HttpRequestError> {
@@ -259,10 +285,21 @@ fn http_client_for_origin(origin: &Url) -> Result<Client, HttpRequestError> {
 }
 
 fn base_http_client_builder() -> reqwest::ClientBuilder {
-    Client::builder()
+    base_http_client_builder_with_total_timeout(Some(HTTP_REQUEST_TIMEOUT))
+}
+
+fn base_http_client_builder_with_total_timeout(
+    total_timeout: Option<Duration>,
+) -> reqwest::ClientBuilder {
+    let builder = Client::builder()
         .user_agent(concat!("BlitzTuiBrowser/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(HTTP_CONNECT_TIMEOUT)
-        .timeout(HTTP_REQUEST_TIMEOUT)
+        .connect_timeout(HTTP_CONNECT_TIMEOUT);
+    let builder = if let Some(timeout) = total_timeout {
+        builder.timeout(timeout)
+    } else {
+        builder
+    };
+    builder
         .read_timeout(HTTP_REQUEST_TIMEOUT)
         .redirect(Policy::limited(5))
 }
@@ -291,7 +328,58 @@ pub async fn open_http_response(url: &Url) -> Result<HttpResponseStream, HttpReq
     Ok(response_stream(response))
 }
 
+/// Open an HTTP media response with host-isolated cookies and the browser's
+/// transport timeouts. Redirects are followed only while they remain on the
+/// source origin. `range` requests one inclusive byte interval.
+pub async fn open_http_media_response(
+    url: &Url,
+    range: Option<(u64, u64)>,
+) -> Result<HttpResponseStream, HttpRequestError> {
+    ensure_http_scheme(url)?;
+    let expected_origin = url.origin();
+    let redirect_origin = expected_origin.clone();
+    let client = base_http_client_builder_with_total_timeout(None)
+        .redirect(Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 || attempt.url().origin() != redirect_origin {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        }))
+        .cookie_provider(Arc::new(OriginBoundCookieStore {
+            origin: expected_origin,
+            store: Arc::clone(shared_http_cookie_store()),
+        }))
+        .build()
+        .map_err(|_| HttpRequestError::ClientConfiguration)?;
+    let mut request = client
+        .get(url.clone())
+        .header(ACCEPT_ENCODING, "identity");
+    if let Some((start, end)) = range {
+        request = request.header(RANGE, format!("bytes={start}-{end}"));
+    }
+    let response = tokio::time::timeout(HTTP_REQUEST_TIMEOUT, request.send())
+        .await
+        .map_err(|_| HttpRequestError::Transport(HttpTransportCategory::Timeout))?
+        .map_err(classify_reqwest_error)?;
+    Ok(response_stream(response))
+}
+
 fn response_stream(response: reqwest::Response) -> HttpResponseStream {
+    let content_range = response
+        .headers()
+        .get(CONTENT_RANGE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let accepts_byte_ranges = response
+        .headers()
+        .get(ACCEPT_RANGES)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("bytes"))
+        });
     let head = HttpResponseHead {
         status: response.status().as_u16(),
         final_url: response.url().clone(),
@@ -311,6 +399,8 @@ fn response_stream(response: reqwest::Response) -> HttpResponseStream {
         head,
         response,
         body_bytes: 0,
+        content_range,
+        accepts_byte_ranges,
     }
 }
 
