@@ -924,6 +924,12 @@ impl PendingHttpNavigation {
 
             let mut effective_location = base_location;
             effective_location.url = response.head.final_url.clone();
+            if effective_location.url.fragment().is_none() {
+                let requested_fragment = location.url.fragment().map(str::to_owned);
+                if let Some(fragment) = requested_fragment.as_deref() {
+                    effective_location.url.set_fragment(Some(fragment));
+                }
+            }
             let is_xml = is_xml_content_type(response.head.content_type.as_deref());
             if sender
                 .send(DocumentStreamMessage::Head {
@@ -2562,6 +2568,46 @@ mod tests {
             b"stream body"
         );
         assert!(runtime.block_on(response.next_chunk()).unwrap().is_none());
+    }
+
+    #[test]
+    fn top_level_redirect_without_fragment_preserves_requested_fragment() {
+        let server = LoopbackServer::new(|path, _count| match path {
+            "/start" => {
+                TestReply::status(302, "text/plain", Vec::new(), &[("Location", "/final")])
+            }
+            "/final" => TestReply::ok(
+                "text/html; charset=utf-8",
+                b"<!doctype html><html><body>final</body></html>".to_vec(),
+            ),
+            _ => TestReply::status(404, "text/plain", Vec::new(), &[]),
+        });
+        let mut url = server.location().url;
+        url.set_path("/start");
+        url.set_fragment(Some("requested-section"));
+        let location = PageLocation::from_url(url).unwrap();
+        let mut pending = PendingHttpNavigation::start(location).unwrap();
+        let effective_location = loop {
+            match pending.poll(80, 24) {
+                Ok(NavigationPoll::Ready {
+                    effective_location,
+                    ..
+                }) => break effective_location,
+                Ok(NavigationPoll::Error(error)) => panic!("navigation failed: {error}"),
+                Err(next) => {
+                    pending = next;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
+
+        assert_eq!(effective_location.url.path(), "/final");
+        assert_eq!(
+            effective_location.url.fragment(),
+            Some("requested-section"),
+            "the requested fragment survives redirects without a fragment"
+        );
+
     }
 
     #[test]

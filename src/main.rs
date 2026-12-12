@@ -85,11 +85,17 @@ struct InflightNavigation {
     restore_scroll: Option<(f64, Vec<(u64, f64)>)>,
 }
 
+struct PendingFragmentScroll {
+    fragment: String,
+    applied: bool,
+}
+
 #[derive(Default)]
 struct StreamingState {
     inflight: Option<InflightNavigation>,
     active_stream: Option<ActiveHtmlStream>,
     pending_scroll_restore: Option<(f64, Vec<(u64, f64)>)>,
+    pending_fragment_scroll: Option<PendingFragmentScroll>,
     pending_scroll_delta: f64,
     page_has_painted: bool,
     status_is_transient: bool,
@@ -101,6 +107,7 @@ impl StreamingState {
         self.inflight = None;
         self.active_stream = None;
         self.pending_scroll_restore = None;
+        self.pending_fragment_scroll = None;
         self.pending_scroll_delta = 0.0;
         self.page_has_painted = true;
         self.status_is_transient = false;
@@ -148,6 +155,7 @@ impl StreamingState {
     ) -> Result<(), String> {
         self.inflight = None;
         self.active_stream = None;
+        self.pending_fragment_scroll = None;
         self.pending_scroll_delta = 0.0;
         self.loading_stopped = false;
         match pending_result {
@@ -199,7 +207,8 @@ fn main() -> anyhow::Result<()> {
                         inflight: None,
                         active_stream: None,
                         pending_scroll_restore: None,
-                        pending_scroll_delta: 0.0,
+                        pending_fragment_scroll: None,
+                            pending_scroll_delta: 0.0,
                         page_has_painted: true,
                         status_is_transient: false,
                         loading_stopped: false,
@@ -212,6 +221,7 @@ fn main() -> anyhow::Result<()> {
                     inflight: None,
                     active_stream: None,
                     pending_scroll_restore: None,
+                    pending_fragment_scroll: None,
                     pending_scroll_delta: 0.0,
                     page_has_painted: false,
                     status_is_transient: true,
@@ -256,6 +266,7 @@ fn main() -> anyhow::Result<()> {
                     inflight: None,
                     active_stream: None,
                     pending_scroll_restore: None,
+                    pending_fragment_scroll: None,
                     pending_scroll_delta: 0.0,
                     page_has_painted: true,
                     status_is_transient: false,
@@ -433,6 +444,22 @@ fn pump_navigation_and_resources(
                 effective_location,
                 stream,
             }) => {
+                let pending_fragment_scroll = if inflight.restore_scroll.is_none()
+                    && matches!(
+                        &inflight.kind,
+                        NavigationKind::Initial | NavigationKind::FollowLink
+                    ) {
+                    effective_location
+                        .url
+                        .fragment()
+                        .filter(|fragment| !fragment.is_empty())
+                        .map(|fragment| PendingFragmentScroll {
+                            fragment: fragment.to_owned(),
+                            applied: false,
+                        })
+                } else {
+                    None
+                };
                 match inflight.kind {
                     NavigationKind::Initial => {
                         state.history = Some(BrowserHistory::new(effective_location.clone()));
@@ -464,6 +491,7 @@ fn pump_navigation_and_resources(
                 state.pending_viewport_relayout = false;
                 state.streaming.active_stream = Some(stream);
                 state.streaming.pending_scroll_restore = inflight.restore_scroll;
+                state.streaming.pending_fragment_scroll = pending_fragment_scroll;
                 state.streaming.page_has_painted = false;
                 state.streaming.loading_stopped = false;
                 state.streaming.status_is_transient = true;
@@ -472,6 +500,7 @@ fn pump_navigation_and_resources(
                 state.dirty = true;
             }
             Ok(NavigationPoll::Error(error)) => {
+                state.streaming.pending_fragment_scroll = None;
                 if let NavigationKind::History { backward } = inflight.kind
                     && let Some(history) = state.history.as_mut()
                 {
@@ -612,6 +641,14 @@ fn reconcile_layout_scroll_and_chrome(state: &mut BrowserLoopState) -> ((u64, u6
             state.streaming.pending_scroll_restore = None;
         }
         state.dirty = true;
+    }
+
+    if has_resolved_layout {
+        let layout_settled = !has_pending_critical
+            && state.streaming.inflight.is_none()
+            && state.streaming.active_stream.is_none()
+            && !state.pending_viewport_relayout;
+        apply_pending_fragment_scroll(state, layout_settled);
     }
 
     if has_resolved_layout {
@@ -837,6 +874,7 @@ fn scroll_preserving_drag_selection(
 }
 
 fn scroll_or_queue(state: &mut BrowserLoopState, content_delta: f64) {
+    state.streaming.pending_fragment_scroll = None;
     if state.streaming.page_has_painted {
         scroll_reading_by(
             &state.document,
@@ -1022,6 +1060,7 @@ fn step_page_focus(state: &mut BrowserLoopState, forward: bool) {
     if !state.streaming.page_has_painted {
         return;
     }
+    state.streaming.pending_fragment_scroll = None;
     if let Some(prev) = state.forms.focused_text() {
         flush_dirty_text_change(state, prev);
     }
@@ -1879,7 +1918,8 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
                     state.scrollbar_drag = Some(mouse.row.saturating_sub(geometry.thumb_top));
                 } else {
                     state.scrollbar_drag = None;
-                    set_page_scroll_position(
+                    state.streaming.pending_fragment_scroll = None;
+                                    set_page_scroll_position(
                         &state.document,
                         geometry.track_click_scroll(mouse.row, state.page_scroll_y.unwrap_or(0.0)),
                         &mut state.page_scroll_y,
@@ -1901,7 +1941,8 @@ fn handle_terminal_event(state: &mut BrowserLoopState, event: Event) -> bool {
                     .as_ref()
                     .and_then(renderer::Screen::scrollbar_geometry),
             ) {
-                set_page_scroll_position(
+                state.streaming.pending_fragment_scroll = None;
+                            set_page_scroll_position(
                     &state.document,
                     geometry.drag_scroll(mouse.row, offset),
                     &mut state.page_scroll_y,
@@ -2235,7 +2276,20 @@ fn follow_link_progressive(
                 rows,
             )
         }
-        LinkTarget::Fragment(_) | LinkTarget::Blocked => follow_link(
+        LinkTarget::Fragment(_) => {
+            streaming.pending_fragment_scroll = None;
+            follow_link(
+                link_id,
+                history,
+                document,
+                page_scroll_y,
+                scroll_range_cache,
+                render_cache,
+                cols,
+                rows,
+            )
+        }
+        LinkTarget::Blocked => follow_link(
             link_id,
             history,
             document,
@@ -2407,6 +2461,20 @@ fn follow_link(
                 history.navigate(effective_location.clone());
                 *document.borrow_mut() = opened;
                 *page_scroll_y = Some(0.0);
+                if let Some(fragment) = effective_location
+                    .url
+                    .fragment()
+                    .filter(|fragment| !fragment.is_empty())
+                    && scroll_to_fragment(document, fragment)
+                {
+                    sync_reader_scroll_from_viewport(
+                        document,
+                        page_scroll_y,
+                        scroll_range_cache,
+                        render_cache,
+                    );
+                    save_scroll_position(history.current_mut(), document, *page_scroll_y);
+                }
                 page_label(document, &effective_location)
             }
             Err(error) => format!("Could not open saved page: {}", error.root_cause()),
@@ -2864,6 +2932,56 @@ fn scroll_to_fragment(document: &SharedDocument, fragment: &str) -> bool {
     found
 }
 
+fn apply_pending_fragment_scroll(state: &mut BrowserLoopState, layout_settled: bool) {
+    if state.streaming.pending_scroll_restore.is_some() {
+        state.streaming.pending_fragment_scroll = None;
+        return;
+    }
+    let Some(pending) = state.streaming.pending_fragment_scroll.as_ref() else {
+        return;
+    };
+    if pending.applied && !layout_settled {
+        return;
+    }
+    let fragment = pending.fragment.clone();
+    let decoded = decode_fragment_identifier(&fragment);
+    let target_exists = {
+        let page = state.document.borrow();
+        page.get_fragment_target(&decoded).is_some()
+    };
+    if !target_exists {
+        if layout_settled {
+            state.streaming.pending_fragment_scroll = None;
+        }
+        return;
+    }
+    if !scroll_to_fragment(&state.document, &fragment) {
+        if layout_settled {
+            state.streaming.pending_fragment_scroll = None;
+        }
+        return;
+    }
+    sync_reader_scroll_from_viewport(
+        &state.document,
+        &mut state.page_scroll_y,
+        &mut state.scroll_range_cache,
+        &mut state.render_cache,
+    );
+    if let Some(history) = state.history.as_mut() {
+        save_scroll_position(
+            history.current_mut(),
+            &state.document,
+            state.page_scroll_y,
+        );
+    }
+    if layout_settled {
+        state.streaming.pending_fragment_scroll = None;
+    } else if let Some(pending) = state.streaming.pending_fragment_scroll.as_mut() {
+        pending.applied = true;
+    }
+    state.dirty = true;
+}
+
 fn decode_fragment_identifier(fragment: &str) -> String {
     fn hex_value(byte: u8) -> Option<u8> {
         match byte {
@@ -3061,6 +3179,7 @@ fn stop_active_navigation(state: &mut BrowserLoopState) {
     state.streaming.active_stream = None;
     state.streaming.loading_stopped = true;
     state.streaming.status_is_transient = false;
+    state.streaming.pending_fragment_scroll = None;
     state.document.borrow().clear_pending_critical_resources();
     if state.document.borrow().try_root_element().is_some() {
         resolve_after_resource_change(
@@ -3101,6 +3220,26 @@ fn navigate_to_location_progressive(state: &mut BrowserLoopState, location: Page
             state.page_scroll_y = Some(0.0);
             state.scroll_range_cache = ScrollRangeCache::default();
             state.render_cache = renderer::RenderCache::default();
+            if let Some(fragment) = effective_location
+                .url
+                .fragment()
+                .filter(|fragment| !fragment.is_empty())
+                && scroll_to_fragment(&state.document, fragment)
+            {
+                sync_reader_scroll_from_viewport(
+                    &state.document,
+                    &mut state.page_scroll_y,
+                    &mut state.scroll_range_cache,
+                    &mut state.render_cache,
+                );
+                if let Some(history) = state.history.as_mut() {
+                    save_scroll_position(
+                        history.current_mut(),
+                        &state.document,
+                        state.page_scroll_y,
+                    );
+                }
+            }
             state.status = page_label(&state.document, &effective_location);
         }
         Err(error) => {
@@ -3315,6 +3454,251 @@ mod reader_scroll_tests {
                 .iter()
                 .any(|row| row.contains("Return station"))
         );
+    }
+
+    #[test]
+    fn fresh_local_page_navigation_scrolls_to_its_fragment() {
+        let dir = std::env::temp_dir().join(format!(
+            "blitz-tui-fragment-navigation-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let index_path = dir.join("index.html");
+        let target_path = dir.join("target.html");
+        std::fs::write(
+            &index_path,
+            "<!doctype html><html><body><a id='jump' href='target.html#landing'>Open target</a></body></html>",
+        )
+        .unwrap();
+        std::fs::write(
+            &target_path,
+            "<!doctype html><html><body style='margin:0'><div style='height:1800px'></div><h2 id='landing'>Landing section</h2></body></html>",
+        )
+        .unwrap();
+        let location = PageLocation::from_path(&index_path).unwrap();
+        let (page, location) = load_location_with_final_url(&location, 74, 12).unwrap();
+        let link = page.query_selector("#jump").unwrap().unwrap();
+        let document = Rc::new(RefCell::new(page));
+        let mut history = Some(BrowserHistory::new(location));
+        let mut page_scroll_y = Some(0.0);
+        let mut scroll_range_cache = ScrollRangeCache::default();
+        scroll_range_cache.refresh(&document.borrow());
+        let mut render_cache = renderer::RenderCache::default();
+
+        follow_link(
+            link,
+            &mut history,
+            &document,
+            &mut page_scroll_y,
+            &mut scroll_range_cache,
+            &mut render_cache,
+            74,
+            12,
+        );
+
+        assert!(
+            page_scroll_y.unwrap() > 1_000.0,
+            "fresh page navigation should apply its #landing fragment"
+        );
+        assert_eq!(
+            history.as_ref().unwrap().current().location.url.fragment(),
+            Some("landing")
+        );
+        let screen = renderer::render_document_at_scroll(
+            &document.borrow(),
+            74,
+            11,
+            "reader",
+            page_scroll_y.unwrap(),
+        );
+        assert!(
+            (0..11).any(|row| screen.row_text(row).contains("Landing section")),
+            "fragment target should be visible after navigation"
+        );
+
+        let saved_scroll = 48.0;
+        set_page_scroll_position(
+            &document,
+            saved_scroll,
+            &mut page_scroll_y,
+            &mut scroll_range_cache,
+            &mut render_cache,
+        );
+        navigate_history(
+            &mut history,
+            &document,
+            &mut page_scroll_y,
+            &mut scroll_range_cache,
+            &mut render_cache,
+            true,
+            74,
+            12,
+        );
+        navigate_history(
+            &mut history,
+            &document,
+            &mut page_scroll_y,
+            &mut scroll_range_cache,
+            &mut render_cache,
+            false,
+            74,
+            12,
+        );
+        assert_eq!(
+            page_scroll_y,
+            Some(saved_scroll),
+            "forward history restores the saved scroll instead of reapplying #landing"
+        );
+        reload_current(&history, &document, page_scroll_y, 74, 12);
+        assert_eq!(
+            page_scroll_y,
+            Some(saved_scroll),
+            "reload preserves its saved scroll instead of reapplying #landing"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn progressive_fragment_scroll_accepts_boxless_inline_targets() {
+        let html = r#"<!doctype html><html><head><style>
+            html, body { margin: 0; }
+            .spacer { height: 1800px; }
+            #landing { display: contents; }
+        </style></head><body>
+            <div class="spacer"></div>
+        </body></html>"#;
+        let (dir, mut state) = make_form_test_state("boxless-fragment", html, 74, 12);
+        state.streaming.pending_fragment_scroll = Some(PendingFragmentScroll {
+            fragment: "landing".into(),
+            applied: false,
+        });
+        apply_pending_fragment_scroll(&mut state, false);
+        assert!(state.streaming.pending_fragment_scroll.is_some());
+        assert_eq!(state.page_scroll_y, Some(0.0));
+
+        let body_id = state.document.borrow().query_selector("body").unwrap().unwrap();
+        let spacer_id = state.document.borrow().query_selector(".spacer").unwrap().unwrap();
+        {
+            let mut page = state.document.borrow_mut();
+            let mut mutator = page.mutate();
+            let heading = mutator.create_element(
+                blitz_dom::QualName::new(
+                    None,
+                    blitz_dom::ns!(html),
+                    blitz_dom::local_name!("h2"),
+                ),
+                Vec::new(),
+            );
+            let target = mutator.create_element(
+                blitz_dom::QualName::new(
+                    None,
+                    blitz_dom::ns!(html),
+                    blitz_dom::local_name!("span"),
+                ),
+                Vec::new(),
+            );
+            mutator.set_attribute(
+                target,
+                blitz_dom::QualName::new(
+                    None,
+                    blitz_dom::ns!(),
+                    blitz_dom::local_name!("id"),
+                ),
+                "landing",
+            );
+            let text = mutator.create_text_node("Landing section");
+            mutator.append_children(target, &[text]);
+            mutator.append_children(heading, &[target]);
+            mutator.append_children(body_id, &[heading]);
+        }
+        state.document.borrow_mut().resolve(0.0);
+
+        let target_id = state.document.borrow().get_fragment_target("landing").unwrap();
+        let (target_y, has_layout_box) = {
+            let page = state.document.borrow();
+            let target = page.get_node(target_id).unwrap();
+            (
+                layout_position(&page, target_id).unwrap().1,
+                target.try_layout_data().is_some(),
+            )
+        };
+        assert!(!has_layout_box, "display:contents anchor should have no standalone box");
+        assert!(target_y > 1_000.0, "boxless anchor still has a meaningful document position: {target_y}");
+
+        apply_pending_fragment_scroll(&mut state, false);
+        let first_scroll = state.page_scroll_y.unwrap();
+        assert!(first_scroll > 1_000.0);
+        assert!(state.streaming.pending_fragment_scroll.is_some());
+
+        state.document.borrow_mut().mutate().set_attribute(
+            spacer_id,
+            blitz_dom::QualName::new(
+                None,
+                blitz_dom::ns!(),
+                blitz_dom::local_name!("style"),
+            ),
+            "height: 2400px",
+        );
+        state.document.borrow_mut().resolve(0.0);
+        let shifted_target_y = {
+            let page = state.document.borrow();
+            layout_position(&page, target_id).unwrap().1
+        };
+        assert!(shifted_target_y > target_y + 500.0);
+        apply_pending_fragment_scroll(&mut state, true);
+
+        assert!(
+            state.page_scroll_y.unwrap() > first_scroll + 500.0,
+            "settled layout should correct the earlier progressive fragment position"
+        );
+        let screen = renderer::render_document_at_scroll(
+            &state.document.borrow(),
+            state.cols,
+            content_rows_for(state.rows, state.chrome.is_some()),
+            "reader",
+            state.page_scroll_y.unwrap(),
+        );
+        assert!(
+            (0..screen.rows()).any(|row| screen.row_text(row).contains("Landing section")),
+            "fragment text should be visible after landing"
+        );
+        assert!(state.streaming.pending_fragment_scroll.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn explicit_scroll_cancels_a_pending_fragment_jump() {
+        let html = r#"<!doctype html><html><head><style>
+            html, body { margin: 0; }
+            .spacer { height: 1800px; }
+        </style></head><body>
+            <div class="spacer"></div>
+            <h2 id="landing">Landing section</h2>
+        </body></html>"#;
+        let (dir, mut state) = make_form_test_state("fragment-cancel", html, 74, 12);
+        state.streaming.pending_fragment_scroll = Some(PendingFragmentScroll {
+            fragment: "landing".into(),
+            applied: false,
+        });
+
+        handle_terminal_event(
+            &mut state,
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Down,
+                KeyModifiers::NONE,
+            )),
+        );
+        let user_scroll = state.page_scroll_y.unwrap();
+        assert!(user_scroll > 0.0 && user_scroll < 1_000.0);
+        assert!(state.streaming.pending_fragment_scroll.is_none());
+
+        apply_pending_fragment_scroll(&mut state, true);
+        assert_eq!(state.page_scroll_y, Some(user_scroll));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -4775,6 +5159,7 @@ mod reader_scroll_tests {
                 inflight: None,
                 active_stream: None,
                 pending_scroll_restore: None,
+                pending_fragment_scroll: None,
                 pending_scroll_delta: 0.0,
                 page_has_painted: false,
                 status_is_transient: true,
@@ -4879,6 +5264,7 @@ mod reader_scroll_tests {
                 inflight: None,
                 active_stream: None,
                 pending_scroll_restore: None,
+                pending_fragment_scroll: None,
                 pending_scroll_delta: 0.0,
                 page_has_painted: true,
                 status_is_transient: false,
@@ -4946,6 +5332,7 @@ mod reader_scroll_tests {
                 inflight: None,
                 active_stream: None,
                 pending_scroll_restore: None,
+                pending_fragment_scroll: None,
                 pending_scroll_delta: 0.0,
                 page_has_painted: false,
                 status_is_transient: true,
@@ -5010,6 +5397,7 @@ mod reader_scroll_tests {
                 inflight: None,
                 active_stream: None,
                 pending_scroll_restore: None,
+                pending_fragment_scroll: None,
                 pending_scroll_delta: 0.0,
                 page_has_painted: true,
                 status_is_transient: false,
@@ -5144,6 +5532,7 @@ mod reader_scroll_tests {
                 inflight: None,
                 active_stream: None,
                 pending_scroll_restore: None,
+                pending_fragment_scroll: None,
                 pending_scroll_delta: 0.0,
                 page_has_painted: true,
                 status_is_transient: false,
@@ -5301,6 +5690,7 @@ mod reader_scroll_tests {
                 inflight: None,
                 active_stream: None,
                 pending_scroll_restore: None,
+                pending_fragment_scroll: None,
                 pending_scroll_delta: 0.0,
                 page_has_painted: true,
                 status_is_transient: false,
@@ -5453,6 +5843,7 @@ mod reader_scroll_tests {
                 inflight: None,
                 active_stream: None,
                 pending_scroll_restore: None,
+                pending_fragment_scroll: None,
                 pending_scroll_delta: 0.0,
                 page_has_painted: true,
                 status_is_transient: false,
@@ -5814,6 +6205,7 @@ mod reader_scroll_tests {
                 inflight: None,
                 active_stream: None,
                 pending_scroll_restore: None,
+                pending_fragment_scroll: None,
                 pending_scroll_delta: 0.0,
                 page_has_painted: false,
                 status_is_transient: true,
@@ -5941,8 +6333,9 @@ mod reader_scroll_tests {
                                     let _ = stream.write_all(body);
                                 }
                                 "/b.html" => {
-                                    // Stream HTML in chunks so the final EOF chunk arrives after CSS settles.
-                                    let chunk1 = b"<!doctype html><html><head><title>Beta Title</title><link rel=\"stylesheet\" href=\"/b.css\"></head><body><p>Beta Body Text</p></body></html>";
+                                    // The target arrives in a later HTML chunk after critical CSS settles.
+                                    let chunk1 = b"<!doctype html><html><head><title>Beta Title</title><link rel=\"stylesheet\" href=\"/b.css\"></head><body><p>Beta Body Text</p>";
+                                    let chunk2 = b"<div style=\"height:1200px\"></div><h2 id=\"beta-target\">Beta Target</h2><div style=\"height:1200px\"></div></body></html>";
                                     let _ = write!(
                                         stream,
                                         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:X}\r\n",
@@ -5952,7 +6345,9 @@ mod reader_scroll_tests {
                                     let _ = write!(stream, "\r\n");
                                     let _ = stream.flush();
                                     wait_gate(&tail_b_gate);
-                                    let _ = write!(stream, "0\r\n\r\n");
+                                    let _ = write!(stream, "{:X}\r\n", chunk2.len());
+                                    let _ = stream.write_all(chunk2);
+                                    let _ = write!(stream, "\r\n0\r\n\r\n");
                                 }
                                 "/b.css" => {
                                     let _ = css_b_tx.send(());
@@ -5987,10 +6382,9 @@ mod reader_scroll_tests {
             blitz_traits::net::Url::parse(&format!("http://{addr}/a.html")).unwrap(),
         )
         .unwrap();
-        let loc_b = PageLocation::from_url(
-            blitz_traits::net::Url::parse(&format!("http://{addr}/b.html")).unwrap(),
-        )
-        .unwrap();
+        let mut loc_b_url = blitz_traits::net::Url::parse(&format!("http://{addr}/b.html")).unwrap();
+        loc_b_url.set_fragment(Some("beta-target"));
+        let loc_b = PageLocation::from_url(loc_b_url).unwrap();
 
         let placeholder = Rc::new(RefCell::new(empty_reader_document(&loc_a, 140, 19).unwrap()));
         let mut streaming = StreamingState {
@@ -6114,6 +6508,14 @@ mod reader_scroll_tests {
             state.last_screen.as_ref().unwrap().row_text(0).contains('×'),
             "chrome must keep '×' while HTML EOF chunk is still open"
         );
+        assert!(
+            state.streaming.pending_fragment_scroll.is_some(),
+            "the fragment remains pending while its target is in a later chunk"
+        );
+        assert!(
+            state.document.borrow().get_fragment_target("beta-target").is_none(),
+            "the target has not arrived in the current streamed DOM"
+        );
         tail_b_gate.store(true, Ordering::Release);
         let started = Instant::now();
         loop {
@@ -6126,6 +6528,23 @@ mod reader_scroll_tests {
             assert!(started.elapsed() < Duration::from_secs(2), "chrome stayed stuck on '×' after stream EOF");
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert_eq!(
+            state.history.as_ref().unwrap().current().location.url.fragment(),
+            Some("beta-target")
+        );
+        assert!(
+            state.page_scroll_y.unwrap() > 1_000.0,
+            "the target arriving in the later HTML chunk becomes the reading position; scroll={:?}, pending={}, stream={}, range={}",
+            state.page_scroll_y,
+            state.streaming.pending_fragment_scroll.is_some(),
+            state.streaming.active_stream.is_some(),
+            state.scroll_range_cache.range()
+        );
+        assert!(
+            state.last_screen.as_ref().unwrap().row_text(1).contains("Beta Target"),
+            "the late fragment target should be visible"
+        );
+        assert!(state.streaming.pending_fragment_scroll.is_none());
 
         // 3. History Back (Ctrl-B) -> A, then Forward (Ctrl-F) -> B cleanly without stuck blank/×.
         let pump_settled = |state: &mut BrowserLoopState, obs: &mut u64, expected_title: &str, expected_body: &str| {
@@ -6158,7 +6577,7 @@ mod reader_scroll_tests {
         pump_settled(&mut state, &mut observed_gen, "Alpha Title", "Alpha Body Text");
 
         navigate_state_history(&mut state, false, 19);
-        pump_settled(&mut state, &mut observed_gen, "Beta Title", "Beta Body Text");
+        pump_settled(&mut state, &mut observed_gen, "Beta Title", "Beta Target");
 
         // 4. Error response (404 / transport failure) must stop loading indicator and show '↻' retry.
         let loc_err = PageLocation::from_url(
@@ -6251,6 +6670,7 @@ mod reader_scroll_tests {
                 inflight: None,
                 active_stream: None,
                 pending_scroll_restore: None,
+                pending_fragment_scroll: None,
                 pending_scroll_delta: 0.0,
                 page_has_painted: true,
                 status_is_transient: false,
