@@ -70,6 +70,11 @@
         postForm.setAttribute("action", `${pageLocation.origin}/submit`);
         postForm.classList.add("server-ready");
         document.querySelector("#slow-link").setAttribute("href", `${pageLocation.origin}/slow`);
+        const cookieDemo = document.querySelector("#cookie-demo");
+        cookieDemo.classList.add("server-ready");
+        document.querySelector("#cookie-set").setAttribute("href", `${pageLocation.origin}/cookie/set`);
+        document.querySelector("#cookie-check").setAttribute("href", `${pageLocation.origin}/cookie/check`);
+        document.querySelector("#cookie-clear").setAttribute("href", `${pageLocation.origin}/cookie/clear`);
       }
 
       document.querySelector("#run-script").addEventListener("click", () => {
@@ -229,6 +234,7 @@ more, please.</textarea>
         <input id="post-note" name="note" type="text" value="Hello from the terminal browser">
         <button type="submit">Send POST</button>
       </form>
+      <p id="cookie-demo" class="optional-http">Cookie roundtrip: <a id="cookie-set" href="#http-demo">Set and check</a> · <a id="cookie-check" href="#http-demo">Check again</a> · <a id="cookie-clear" href="#http-demo">Clear and check</a></p>
     </section>
   </main>
 </body>

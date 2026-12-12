@@ -1,6 +1,7 @@
 use anyhow::Context;
 use blitz_dom::{NodeId, ScrollBehavior, ScrollLogicalPosition, local_name};
 use blitz_html::HtmlDocument;
+use blitz_traits::net::Url;
 #[cfg(test)]
 use blitz_tui_browser::element_rect;
 use blitz_tui_browser::{
@@ -124,10 +125,16 @@ impl StreamingState {
         location: PageLocation,
         content_type: String,
         body: Vec<u8>,
+        cookie_origin: Option<Url>,
         kind: NavigationKind,
     ) -> Result<(), String> {
         self.start_pending_navigation(
-            PendingHttpNavigation::start_post(location, content_type, body),
+            PendingHttpNavigation::start_post_with_cookie_origin(
+                location,
+                content_type,
+                body,
+                cookie_origin,
+            ),
             kind,
             None,
         )
@@ -1261,6 +1268,11 @@ fn submit_form_for_state(
             }
             let content_type = submission.content_type_header();
             let body = submission.body.unwrap_or_default();
+            let cookie_origin = state
+                .history
+                .as_ref()
+                .map(|history| history.current().location.url.clone())
+                .filter(|page_url| page_url.origin() == submission.action.origin());
             let location = PageLocation {
                 url: submission.action,
                 resource_root: None,
@@ -1270,6 +1282,7 @@ fn submit_form_for_state(
                 location.clone(),
                 content_type,
                 body,
+                cookie_origin,
                 NavigationKind::FollowLink,
             ) {
                 Ok(()) => loading_status_label(&location),
@@ -6702,6 +6715,11 @@ mod reader_scroll_tests {
                 let text = String::from_utf8_lossy(&raw).into_owned();
                 let _ = req_tx.send(text.clone());
                 let first_line = text.lines().next().unwrap_or("");
+                let set_cookie = if first_line == "GET / HTTP/1.1" {
+                    "Set-Cookie: form_origin=active; Path=/; HttpOnly\r\n"
+                } else {
+                    ""
+                };
                 let resp_html = if first_line.starts_with("POST ") {
                     "<!doctype html><html><title>PostDone</title><body><p>PostReceived</p></body></html>".to_string()
                 } else if first_line.starts_with("GET /find") {
@@ -6729,8 +6747,9 @@ mod reader_scroll_tests {
                     )
                 };
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n{}",
                     resp_html.len(),
+                    set_cookie,
                     resp_html
                 );
                 let _ = stream.write_all(resp.as_bytes());
@@ -6836,6 +6855,10 @@ mod reader_scroll_tests {
         let post_req = req_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(post_req.starts_with("POST /save HTTP/1.1"), "post_req={post_req}");
         assert!(post_req.ends_with("item=coffee"), "post_req={post_req}");
+        assert!(
+            post_req.to_ascii_lowercase().contains("cookie: form_origin=active"),
+            "same-origin form POST should include the initiating page cookie: {post_req}"
+        );
 
         let _ = server.join();
     }

@@ -39,6 +39,35 @@ function escapeHtml(value) {
 const server = createServer(async (request, response) => {
   const url = new URL(request.url ?? '/', `http://${host}`);
 
+  if (request.method === 'GET' && url.pathname === '/cookie/set') {
+    response.writeHead(302, {
+      'cache-control': 'no-store',
+      location: '/cookie/check',
+      'set-cookie': 'showcase_session=active; Path=/; Max-Age=3600; HttpOnly',
+    });
+    response.end();
+    return;
+  }
+
+  if (request.method === 'GET' && url.pathname === '/cookie/check') {
+    const hasCookie = (request.headers.cookie ?? '')
+      .split(/;\s*/)
+      .includes('showcase_session=active');
+    const status = hasCookie ? 'Cookie status: present.' : 'Cookie status: absent.';
+    sendHtml(response, `<!doctype html><html lang="en"><meta charset="utf-8"><title>Cookie roundtrip</title><body><main><h1>Cookie roundtrip</h1><p>${status}</p><p><a href="/cookie/check">Check again</a></p><p><a href="/cookie/clear">Clear and check</a></p><p><a href="/">Return to showcase</a></p></main></body></html>`);
+    return;
+  }
+
+  if (request.method === 'GET' && url.pathname === '/cookie/clear') {
+    response.writeHead(302, {
+      'cache-control': 'no-store',
+      location: '/cookie/check',
+      'set-cookie': 'showcase_session=; Path=/; Max-Age=0; HttpOnly',
+    });
+    response.end();
+    return;
+  }
+
   if (request.method === 'POST' && url.pathname === '/submit') {
     const chunks = [];
     let size = 0;

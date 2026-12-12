@@ -10,6 +10,8 @@ cargo run --locked -- /path/to/saved/index.html
 
 Live URLs use the system `curl`. For offline reading, keep the saved page's stylesheets, images, and linked pages in their original relative locations. Use the wheel, arrows, or Page Up/Page Down to scroll. Click a link or use Tab and Enter. Press **b** for back, **f** for forward, **r** to reload, and **q** to quit. Saved pages and supported HTTP pages can run classic page scripts through the V8 DOM bridge; browser API coverage is partial.
 
+HTTP cookies last for the browser process and are used on top-level HTTP navigations and same-origin form POSTs. A POST redirected away from its initiating origin continues with its original redirect and body behavior, but sends no cookies to the other origin. HTTP subresources and external scripts are fetched without cookies. Reqwest handles cookie path, expiry, Secure, and HttpOnly attributes; each response host has a separate jar, so Domain cookies are not shared with sibling hosts. The default jar does not validate public suffixes. SameSite policy, a JavaScript `document.cookie` bridge, and disk persistence are not implemented.
+
 Run the bundled interactive demo with no arguments:
 
 ```sh
@@ -43,6 +45,8 @@ cargo run --locked -- http://127.0.0.1:4173/
 ```
 
 The server binds to loopback only. It serves the same local assets, receives a bounded form POST, and streams a short response in two chunks. Set `PORT` to use another port; the page derives its POST and stream links from the opened local address.
+
+The HTTP section also has a cookie roundtrip: choose **Set and check** to follow a redirect that sets an HttpOnly cookie, then reload with **r** or choose **Check again** to confirm it remains present. Choose **Clear and check** to expire it and follow the redirect to the absent status. The server reports only whether the cookie is present.
 
 ### Browser-shell walkthrough
 

@@ -10,17 +10,19 @@ use html5ever::{
 };
 use reqwest::{
     Client, StatusCode,
-    header::{CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER},
+    cookie::{CookieStore as ReqwestCookieStore, Jar},
+    header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, RETRY_AFTER},
     redirect::Policy,
 };
 use std::{
     borrow::Cow,
     cell::{Cell, Ref, RefCell},
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime},
@@ -31,6 +33,9 @@ use crate::{SharedDocument, configure_page_document, viewport_for_reader_termina
 
 static RESOURCE_COMPLETION_GENERATION: AtomicU64 = AtomicU64::new(0);
 static HTTP_CLIENT: OnceLock<Result<Client, ()>> = OnceLock::new();
+static HTTP_RESOURCE_CLIENT: OnceLock<Result<Client, ()>> = OnceLock::new();
+static HTTP_COOKIE_STORE: OnceLock<Arc<HostIsolatedCookieStore>> = OnceLock::new();
+static HTTP_ORIGIN_CLIENT: OnceLock<Mutex<Option<(url::Origin, Client)>>> = OnceLock::new();
 static HTTP_RUNTIME: OnceLock<Result<tokio::runtime::Runtime, ()>> = OnceLock::new();
 
 pub const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -155,20 +160,111 @@ impl HttpResponseStream {
     }
 }
 
+#[derive(Default)]
+struct HostIsolatedCookieStore {
+    jars: RwLock<HashMap<String, Arc<Jar>>>,
+}
+
+impl ReqwestCookieStore for HostIsolatedCookieStore {
+    fn set_cookies(&self, cookie_headers: &mut dyn Iterator<Item = &HeaderValue>, url: &Url) {
+        let Some(host) = url.host_str() else {
+            return;
+        };
+        let Ok(mut jars) = self.jars.write() else {
+            return;
+        };
+        let jar = Arc::clone(
+            jars.entry(host.to_owned())
+                .or_insert_with(|| Arc::new(Jar::default())),
+        );
+        drop(jars);
+        jar.set_cookies(cookie_headers, url);
+    }
+
+    fn cookies(&self, url: &Url) -> Option<HeaderValue> {
+        let host = url.host_str()?;
+        let jar = self.jars.read().ok()?.get(host).cloned()?;
+        jar.cookies(url)
+    }
+}
+
+struct OriginBoundCookieStore {
+    origin: url::Origin,
+    store: Arc<HostIsolatedCookieStore>,
+}
+
+impl OriginBoundCookieStore {
+    fn permits(&self, url: &Url) -> bool {
+        self.origin == url.origin()
+    }
+}
+
+impl ReqwestCookieStore for OriginBoundCookieStore {
+    fn set_cookies(&self, cookie_headers: &mut dyn Iterator<Item = &HeaderValue>, url: &Url) {
+        if self.permits(url) {
+            self.store.set_cookies(cookie_headers, url);
+        }
+    }
+
+    fn cookies(&self, url: &Url) -> Option<HeaderValue> {
+        self.permits(url).then(|| self.store.cookies(url)).flatten()
+    }
+}
+
 fn shared_http_client() -> Result<&'static Client, HttpRequestError> {
     match HTTP_CLIENT.get_or_init(|| {
-        Client::builder()
-            .user_agent(concat!("BlitzTuiBrowser/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(HTTP_CONNECT_TIMEOUT)
-            .timeout(HTTP_REQUEST_TIMEOUT)
-            .read_timeout(HTTP_REQUEST_TIMEOUT)
-            .redirect(Policy::limited(5))
+        base_http_client_builder()
+            .cookie_provider(Arc::clone(shared_http_cookie_store()))
             .build()
             .map_err(|_| ())
     }) {
         Ok(client) => Ok(client),
         Err(()) => Err(HttpRequestError::ClientConfiguration),
     }
+}
+
+fn shared_http_resource_client() -> Result<&'static Client, HttpRequestError> {
+    match HTTP_RESOURCE_CLIENT.get_or_init(|| {
+        base_http_client_builder().build().map_err(|_| ())
+    }) {
+        Ok(client) => Ok(client),
+        Err(()) => Err(HttpRequestError::ClientConfiguration),
+    }
+}
+
+fn shared_http_cookie_store() -> &'static Arc<HostIsolatedCookieStore> {
+    HTTP_COOKIE_STORE.get_or_init(|| Arc::new(HostIsolatedCookieStore::default()))
+}
+
+fn http_client_for_origin(origin: &Url) -> Result<Client, HttpRequestError> {
+    let origin_key = origin.origin();
+    let client_cache = HTTP_ORIGIN_CLIENT.get_or_init(|| Mutex::new(None));
+    let mut client_cache = client_cache
+        .lock()
+        .map_err(|_| HttpRequestError::ClientConfiguration)?;
+    if let Some((cached_origin, client)) = client_cache.as_ref()
+        && *cached_origin == origin_key
+    {
+        return Ok(client.clone());
+    }
+    let client = base_http_client_builder()
+        .cookie_provider(Arc::new(OriginBoundCookieStore {
+            origin: origin_key.clone(),
+            store: Arc::clone(shared_http_cookie_store()),
+        }))
+        .build()
+        .map_err(|_| HttpRequestError::ClientConfiguration)?;
+    *client_cache = Some((origin_key, client.clone()));
+    Ok(client)
+}
+
+fn base_http_client_builder() -> reqwest::ClientBuilder {
+    Client::builder()
+        .user_agent(concat!("BlitzTuiBrowser/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .timeout(HTTP_REQUEST_TIMEOUT)
+        .read_timeout(HTTP_REQUEST_TIMEOUT)
+        .redirect(Policy::limited(5))
 }
 
 fn shared_http_runtime() -> Result<&'static tokio::runtime::Runtime, HttpRequestError> {
@@ -757,7 +853,7 @@ pub struct HttpRequestBody {
 
 impl PendingHttpNavigation {
     pub fn start(location: PageLocation) -> anyhow::Result<Self> {
-        Self::start_request(location, None)
+        Self::start_request(location, None, None)
     }
 
     pub fn start_post(
@@ -765,18 +861,37 @@ impl PendingHttpNavigation {
         content_type: String,
         body: Vec<u8>,
     ) -> anyhow::Result<Self> {
+        let cookie_origin = Some(location.url.clone());
+        Self::start_post_with_cookie_origin(location, content_type, body, cookie_origin)
+    }
+
+    pub fn start_post_with_cookie_origin(
+        location: PageLocation,
+        content_type: String,
+        body: Vec<u8>,
+        cookie_origin: Option<Url>,
+    ) -> anyhow::Result<Self> {
+        let request_client = match cookie_origin.as_ref() {
+            Some(origin) => {
+                ensure_http_scheme(origin).map_err(anyhow::Error::new)?;
+                Some(http_client_for_origin(origin).map_err(anyhow::Error::new)?)
+            }
+            None => Some(shared_http_resource_client()?.clone()),
+        };
         Self::start_request(
             location,
             Some(HttpRequestBody {
                 content_type,
                 bytes: body,
             }),
+            request_client,
         )
     }
 
     fn start_request(
         location: PageLocation,
         body: Option<HttpRequestBody>,
+        request_client: Option<Client>,
     ) -> anyhow::Result<Self> {
         let runtime = shared_http_runtime().map_err(anyhow::Error::new)?;
         let (sender, receiver) = mpsc::unbounded_channel();
@@ -787,6 +902,7 @@ impl PendingHttpNavigation {
             let mut response = match open_http_request_cancellable(
                 &location.url,
                 body.as_ref(),
+                request_client.as_ref(),
                 &mut cancellation_rx,
             )
             .await
@@ -1081,7 +1197,7 @@ pub fn fetch_http_script_async(
         on_done(Err("HTTP runtime unavailable".into()));
         return;
     };
-    let Ok(client) = shared_http_client() else {
+    let Ok(client) = shared_http_resource_client() else {
         on_done(Err("HTTP client unavailable".into()));
         return;
     };
@@ -1342,13 +1458,17 @@ async fn wait_retry_delay(delay: Duration, cancellation: &mut watch::Receiver<bo
 async fn open_http_request_cancellable(
     url: &Url,
     body: Option<&HttpRequestBody>,
+    request_client: Option<&Client>,
     cancellation: &mut watch::Receiver<bool>,
 ) -> Result<HttpResponseStream, HttpRequestError> {
     ensure_http_scheme(url)?;
     if *cancellation.borrow() {
         return Err(HttpRequestError::Cancelled);
     }
-    let client = shared_http_client()?;
+    let client = match request_client {
+        Some(client) => client.clone(),
+        None => shared_http_client()?.clone(),
+    };
     let request = match body {
         Some(payload) => client
             .post(url.clone())
@@ -1369,7 +1489,17 @@ async fn open_http_response_cancellable(
     url: &Url,
     cancellation: &mut watch::Receiver<bool>,
 ) -> Result<HttpResponseStream, HttpRequestError> {
-    open_http_request_cancellable(url, None, cancellation).await
+    ensure_http_scheme(url)?;
+    if *cancellation.borrow() {
+        return Err(HttpRequestError::Cancelled);
+    }
+    let request = shared_http_resource_client()?.get(url.clone()).send();
+    let response = tokio::select! {
+        biased;
+        _ = cancellation.changed() => return Err(HttpRequestError::Cancelled),
+        response = request => response.map_err(classify_reqwest_error)?,
+    };
+    Ok(response_stream(response))
 }
 
 async fn next_chunk_cancellable(
@@ -1625,6 +1755,8 @@ mod tests {
     struct RequestCounts {
         counts: HashMap<String, usize>,
         times: HashMap<String, Vec<Instant>>,
+        headers: HashMap<String, Vec<Vec<(String, String)>>>,
+        bodies: HashMap<String, Vec<Vec<u8>>>,
     }
 
     type TestResponder = Arc<dyn Fn(&str, usize) -> TestReply + Send + Sync>;
@@ -1817,6 +1949,28 @@ mod tests {
                 .cloned()
                 .unwrap_or_default()
         }
+
+        fn header(&self, path: &str, request_index: usize, name: &str) -> Option<String> {
+            self.requests
+                .lock()
+                .unwrap()
+                .headers
+                .get(path)?
+                .get(request_index)?
+                .iter()
+                .find(|(header_name, _)| header_name.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.clone())
+        }
+
+        fn body(&self, path: &str, request_index: usize) -> Option<Vec<u8>> {
+            self.requests
+                .lock()
+                .unwrap()
+                .bodies
+                .get(path)?
+                .get(request_index)
+                .cloned()
+        }
     }
 
     impl Drop for LoopbackServer {
@@ -1846,10 +2000,25 @@ mod tests {
             return;
         };
         let path = path.split('?').next().unwrap_or(path).to_string();
+        let mut recorded_headers = Vec::new();
         loop {
             let mut header = String::new();
             if reader.read_line(&mut header).is_err() || header == "\r\n" || header.is_empty() {
                 break;
+            }
+            if let Some((name, value)) = header.trim_end().split_once(':') {
+                recorded_headers.push((name.trim().to_owned(), value.trim().to_owned()));
+            }
+        }
+        let body_length = recorded_headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, value)| value.parse::<usize>().ok())
+            .unwrap_or_default();
+        let mut recorded_body = vec![0; body_length];
+        if body_length > 0 {
+            if reader.read_exact(&mut recorded_body).is_err() {
+                return;
             }
         }
         let count = {
@@ -1862,6 +2031,16 @@ mod tests {
                 .entry(path.clone())
                 .or_default()
                 .push(Instant::now());
+            requests
+                .headers
+                .entry(path.clone())
+                .or_default()
+                .push(recorded_headers);
+            requests
+                .bodies
+                .entry(path.clone())
+                .or_default()
+                .push(recorded_body);
             current
         };
         let reply = responder(&path, count);
@@ -2039,6 +2218,37 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         server.count(path) >= count
+    }
+
+    fn finish_pending_navigation(mut pending: PendingHttpNavigation) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let document = loop {
+            assert!(Instant::now() < deadline, "navigation timed out");
+            match pending.poll(80, 24) {
+                Ok(NavigationPoll::Ready {
+                    document,
+                    mut stream,
+                    ..
+                }) => {
+                    while !stream.is_finished() && Instant::now() < deadline {
+                        let result = stream.poll_batch();
+                        assert!(result.error.is_none(), "unexpected stream error: {:?}", result.error);
+                        if !stream.is_finished() {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                    assert!(stream.is_finished(), "navigation body timed out");
+                    document.borrow_mut().resolve(0.0);
+                    break document;
+                }
+                Ok(NavigationPoll::Error(error)) => panic!("unexpected navigation error: {error}"),
+                Err(still_pending) => {
+                    pending = still_pending;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        assert!(document.borrow().query_selector("body").unwrap().is_some());
     }
 
     fn wait_for_flag(flag: &AtomicBool, timeout: Duration) -> bool {
@@ -2352,6 +2562,255 @@ mod tests {
             b"stream body"
         );
         assert!(runtime.block_on(response.next_chunk()).unwrap().is_none());
+    }
+
+    #[test]
+    fn top_level_redirect_cookies_round_trip_with_path_and_expiry_rules() {
+        let server = LoopbackServer::new(|path, _count| match path {
+            "/start" => TestReply::status(
+                302,
+                "text/plain",
+                Vec::new(),
+                &[
+                    ("Location", "/after-redirect"),
+                    ("Set-Cookie", "session=from-redirect; Path=/; HttpOnly; SameSite=Strict"),
+                ],
+            ),
+            "/scope/set" => TestReply::status(
+                200,
+                "text/plain",
+                b"set path cookie".to_vec(),
+                &[("Set-Cookie", "scoped=path; Path=/scope; HttpOnly")],
+            ),
+            "/clear" => TestReply::status(
+                200,
+                "text/plain",
+                b"cleared".to_vec(),
+                &[("Set-Cookie", "session=; Max-Age=0; Path=/; HttpOnly")],
+            ),
+            _ => TestReply::ok("text/plain", b"ok".to_vec()),
+        });
+
+        let mut start = server.location().url;
+        start.set_path("/start");
+        let response = fetch_http_response(&start).unwrap();
+        assert_eq!(response.effective_url.path(), "/after-redirect");
+        assert!(server
+            .header("/after-redirect", 0, "cookie")
+            .is_some_and(|header| header.contains("session=from-redirect")));
+
+        let mut check = start.clone();
+        check.set_path("/check");
+        fetch_http_response(&check).unwrap();
+        assert!(server
+            .header("/check", 0, "cookie")
+            .is_some_and(|header| header.contains("session=from-redirect")));
+
+        let mut set_path_cookie = start.clone();
+        set_path_cookie.set_path("/scope/set");
+        fetch_http_response(&set_path_cookie).unwrap();
+        let mut scope_check = start.clone();
+        scope_check.set_path("/scope/check");
+        fetch_http_response(&scope_check).unwrap();
+        assert!(server
+            .header("/scope/check", 0, "cookie")
+            .is_some_and(|header| header.contains("scoped=path")));
+        let mut outside_check = start.clone();
+        outside_check.set_path("/outside/check");
+        fetch_http_response(&outside_check).unwrap();
+        assert!(!server
+            .header("/outside/check", 0, "cookie")
+            .is_some_and(|header| header.contains("scoped=path")));
+
+        let mut clear = start.clone();
+        clear.set_path("/clear");
+        fetch_http_response(&clear).unwrap();
+        fetch_http_response(&check).unwrap();
+        assert!(!server
+            .header("/check", 1, "cookie")
+            .is_some_and(|header| header.contains("session=from-redirect")));
+    }
+
+    #[test]
+    fn origin_bound_post_redirect_suppresses_foreign_cookies_and_preserves_body() {
+        let destination = LoopbackServer::new(|_, _| {
+            TestReply::ok(
+                "text/html",
+                b"<!doctype html><html><body>redirected</body></html>".to_vec(),
+            )
+        });
+        let mut destination_url = destination.location().url;
+        destination_url.set_path("/receive");
+        let destination_url = destination_url.to_string();
+        let source = LoopbackServer::new(move |path, _count| match path {
+            "/seed" => TestReply::status(
+                200,
+                "text/plain",
+                b"seeded".to_vec(),
+                &[("Set-Cookie", "origin_redirect_guard=source; Path=/; HttpOnly")],
+            ),
+            "/send" => TestReply::status(
+                307,
+                "text/plain",
+                Vec::new(),
+                &[("Location", destination_url.as_str())],
+            ),
+            _ => TestReply::ok("text/plain", b"ok".to_vec()),
+        });
+
+        let mut seed_url = source.location().url;
+        seed_url.set_path("/seed");
+        fetch_http_response(&seed_url).unwrap();
+
+        let mut post_url = source.location().url;
+        post_url.set_path("/send");
+        let cookie_origin = source.location().url;
+        finish_pending_navigation(
+            PendingHttpNavigation::start_post_with_cookie_origin(
+                PageLocation::from_url(post_url).unwrap(),
+                "application/x-www-form-urlencoded".into(),
+                b"redirect=body".to_vec(),
+                Some(cookie_origin),
+            )
+            .unwrap(),
+        );
+
+        assert!(source
+            .header("/send", 0, "cookie")
+            .is_some_and(|header| header.contains("origin_redirect_guard=source")));
+        assert!(!destination
+            .header("/receive", 0, "cookie")
+            .is_some_and(|header| header.contains("origin_redirect_guard=source")));
+        assert_eq!(destination.body("/receive", 0).as_deref(), Some(&b"redirect=body"[..]));
+    }
+
+    #[test]
+    fn cross_origin_form_post_is_cookie_free_across_redirect_chain() {
+        let destination = LoopbackServer::new(|_, _| {
+            TestReply::ok(
+                "text/html",
+                b"<!doctype html><html><body>redirected</body></html>".to_vec(),
+            )
+        });
+        let mut destination_url = destination.location().url;
+        destination_url.set_path("/receive");
+        let destination_url = destination_url.to_string();
+        let source = LoopbackServer::new(move |path, _count| match path {
+            "/seed" => TestReply::status(
+                200,
+                "text/plain",
+                b"seeded".to_vec(),
+                &[("Set-Cookie", "cross_form_guard=source; Path=/; HttpOnly")],
+            ),
+            "/cross-form" => TestReply::status(
+                307,
+                "text/plain",
+                Vec::new(),
+                &[("Location", destination_url.as_str())],
+            ),
+            _ => TestReply::ok("text/plain", b"ok".to_vec()),
+        });
+        let mut seed_url = source.location().url;
+        seed_url.set_path("/seed");
+        fetch_http_response(&seed_url).unwrap();
+
+        let mut post_url = source.location().url;
+        post_url.set_path("/cross-form");
+        finish_pending_navigation(
+            PendingHttpNavigation::start_post_with_cookie_origin(
+                PageLocation::from_url(post_url).unwrap(),
+                "application/x-www-form-urlencoded".into(),
+                b"cross=origin".to_vec(),
+                None,
+            )
+            .unwrap(),
+        );
+
+        assert!(!source
+            .header("/cross-form", 0, "cookie")
+            .is_some_and(|header| header.contains("cross_form_guard=source")));
+        assert!(!destination
+            .header("/receive", 0, "cookie")
+            .is_some_and(|header| header.contains("cross_form_guard=source")));
+        assert_eq!(destination.body("/receive", 0).as_deref(), Some(&b"cross=origin"[..]));
+    }
+
+    #[test]
+    fn cookie_domain_scope_is_isolated_to_the_response_host() {
+        let store = HostIsolatedCookieStore::default();
+        let source = Url::parse("https://www.example.test/path").unwrap();
+        let sibling = Url::parse("https://shop.example.test/path").unwrap();
+        let headers = [HeaderValue::from_static(
+            "host_scope=www; Domain=example.test; Path=/; HttpOnly",
+        )];
+        let mut headers = headers.iter();
+        store.set_cookies(&mut headers, &source);
+
+        assert!(store
+            .cookies(&source)
+            .is_some_and(|header| header.to_str().unwrap().contains("host_scope=www")));
+        assert!(!store
+            .cookies(&sibling)
+            .is_some_and(|header| header.to_str().unwrap().contains("host_scope=www")));
+    }
+
+    #[test]
+    fn origin_bound_cookie_provider_blocks_port_and_scheme_redirect_targets() {
+        let store = Arc::new(HostIsolatedCookieStore::default());
+        let origin = Url::parse("http://example.test:8080/start").unwrap();
+        let headers = [HeaderValue::from_static("origin=only; Path=/")];
+        let mut headers = headers.iter();
+        store.set_cookies(&mut headers, &origin);
+        let provider = OriginBoundCookieStore {
+            origin: origin.origin(),
+            store,
+        };
+        let same_origin = Url::parse("http://example.test:8080/next").unwrap();
+        let other_port = Url::parse("http://example.test:8081/next").unwrap();
+        let other_scheme = Url::parse("https://example.test:8080/next").unwrap();
+
+        assert!(provider.cookies(&same_origin).is_some());
+        assert!(provider.cookies(&other_port).is_none());
+        assert!(provider.cookies(&other_scheme).is_none());
+    }
+
+    #[test]
+    fn http_subresources_and_external_scripts_do_not_receive_navigation_cookies() {
+        let server = LoopbackServer::new(|path, _count| match path {
+            "/page" => TestReply::status(
+                200,
+                "text/html",
+                b"<!doctype html><html><head><link rel=stylesheet href=/style.css></head><body>Page</body></html>".to_vec(),
+                &[("Set-Cookie", "resource-session=server; Path=/; HttpOnly")],
+            ),
+            "/style.css" => TestReply::ok("text/css", b"body { color: red }".to_vec()),
+            "/external.js" => TestReply::ok("text/javascript", b"globalThis.externalLoaded = true;".to_vec()),
+            _ => TestReply::ok("text/plain", b"ok".to_vec()),
+        });
+        let mut location = server.location();
+        location.url.set_path("/page");
+        let _document = load_location(&location, 80, 24).unwrap();
+        assert!(wait_for_request(&server, "/style.css", 1, Duration::from_secs(2)));
+
+        let mut cookie_check = location.url.clone();
+        cookie_check.set_path("/cookie-check");
+        fetch_http_response(&cookie_check).unwrap();
+        assert!(server
+            .header("/cookie-check", 0, "cookie")
+            .is_some_and(|header| header.contains("resource-session=server")));
+        assert!(server.header("/style.css", 0, "cookie").is_none());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut script_url = location.url.clone();
+        script_url.set_path("/external.js");
+        fetch_http_script_async(script_url, move |result| {
+            let _ = tx.send(result);
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),
+            "globalThis.externalLoaded = true;"
+        );
+        assert!(server.header("/external.js", 0, "cookie").is_none());
     }
 
     #[test]
@@ -3232,6 +3691,27 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
+            let (mut set_stream, _) = listener.accept().unwrap();
+            let mut set_request = Vec::new();
+            let mut set_buf = [0u8; 1024];
+            loop {
+                let n = set_stream.read(&mut set_buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                set_request.extend_from_slice(&set_buf[..n]);
+                if set_request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let set_body = "cookie set";
+            let set_response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: formsession=from-server; Path=/; HttpOnly\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                set_body.len(),
+                set_body
+            );
+            let _ = set_stream.write_all(set_response.as_bytes());
+
             let (mut stream, _) = listener.accept().unwrap();
             let mut raw = Vec::new();
             let mut buf = [0u8; 4096];
@@ -3273,6 +3753,10 @@ mod tests {
             );
             let _ = stream.write_all(resp.as_bytes());
         });
+
+        let set_url = Url::parse(&format!("http://{addr}/set-cookie")).unwrap();
+        let set_response = fetch_http_response(&set_url).unwrap();
+        assert_eq!(set_response.body, b"cookie set");
 
         let location = PageLocation::from_url(
             Url::parse(&format!("http://{addr}/submit")).unwrap(),
@@ -3324,6 +3808,7 @@ mod tests {
             lower.contains("content-type: application/x-www-form-urlencoded; charset=utf-8"),
             "req={received}"
         );
+        assert!(lower.contains("cookie: formsession=from-server"), "req={received}");
         assert!(received.ends_with("q=hello+world&n=2"), "req={received}");
         let borrowed = doc.borrow();
         let res_id = borrowed.query_selector("#res").unwrap().unwrap();
